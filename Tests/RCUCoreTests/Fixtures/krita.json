@@ -1,0 +1,5173 @@
+{
+  "app" : {
+    "bundleId" : "org.krita",
+    "name" : "Krita",
+    "pid" : 64124
+  },
+  "capturedAt" : 813518324.731698,
+  "durationMs" : 148.168875,
+  "elements" : [
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 100,
+        "x" : 1684,
+        "y" : 153
+      },
+      "ref" : "e1",
+      "role" : "AXComboBox",
+      "rowLabel" : "Glättung des Pinsels:",
+      "selected" : false,
+      "title" : "Basic",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 209,
+        "x" : 1470,
+        "y" : 153
+      },
+      "ref" : "e2",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "value" : "Glättung des Pinsels:",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 19,
+        "width" : 206,
+        "x" : 1470,
+        "y" : 196
+      },
+      "ref" : "e3",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "An Assistenzwerkzeug einrasten",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 14,
+        "width" : 262,
+        "x" : 1466,
+        "y" : 311
+      },
+      "ref" : "e4",
+      "role" : "AXScrollBar",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Andockbaren Dialog lösen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 1688,
+        "y" : 128
+      },
+      "ref" : "e5",
+      "role" : "AXButton",
+      "rowLabel" : "Werkzeugoptionen",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Andockbare Dialog schließen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 1710,
+        "y" : 128
+      },
+      "ref" : "e6",
+      "role" : "AXButton",
+      "rowLabel" : "Werkzeugoptionen",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Lock Docker",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 1468,
+        "y" : 128
+      },
+      "ref" : "e7",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 15,
+        "width" : 192,
+        "x" : 1490,
+        "y" : 128
+      },
+      "ref" : "e8",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "value" : "Werkzeugoptionen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 8,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 31,
+        "width" : 1728,
+        "x" : 0,
+        "y" : 1023
+      },
+      "ref" : "e9",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Vektorauswahl",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 118
+      },
+      "ref" : "e10",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Pfade bearbeiten",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 144
+      },
+      "ref" : "e11",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Comic Panel Editing Tool",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 170
+      },
+      "ref" : "e12",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Kalligraphie",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 144
+      },
+      "ref" : "e13",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Textwerkzeug",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 118
+      },
+      "ref" : "e14",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Bézier-Auswahl",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 616
+      },
+      "ref" : "e15",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Elliptische Auswahl (J)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 538
+      },
+      "ref" : "e16",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ähnliche Farben auswählen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 590
+      },
+      "ref" : "e17",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Werkzeug zum Auswählen zusammenhängender Bereiche",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 590
+      },
+      "ref" : "e18",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Magnetic Curve Selection Tool",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 616
+      },
+      "ref" : "e19",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Rechteck-Auswahl (⌘R)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 538
+      },
+      "ref" : "e20",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Freihandauswahl",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 564
+      },
+      "ref" : "e21",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Vieleck-Auswahl",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 564
+      },
+      "ref" : "e22",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Maske einfärben",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 422
+      },
+      "ref" : "e23",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Reparaturen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 422
+      },
+      "ref" : "e24",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Füllt einen zusammenhängenden Farbbereich mit einer Farbe oder füllt eine Auswahl aus. (F)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 448
+      },
+      "ref" : "e25",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Sample a color from the image or current layer (P)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 396
+      },
+      "ref" : "e26",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Einen Verlauf zeichnen. (G)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 396
+      },
+      "ref" : "e27",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Enclose and Fill Tool",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 448
+      },
+      "ref" : "e28",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Vielecke: Umschalt+Mausklick beendet das Vieleck.",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 254
+      },
+      "ref" : "e29",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Bézier-Kurven: Umschalt+Mausklick oder Doppelklicken beendet die Kurve.",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 280
+      },
+      "ref" : "e30",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Linien",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 202
+      },
+      "ref" : "e31",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Dynamische Pinsel",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 306
+      },
+      "ref" : "e32",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Freihandpfade",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 280
+      },
+      "ref" : "e33",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Rechtecke (⇧R)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 228
+      },
+      "ref" : "e34",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Linienkette: Umschalt+Mausklick beendet die Linienkette.",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 254
+      },
+      "ref" : "e35",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Multipinsel (Q)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 306
+      },
+      "ref" : "e36",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ellipsen (⇧J)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 228
+      },
+      "ref" : "e37",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Freihandpinsel (B)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 202
+      },
+      "ref" : "e38",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ansicht verschieben",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 648
+      },
+      "ref" : "e39",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Zoom",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 648
+      },
+      "ref" : "e40",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Assistenzwerkzeug",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 480
+      },
+      "ref" : "e41",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Referenzbilder",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 506
+      },
+      "ref" : "e42",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Den Abstand zwischen zwei Punkten messen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 480
+      },
+      "ref" : "e43",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Eine Ebene oder Auswahl transformieren (⌘T)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 338
+      },
+      "ref" : "e44",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Eine Ebene verschieben (T)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 26,
+        "y" : 338
+      },
+      "ref" : "e45",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Das Bild auf einen Bereich zuschneiden (C)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 26,
+        "x" : 0,
+        "y" : 364
+      },
+      "ref" : "e46",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 17,
+        "width" : 66,
+        "x" : 0,
+        "y" : 101
+      },
+      "ref" : "e47",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "value" : " ",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : -1139,
+        "y" : -898
+      },
+      "nearbyLabel" : "Werkzeugoptionen",
+      "ref" : "e48",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 22,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 462,
+        "width" : 16,
+        "x" : -517,
+        "y" : -898
+      },
+      "ref" : "e49",
+      "role" : "AXTable",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Clear all color history",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -898
+      },
+      "ref" : "e50",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 622,
+        "x" : -1139,
+        "y" : -452
+      },
+      "ref" : "e51",
+      "role" : "AXTable",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Eine Liste der Farben aus dem Bild erstellen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -1139,
+        "y" : -452
+      },
+      "ref" : "e52",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Andockbaren Dialog lösen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -540,
+        "y" : -915
+      },
+      "ref" : "e53",
+      "role" : "AXButton",
+      "rowLabel" : "Erweiterter Farbwähler",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Andockbare Dialog schließen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -518,
+        "y" : -915
+      },
+      "ref" : "e54",
+      "role" : "AXButton",
+      "rowLabel" : "Erweiterter Farbwähler",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Lock Docker",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -1138,
+        "y" : -915
+      },
+      "ref" : "e55",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 15,
+        "width" : 570,
+        "x" : -1116,
+        "y" : -915
+      },
+      "ref" : "e56",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "value" : "Erweiterter Farbwähler",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "description" : "Verlaufmodus",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 227,
+        "x" : 1467,
+        "y" : 348
+      },
+      "ref" : "e57",
+      "role" : "AXComboBox",
+      "selected" : false,
+      "title" : "Normal",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 1695,
+        "y" : 348
+      },
+      "ref" : "e58",
+      "role" : "AXMenuButton",
+      "selected" : false,
+      "title" : "...",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXIncrement",
+        "AXDecrement"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ebenendeckkraft",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 227,
+        "x" : 1467,
+        "y" : 381
+      },
+      "ref" : "e59",
+      "role" : "AXIncrementor",
+      "selected" : false,
+      "title" : "",
+      "value" : "100",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 1695,
+        "y" : 381
+      },
+      "ref" : "e60",
+      "role" : "AXMenuButton",
+      "selected" : false,
+      "title" : "...",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 6,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 205,
+        "width" : 260,
+        "x" : 1467,
+        "y" : 414
+      },
+      "ref" : "e61",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Add new layer or mask",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 28,
+        "width" : 42,
+        "x" : 1467,
+        "y" : 620
+      },
+      "ref" : "e62",
+      "role" : "AXMenuButton",
+      "selected" : false,
+      "title" : "...",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ebene oder Maske duplizieren",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 29,
+        "width" : 30,
+        "x" : 1511,
+        "y" : 620
+      },
+      "ref" : "e63",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "...",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ebene oder Maske nach unten bewegen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 29,
+        "width" : 30,
+        "x" : 1543,
+        "y" : 620
+      },
+      "ref" : "e64",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "Ebene oder Maske nach unten bewegen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ebene oder Maske nach oben bewegen",
+      "enabled" : false,
+      "focused" : false,
+      "frame" : {
+        "height" : 29,
+        "width" : 30,
+        "x" : 1575,
+        "y" : 620
+      },
+      "ref" : "e65",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "Ebene oder Maske nach oben bewegen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ebenen-Eigenschaften ansehen oder ändern",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 29,
+        "width" : 42,
+        "x" : 1607,
+        "y" : 620
+      },
+      "ref" : "e66",
+      "role" : "AXMenuButton",
+      "selected" : false,
+      "title" : "Properties...",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ebene oder Maske löschen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 29,
+        "width" : 30,
+        "x" : 1697,
+        "y" : 620
+      },
+      "ref" : "e67",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "Ebene entfernen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "description" : "Stichwort",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 123,
+        "x" : 1467,
+        "y" : 673
+      },
+      "ref" : "e68",
+      "role" : "AXComboBox",
+      "selected" : false,
+      "title" : "Alle",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "<qt>Zeigt die Einstellungen für das Stichwortfeld</qt>",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 23,
+        "width" : 89,
+        "x" : 1590,
+        "y" : 673
+      },
+      "ref" : "e69",
+      "role" : "AXMenuButton",
+      "selected" : false,
+      "title" : "Stichwort",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Display settings",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 23,
+        "width" : 24,
+        "x" : 1679,
+        "y" : 673
+      },
+      "ref" : "e70",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Storage Resources",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 23,
+        "width" : 24,
+        "x" : 1703,
+        "y" : 673
+      },
+      "ref" : "e71",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 302,
+        "width" : 260,
+        "x" : 1467,
+        "y" : 697
+      },
+      "ref" : "e72",
+      "role" : "AXSplitGroup",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXConfirm"
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "description" : "<p>Enter search terms to filter by name</p>",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 23,
+        "width" : 163,
+        "x" : 1467,
+        "y" : 999
+      },
+      "ref" : "e73",
+      "role" : "AXTextField",
+      "selected" : false,
+      "title" : "",
+      "value" : "Basic-1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 19,
+        "width" : 88,
+        "x" : 1636,
+        "y" : 1001
+      },
+      "ref" : "e74",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "Filter in Tag",
+      "value" : "1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Lock Docker",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 1468,
+        "y" : 656
+      },
+      "ref" : "e75",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "",
+      "value" : "1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 15,
+        "width" : 236,
+        "x" : 1490,
+        "y" : 656
+      },
+      "ref" : "e76",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "value" : "Pinsel-Voreinstellungen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ein neues Dokument erstellen (⌘N)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 2,
+        "y" : 67
+      },
+      "ref" : "e77",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "Neu",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Ein vorhandenes Dokument öffnen (⌘O)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 35,
+        "y" : 67
+      },
+      "ref" : "e78",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "Öffnen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Speichern",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 68,
+        "y" : 67
+      },
+      "ref" : "e79",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "Speichern",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Letzte Aktion zurücknehmen (⌘Z)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 104,
+        "y" : 67
+      },
+      "ref" : "e80",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "Rückgängig",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Letzte rückgängig gemachte Aktion wieder herstellen (⇧⌘Z)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 137,
+        "y" : 67
+      },
+      "ref" : "e81",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "Wiederherstellen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Fill Gradients",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 173,
+        "y" : 67
+      },
+      "ref" : "e82",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Füllmuster",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 206,
+        "y" : 67
+      },
+      "ref" : "e83",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Pinseleinstellungen bearbeiten",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 282,
+        "y" : 67
+      },
+      "ref" : "e84",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Pinselvoreinstellungen wählen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 318,
+        "y" : 67
+      },
+      "ref" : "e85",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "description" : "Verlaufmodus",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 241,
+        "x" : 351,
+        "y" : 67
+      },
+      "ref" : "e86",
+      "role" : "AXComboBox",
+      "selected" : false,
+      "title" : "Normal",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Radiermodus einstellen (E)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 596,
+        "y" : 67
+      },
+      "ref" : "e87",
+      "role" : "AXCheckBox",
+      "rowLabel" : "Addition",
+      "selected" : false,
+      "title" : "Radiermodus einstellen",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Alpha erhalten",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 632,
+        "y" : 67
+      },
+      "ref" : "e88",
+      "role" : "AXCheckBox",
+      "rowLabel" : "Addition",
+      "selected" : false,
+      "title" : "Alpha erhalten",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Originale Voreinstellungen neu laden",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 668,
+        "y" : 67
+      },
+      "ref" : "e89",
+      "role" : "AXButton",
+      "rowLabel" : "Dividieren",
+      "selected" : false,
+      "title" : "Originale Voreinstellungen neu laden",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 23,
+        "x" : 701,
+        "y" : 67
+      },
+      "nearbyLabel" : "Pinsel-Voreinstellungen",
+      "ref" : "e90",
+      "role" : "AXButton",
+      "rowLabel" : "Dividieren",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXIncrement",
+        "AXDecrement"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 207,
+        "x" : 724,
+        "y" : 67
+      },
+      "nearbyLabel" : "Pinsel-Voreinstellungen",
+      "ref" : "e91",
+      "role" : "AXIncrementor",
+      "rowLabel" : "Dividieren",
+      "selected" : false,
+      "title" : "",
+      "value" : "100",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 23,
+        "x" : 932,
+        "y" : 67
+      },
+      "nearbyLabel" : "Pinsel-Voreinstellungen",
+      "ref" : "e92",
+      "role" : "AXButton",
+      "rowLabel" : "Stabilisierer",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXIncrement",
+        "AXDecrement"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 207,
+        "x" : 955,
+        "y" : 67
+      },
+      "nearbyLabel" : "Pinsel-Voreinstellungen",
+      "ref" : "e93",
+      "role" : "AXIncrementor",
+      "rowLabel" : "Stabilisierer",
+      "selected" : false,
+      "title" : "",
+      "value" : "40",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Horizontal spiegeln",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 52,
+        "x" : 1163,
+        "y" : 67
+      },
+      "ref" : "e94",
+      "role" : "AXMenuButton",
+      "selected" : false,
+      "title" : "Horizontal spiegeln",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Vertikal spiegeln",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 52,
+        "x" : 1219,
+        "y" : 67
+      },
+      "ref" : "e95",
+      "role" : "AXMenuButton",
+      "selected" : false,
+      "title" : "Vertikal spiegeln",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Textumfluss-Modus (⇧W)",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 1275,
+        "y" : 67
+      },
+      "ref" : "e96",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "title" : "Textumfluss-Modus",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Arbeitsbereich auswählen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 1694,
+        "y" : 67
+      },
+      "ref" : "e97",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 406,
+        "x" : -906,
+        "y" : -462
+      },
+      "ref" : "e98",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "Ebenen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXRaise"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 30,
+        "width" : 100,
+        "x" : -600,
+        "y" : -465
+      },
+      "nearbyLabel" : "Pinsel-Voreinstellungen",
+      "ref" : "e99",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 30,
+        "width" : 100,
+        "x" : -600,
+        "y" : -465
+      },
+      "ref" : "e100",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "Pinsel-Voreinstellungen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 2,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 262,
+        "x" : 1466,
+        "y" : 101
+      },
+      "ref" : "e101",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "Werkzeugoptionen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 922,
+        "width" : 1388,
+        "x" : 72,
+        "y" : 101
+      },
+      "ref" : "e102",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 8,
+        "y" : 41
+      },
+      "nearbyLabel" : "Pinsel-Voreinstellungen",
+      "ref" : "e103",
+      "role" : "AXButton",
+      "selected" : false,
+      "subrole" : "AXCloseButton",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 54,
+        "y" : 41
+      },
+      "nearbyLabel" : "Pinsel-Voreinstellungen",
+      "ref" : "e104",
+      "role" : "AXButton",
+      "selected" : false,
+      "subrole" : "AXFullScreenButton",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 31,
+        "y" : 41
+      },
+      "nearbyLabel" : "Pinsel-Voreinstellungen",
+      "ref" : "e105",
+      "role" : "AXButton",
+      "selected" : false,
+      "subrole" : "AXMinimizeButton",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 17.310546875,
+        "width" : 216,
+        "x" : 82,
+        "y" : 39.689453125
+      },
+      "ref" : "e106",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "value" : " [Nicht gespeichert]  (21,5 MiB) *",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 5,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 0,
+        "width" : 0,
+        "x" : 0,
+        "y" : 0
+      },
+      "parentRef" : "e1",
+      "ref" : "e107",
+      "role" : "AXList",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Keine Auswahl",
+      "enabled" : false,
+      "focused" : false,
+      "frame" : {
+        "height" : 23,
+        "width" : 24,
+        "x" : 2,
+        "y" : 1027
+      },
+      "parentRef" : "e9",
+      "ref" : "e108",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 356,
+        "x" : 32,
+        "y" : 1026
+      },
+      "parentRef" : "e9",
+      "ref" : "e109",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "value" : "b) Basic-1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 535,
+        "x" : 394,
+        "y" : 1026
+      },
+      "parentRef" : "e9",
+      "ref" : "e110",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "value" : "RGB/Alpha (8-bit Ganzzahl pro Kanal)  sRGB-elle-V2-srgbtrc.icc",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Image size:\t 21,5 MiB\n  - layers:\t\t 9,5 MiB\n  - projections:\t 12,0 MiB\n  - instant preview:\t 0 B\n\nMemory used:\t 26,7 MiB / 24,0 GiB\n  image data:\t 18,0 MiB / 24,0 GiB\n  pool:\t\t 0 B / 0 B\n  undo data:\t 8,7 MiB\n\nSwap used:\t 0 B",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 155,
+        "x" : 1222,
+        "y" : 1027
+      },
+      "parentRef" : "e9",
+      "ref" : "e111",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "1.500 x 2.000 (21,5 MiB)",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXIncrement",
+        "AXDecrement"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 83,
+        "x" : 1412,
+        "y" : 1027
+      },
+      "nearbyLabel" : "RGB/Alpha (8-bit Ganzzahl pro Kanal)  sRGB-elle-V2-srgbtrc.icc",
+      "parentRef" : "e9",
+      "ref" : "e112",
+      "role" : "AXIncrementor",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 2,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 118,
+        "x" : 1501,
+        "y" : 1026
+      },
+      "parentRef" : "e9",
+      "ref" : "e113",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXIncrement",
+        "AXDecrement"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Zoom",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 15,
+        "width" : 84,
+        "x" : 1619,
+        "y" : 1031
+      },
+      "parentRef" : "e9",
+      "ref" : "e114",
+      "role" : "AXSlider",
+      "rowLabel" : "Fit View (87,6 %)",
+      "selected" : false,
+      "title" : "",
+      "value" : "6",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Map the displayed canvas size between pixel size or print size\nCurrent Mapping: Pixel Size",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 23,
+        "width" : 24,
+        "x" : 1703,
+        "y" : 1027
+      },
+      "parentRef" : "e9",
+      "ref" : "e115",
+      "role" : "AXCheckBox",
+      "rowLabel" : "Fit View (87,6 %)",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -898
+      },
+      "parentRef" : "e49",
+      "ref" : "e116",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -882
+      },
+      "parentRef" : "e49",
+      "ref" : "e117",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -866
+      },
+      "parentRef" : "e49",
+      "ref" : "e118",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -850
+      },
+      "parentRef" : "e49",
+      "ref" : "e119",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -834
+      },
+      "parentRef" : "e49",
+      "ref" : "e120",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -818
+      },
+      "parentRef" : "e49",
+      "ref" : "e121",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -802
+      },
+      "parentRef" : "e49",
+      "ref" : "e122",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -786
+      },
+      "parentRef" : "e49",
+      "ref" : "e123",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -770
+      },
+      "parentRef" : "e49",
+      "ref" : "e124",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -754
+      },
+      "parentRef" : "e49",
+      "ref" : "e125",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -738
+      },
+      "parentRef" : "e49",
+      "ref" : "e126",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -722
+      },
+      "parentRef" : "e49",
+      "ref" : "e127",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -706
+      },
+      "parentRef" : "e49",
+      "ref" : "e128",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -690
+      },
+      "parentRef" : "e49",
+      "ref" : "e129",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -674
+      },
+      "parentRef" : "e49",
+      "ref" : "e130",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -658
+      },
+      "parentRef" : "e49",
+      "ref" : "e131",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -642
+      },
+      "parentRef" : "e49",
+      "ref" : "e132",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -626
+      },
+      "parentRef" : "e49",
+      "ref" : "e133",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -610
+      },
+      "parentRef" : "e49",
+      "ref" : "e134",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -594
+      },
+      "parentRef" : "e49",
+      "ref" : "e135",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -578
+      },
+      "parentRef" : "e49",
+      "ref" : "e136",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : -517,
+        "y" : -562
+      },
+      "parentRef" : "e49",
+      "ref" : "e137",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 29,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 0,
+        "width" : 0,
+        "x" : 0,
+        "y" : 0
+      },
+      "parentRef" : "e57",
+      "ref" : "e138",
+      "role" : "AXList",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 214,
+        "x" : 1512,
+        "y" : 415
+      },
+      "parentRef" : "e61",
+      "ref" : "e139",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "Malebene 1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 22,
+        "x" : 1468,
+        "y" : 415
+      },
+      "parentRef" : "e61",
+      "ref" : "e140",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "Malebene 1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 22,
+        "x" : 1490,
+        "y" : 415
+      },
+      "parentRef" : "e61",
+      "ref" : "e141",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "Malebene 1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 214,
+        "x" : 1512,
+        "y" : 442
+      },
+      "parentRef" : "e61",
+      "ref" : "e142",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "Background",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 22,
+        "x" : 1468,
+        "y" : 442
+      },
+      "parentRef" : "e61",
+      "ref" : "e143",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "Background",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 22,
+        "x" : 1490,
+        "y" : 442
+      },
+      "parentRef" : "e61",
+      "ref" : "e144",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "Background",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 12,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 0,
+        "width" : 0,
+        "x" : 0,
+        "y" : 0
+      },
+      "parentRef" : "e68",
+      "ref" : "e145",
+      "role" : "AXList",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 1,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 302,
+        "width" : 260,
+        "x" : 1467,
+        "y" : 697
+      },
+      "parentRef" : "e72",
+      "ref" : "e146",
+      "role" : "AXList",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 18,
+        "width" : 22,
+        "x" : 1604,
+        "y" : 1001
+      },
+      "parentRef" : "e73",
+      "ref" : "e147",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 29,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 0,
+        "width" : 0,
+        "x" : 0,
+        "y" : 0
+      },
+      "parentRef" : "e86",
+      "ref" : "e148",
+      "role" : "AXList",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Ebenen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 67,
+        "x" : -906,
+        "y" : -462
+      },
+      "parentRef" : "e98",
+      "ref" : "e149",
+      "role" : "AXRadioButton",
+      "selected" : false,
+      "title" : "Ebenen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Pinsel-Voreinstellungen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 100,
+        "x" : -600,
+        "y" : -465
+      },
+      "parentRef" : "e100",
+      "ref" : "e150",
+      "role" : "AXRadioButton",
+      "selected" : false,
+      "title" : "Pinsel-Voreinstellungen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Erweiterter Farbwähler",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 142,
+        "x" : 1466,
+        "y" : 101
+      },
+      "parentRef" : "e101",
+      "ref" : "e151",
+      "role" : "AXRadioButton",
+      "selected" : false,
+      "title" : "Erweiterter Farbwähler",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Werkzeugoptionen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 27,
+        "width" : 120,
+        "x" : 1608,
+        "y" : 101
+      },
+      "parentRef" : "e101",
+      "ref" : "e152",
+      "role" : "AXRadioButton",
+      "selected" : false,
+      "title" : "Werkzeugoptionen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 2,
+      "depth" : 2,
+      "description" : "",
+      "enabled" : true,
+      "focused" : true,
+      "frame" : {
+        "height" : 922,
+        "width" : 1388,
+        "x" : 72,
+        "y" : 101
+      },
+      "parentRef" : "e102",
+      "ref" : "e153",
+      "role" : "AXGroup",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 1,
+      "depth" : 2,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 14,
+        "width" : 14,
+        "x" : 55,
+        "y" : 42
+      },
+      "parentRef" : "e104",
+      "ref" : "e154",
+      "role" : "AXGroup",
+      "selected" : false,
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 0
+      },
+      "parentRef" : "e107",
+      "ref" : "e155",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Keine",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 24
+      },
+      "parentRef" : "e107",
+      "ref" : "e156",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Basic",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 48
+      },
+      "parentRef" : "e107",
+      "ref" : "e157",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Gewichtet",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 72
+      },
+      "parentRef" : "e107",
+      "ref" : "e158",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Stabilisierer",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 96
+      },
+      "parentRef" : "e107",
+      "ref" : "e159",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Pixel",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 102,
+        "x" : 1501,
+        "y" : 1026
+      },
+      "parentRef" : "e113",
+      "ref" : "e160",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "value" : "Fit View (87,6 %)",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 26,
+        "width" : 16,
+        "x" : 1603,
+        "y" : 1026
+      },
+      "parentRef" : "e113",
+      "ref" : "e161",
+      "role" : "AXImage",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 0
+      },
+      "parentRef" : "e138",
+      "ref" : "e162",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Favoriten",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 16
+      },
+      "parentRef" : "e138",
+      "ref" : "e163",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Abdunkeln",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 32
+      },
+      "parentRef" : "e138",
+      "ref" : "e164",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Addition",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 48
+      },
+      "parentRef" : "e138",
+      "ref" : "e165",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Aufhellen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 64
+      },
+      "parentRef" : "e138",
+      "ref" : "e166",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Dividieren",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 80
+      },
+      "parentRef" : "e138",
+      "ref" : "e167",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Farbe",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 96
+      },
+      "parentRef" : "e138",
+      "ref" : "e168",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Farbig abwedeln",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 112
+      },
+      "parentRef" : "e138",
+      "ref" : "e169",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Leuchtkraft",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 128
+      },
+      "parentRef" : "e138",
+      "ref" : "e170",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Multiplizieren",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 144
+      },
+      "parentRef" : "e138",
+      "ref" : "e171",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Nachbelichten",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 160
+      },
+      "parentRef" : "e138",
+      "ref" : "e172",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Normal",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 176
+      },
+      "parentRef" : "e138",
+      "ref" : "e173",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Overlay",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 192
+      },
+      "parentRef" : "e138",
+      "ref" : "e174",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Radieren",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 208
+      },
+      "parentRef" : "e138",
+      "ref" : "e175",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Screen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 224
+      },
+      "parentRef" : "e138",
+      "ref" : "e176",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Sättigung",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 240
+      },
+      "parentRef" : "e138",
+      "ref" : "e177",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Weiches Licht (SVG)",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 256
+      },
+      "parentRef" : "e138",
+      "ref" : "e178",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Abdunkeln",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 272
+      },
+      "parentRef" : "e138",
+      "ref" : "e179",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Arithmetik",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 288
+      },
+      "parentRef" : "e138",
+      "ref" : "e180",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Aufhellen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 304
+      },
+      "parentRef" : "e138",
+      "ref" : "e181",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Binär",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 320
+      },
+      "parentRef" : "e138",
+      "ref" : "e182",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "HSI",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 336
+      },
+      "parentRef" : "e138",
+      "ref" : "e183",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "HSL",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 352
+      },
+      "parentRef" : "e138",
+      "ref" : "e184",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "HSV",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 368
+      },
+      "parentRef" : "e138",
+      "ref" : "e185",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "HSY",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 384
+      },
+      "parentRef" : "e138",
+      "ref" : "e186",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Mischen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 400
+      },
+      "parentRef" : "e138",
+      "ref" : "e187",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Modulo",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 416
+      },
+      "parentRef" : "e138",
+      "ref" : "e188",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Negativ",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 432
+      },
+      "parentRef" : "e138",
+      "ref" : "e189",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Quadratisch",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 640,
+        "x" : 0,
+        "y" : 448
+      },
+      "parentRef" : "e138",
+      "ref" : "e190",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Verschiedenes",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 0
+      },
+      "parentRef" : "e145",
+      "ref" : "e191",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Alle",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 24
+      },
+      "parentRef" : "e145",
+      "ref" : "e192",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "All untagged",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 48
+      },
+      "parentRef" : "e145",
+      "ref" : "e193",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Digital",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 72
+      },
+      "parentRef" : "e145",
+      "ref" : "e194",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "FX",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 96
+      },
+      "parentRef" : "e145",
+      "ref" : "e195",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Malen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 120
+      },
+      "parentRef" : "e145",
+      "ref" : "e196",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Pixel Art",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 144
+      },
+      "parentRef" : "e145",
+      "ref" : "e197",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Radierer",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 168
+      },
+      "parentRef" : "e145",
+      "ref" : "e198",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "RGBA",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 192
+      },
+      "parentRef" : "e145",
+      "ref" : "e199",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Skizzieren",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 216
+      },
+      "parentRef" : "e145",
+      "ref" : "e200",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Texturen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 240
+      },
+      "parentRef" : "e145",
+      "ref" : "e201",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Tusche",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 24,
+        "width" : 753,
+        "x" : 0,
+        "y" : 264
+      },
+      "parentRef" : "e145",
+      "ref" : "e202",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "★ Meine Favoriten",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 60,
+        "width" : 60,
+        "x" : 1468,
+        "y" : 698
+      },
+      "parentRef" : "e146",
+      "ref" : "e203",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "689",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 36
+      },
+      "parentRef" : "e148",
+      "ref" : "e204",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Favoriten",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 52
+      },
+      "parentRef" : "e148",
+      "ref" : "e205",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Abdunkeln",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 68
+      },
+      "parentRef" : "e148",
+      "ref" : "e206",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Addition",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 84
+      },
+      "parentRef" : "e148",
+      "ref" : "e207",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Aufhellen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 100
+      },
+      "parentRef" : "e148",
+      "ref" : "e208",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Dividieren",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 116
+      },
+      "parentRef" : "e148",
+      "ref" : "e209",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Farbe",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 132
+      },
+      "parentRef" : "e148",
+      "ref" : "e210",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Farbig abwedeln",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 148
+      },
+      "parentRef" : "e148",
+      "ref" : "e211",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Leuchtkraft",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 164
+      },
+      "parentRef" : "e148",
+      "ref" : "e212",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Multiplizieren",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 180
+      },
+      "parentRef" : "e148",
+      "ref" : "e213",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Nachbelichten",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 196
+      },
+      "parentRef" : "e148",
+      "ref" : "e214",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Normal",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 212
+      },
+      "parentRef" : "e148",
+      "ref" : "e215",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Overlay",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 228
+      },
+      "parentRef" : "e148",
+      "ref" : "e216",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Radieren",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 244
+      },
+      "parentRef" : "e148",
+      "ref" : "e217",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Screen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 260
+      },
+      "parentRef" : "e148",
+      "ref" : "e218",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Sättigung",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 276
+      },
+      "parentRef" : "e148",
+      "ref" : "e219",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Weiches Licht (SVG)",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 292
+      },
+      "parentRef" : "e148",
+      "ref" : "e220",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Abdunkeln",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 308
+      },
+      "parentRef" : "e148",
+      "ref" : "e221",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Arithmetik",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 324
+      },
+      "parentRef" : "e148",
+      "ref" : "e222",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Aufhellen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 340
+      },
+      "parentRef" : "e148",
+      "ref" : "e223",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Binär",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 356
+      },
+      "parentRef" : "e148",
+      "ref" : "e224",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "HSI",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 372
+      },
+      "parentRef" : "e148",
+      "ref" : "e225",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "HSL",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 388
+      },
+      "parentRef" : "e148",
+      "ref" : "e226",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "HSV",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 404
+      },
+      "parentRef" : "e148",
+      "ref" : "e227",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "HSY",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 420
+      },
+      "parentRef" : "e148",
+      "ref" : "e228",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Mischen",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 436
+      },
+      "parentRef" : "e148",
+      "ref" : "e229",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Modulo",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 452
+      },
+      "parentRef" : "e148",
+      "ref" : "e230",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Negativ",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 468
+      },
+      "parentRef" : "e148",
+      "ref" : "e231",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Quadratisch",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 240,
+        "x" : 352,
+        "y" : 484
+      },
+      "parentRef" : "e148",
+      "ref" : "e232",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "title" : "Verschiedenes",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 14,
+        "width" : 1374,
+        "x" : 72,
+        "y" : 1009
+      },
+      "parentRef" : "e153",
+      "ref" : "e233",
+      "role" : "AXScrollBar",
+      "selected" : false,
+      "title" : "",
+      "value" : "-358",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "description" : "",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 876,
+        "width" : 14,
+        "x" : 1446,
+        "y" : 133
+      },
+      "parentRef" : "e153",
+      "ref" : "e234",
+      "role" : "AXScrollBar",
+      "selected" : false,
+      "title" : "",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 14,
+        "width" : 14,
+        "x" : 55,
+        "y" : 42
+      },
+      "parentRef" : "e154",
+      "ref" : "e235",
+      "role" : "AXGroup",
+      "selected" : false,
+      "windowRef" : "w1"
+    }
+  ],
+  "focusedRef" : "e153",
+  "id" : 1,
+  "truncated" : false,
+  "windows" : [
+    {
+      "frame" : {
+        "height" : 1021,
+        "width" : 1728,
+        "x" : 0,
+        "y" : 33
+      },
+      "isFocused" : true,
+      "isMain" : true,
+      "ref" : "w1",
+      "role" : "AXWindow",
+      "subrole" : "AXStandardWindow",
+      "title" : " [Nicht gespeichert]  (21,5 MiB) *",
+      "windowId" : 30668
+    }
+  ]
+}

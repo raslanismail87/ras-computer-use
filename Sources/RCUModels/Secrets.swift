@@ -1,0 +1,140 @@
+import Foundation
+
+/// Resolves model credentials without ever exposing them. Files must be regular, owned by the user, not symlinks and not
+/// readable or writable by group/others.
+public enum Secrets {
+    public struct Resolution: Sendable {
+        public var key: String?
+        public var source: String?
+        public var searched: [String]
+        public var warnings: [String]
+    }
+
+    public static let variable = "OPENROUTER_API_KEY"
+    public static let inceptionVariable = "INCEPTION_API_KEY"
+
+    /// The repository checkout this binary was built from (development fallback only).
+    public static let devCheckoutRoot: String = {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<3 { url.deleteLastPathComponent() }
+        return url.path
+    }()
+
+    public static func userEnvPath(environment: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()) -> String {
+        let base = environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? home + "/.config"
+        return base + "/ras-computer-use/.env"
+    }
+
+    public static func userInceptionEnvPath(environment: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()) -> String {
+        userEnvPath(environment: environment, home: home) + ".inception"
+    }
+
+    public static func resolve(environment: [String: String] = ProcessInfo.processInfo.environment,
+                               home: String = NSHomeDirectory(), devRoot: String? = devCheckoutRoot) -> Resolution {
+        resolve(variable: variable, overrideVariable: "RCU_ENV_FILE", filename: ".env",
+                userPath: userEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
+    }
+
+    public static func resolveInception(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                        home: String = NSHomeDirectory(), devRoot: String? = devCheckoutRoot) -> Resolution {
+        resolve(variable: inceptionVariable, overrideVariable: "RCU_INCEPTION_ENV_FILE", filename: ".env.inception",
+                userPath: userInceptionEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
+    }
+
+    private static func resolve(variable: String, overrideVariable: String, filename: String,
+                                userPath: String, environment: [String: String], devRoot: String?) -> Resolution {
+        var searched: [String] = []
+        var warnings: [String] = []
+        searched.append("$\(variable)")
+        if let v = environment[variable]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+            return Resolution(key: v, source: "environment", searched: searched, warnings: warnings)
+        }
+        var files: [String] = []
+        if let explicit = environment[overrideVariable], !explicit.isEmpty { files.append((explicit as NSString).expandingTildeInPath) }
+        files.append(userPath)
+        // Plugin data directories are only trusted when they belong to this plugin (a session may export another plugin's).
+        for data in [environment["PLUGIN_DATA"], environment["CLAUDE_PLUGIN_DATA"]].compactMap({ $0 })
+            where !data.isEmpty && data.lowercased().contains("ras-computer-use") {
+            files.append(data + "/" + filename)
+        }
+        if let project = environment["CLAUDE_PROJECT_DIR"], !project.isEmpty { files.append(project + "/" + filename) }
+        if let devRoot { files.append(devRoot + "/" + filename) }
+        for path in files {
+            searched.append(path)
+            guard FileManager.default.fileExists(atPath: path) || isSymlink(path) else { continue }
+            if let reason = unsafeReason(path) {
+                warnings.append("ignored \(path): \(reason)")
+                continue
+            }
+            if let value = parse(path: path, key: variable) {
+                return Resolution(key: value, source: path, searched: searched, warnings: warnings)
+            }
+        }
+        return Resolution(key: nil, source: nil, searched: searched, warnings: warnings)
+    }
+
+    static func isSymlink(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    /// Nil when the file is safe to read.
+    static func unsafeReason(_ path: String) -> String? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return "cannot stat" }
+        if (st.st_mode & S_IFMT) == S_IFLNK { return "is a symlink" }
+        if (st.st_mode & S_IFMT) != S_IFREG { return "not a regular file" }
+        if st.st_uid != getuid() { return "not owned by the current user" }
+        if st.st_mode & 0o077 != 0 { return "accessible by group or others (chmod 600)" }
+        return nil
+    }
+
+    static func parse(path: String, key: String) -> String? {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        for raw in text.split(whereSeparator: \.isNewline) {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#") || line.isEmpty { continue }
+            if line.hasPrefix("export ") { line = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
+            guard let eq = line.firstIndex(of: "="), line[..<eq].trimmingCharacters(in: .whitespaces) == key else { continue }
+            var value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if let f = value.first, f == "\"" || f == "'", let close = value.dropFirst().firstIndex(of: f) {
+                value = String(value[value.index(after: value.startIndex)..<close])
+            } else if let hash = value.range(of: " #") {
+                value = String(value[..<hash.lowerBound]).trimmingCharacters(in: .whitespaces)
+            }
+            return value.isEmpty ? nil : value
+        }
+        return nil
+    }
+
+    /// Copies the key from `source` into the per-user env file (0600, directory 0700). Returns the destination path.
+    @discardableResult
+    public static func installUserEnv(from source: String, environment: [String: String] = ProcessInfo.processInfo.environment,
+                                      home: String = NSHomeDirectory()) throws -> String {
+        let src = (source as NSString).expandingTildeInPath
+        if let reason = unsafeReason(src), reason != "accessible by group or others (chmod 600)" {
+            throw ModelSetupError("refusing to read \(src): \(reason)")
+        }
+        guard let value = parse(path: src, key: variable) else { throw ModelSetupError("\(variable) not found in \(src)") }
+        let dest = userEnvPath(environment: environment, home: home)
+        let dir = (dest as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let tmp = dest + ".tmp"
+        FileManager.default.createFile(atPath: tmp, contents: Data("\(variable)=\(value)\n".utf8), attributes: [.posixPermissions: 0o600])
+        _ = try? FileManager.default.removeItem(atPath: dest)
+        try FileManager.default.moveItem(atPath: tmp, toPath: dest)
+        return dest
+    }
+
+    /// Removes anything that looks like the key from text that may reach logs or tool results.
+    public static func redact(_ text: String, key: String?) -> String {
+        var out = text
+        if let key, key.count > 8 { out = out.replacingOccurrences(of: key, with: "‹redacted›") }
+        return out.replacingOccurrences(of: #"(?:sk-or-v1-|sk_)[A-Za-z0-9]{8,}"#, with: "‹redacted›", options: .regularExpression)
+    }
+}
+
+public struct ModelSetupError: Error, CustomStringConvertible {
+    public let description: String
+    public init(_ d: String) { description = d }
+}

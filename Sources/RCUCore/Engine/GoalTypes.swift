@@ -1,0 +1,186 @@
+import Foundation
+
+public enum RiskClass: String, Codable, Sendable, CaseIterable {
+    case delete, overwrite, send, purchase, discard, quit, system, settings
+}
+
+public struct GoalRequest: Sendable {
+    public var app: String?
+    public var goal: String
+    public var successCriterion: String?
+    public var timeBudgetMs: Int
+    public var maxSteps: Int
+    public var allow: Set<RiskClass>
+    public var delivery: DeliveryPreference
+    public var restoreFocus: Bool
+
+    public init(app: String?, goal: String, successCriterion: String? = nil, timeBudgetMs: Int = 45_000, maxSteps: Int = 40,
+                allow: Set<RiskClass> = [], delivery: DeliveryPreference = .backgroundFirst, restoreFocus: Bool = true) {
+        self.app = app
+        self.goal = goal
+        self.successCriterion = successCriterion
+        self.timeBudgetMs = timeBudgetMs
+        self.maxSteps = maxSteps
+        self.allow = allow
+        self.delivery = delivery
+        self.restoreFocus = restoreFocus
+    }
+}
+
+public enum GoalStatus: String, Codable, Sendable {
+    case succeeded
+    case failed
+    case needsConfirmation = "needs_confirmation"
+    case needsHelp = "needs_help"
+}
+
+public struct StepRecord: Codable, Sendable {
+    public var id: Int
+    public var description: String
+    public var outcome: String
+    public var mode: DeliveryMode?
+    public var resolvedVia: String?
+    public var ms: Double
+
+    public init(id: Int, description: String, outcome: String, mode: DeliveryMode? = nil, resolvedVia: String? = nil, ms: Double) {
+        self.id = id
+        self.description = description
+        self.outcome = outcome
+        self.mode = mode
+        self.resolvedVia = resolvedVia
+        self.ms = ms
+    }
+}
+
+/// Where a run's time went. The phase fields are elapsed wall-clock spans, each moment counted once (an observation
+/// taken inside an action counts as observation only), so they add up to the run. Provider fields are cumulative: parallel
+/// drafts and hedged requests overlap, so they can exceed the elapsed planning or judging time.
+///
+/// Compatibility: before October 2026 `planMs` and `judgeMs` summed the latencies of the answers used (cumulative) and
+/// `engineMs` was clamped at zero; they are now elapsed spans, and the cumulative sums are `planProviderMs` and
+/// `judgeProviderMs`.
+public struct Timing: Codable, Sendable {
+    public var totalMs: Double = 0
+    public var observeMs: Double = 0
+    public var planMs: Double = 0
+    public var judgeMs: Double = 0
+    public var actionMs: Double = 0
+    public var waitMs: Double = 0
+    public var planProviderMs: Double = 0
+    public var judgeProviderMs: Double = 0
+    public var planningCalls = 0
+    public var judgeCalls = 0
+    /// Logical planning rounds (a first plan, each replan); each may send several provider requests.
+    public var planningRounds = 0
+    /// Every provider request the run started, by terminal outcome ("ok", "timeout", "cancelled", "http 503", …).
+    public var requests = 0
+    public var requestOutcomes: [String: Int] = [:]
+    /// Provider-reported cost of the requests that reported one; `costComplete` is false when some did not.
+    public var modelCost: Double = 0
+    public var costComplete = true
+
+    public init() {}
+
+    public mutating func add(_ usage: ModelUsage, planning: Bool) {
+        if planning {
+            planProviderMs += usage.latencyMs
+            planningCalls += 1
+        } else {
+            judgeProviderMs += usage.latencyMs
+            judgeCalls += 1
+        }
+        modelCost += usage.cost
+        if !usage.costReported { costComplete = false }
+    }
+
+    /// Takes the request counts and the known cost from the operation's ledger (every attempt, not only answers used).
+    public mutating func account(_ ledger: RequestLedger) {
+        let attempts = ledger.attempts
+        guard !attempts.isEmpty else { return }
+        requests = attempts.count
+        requestOutcomes = Dictionary(grouping: attempts, by: \.outcome).mapValues(\.count)
+        modelCost = attempts.compactMap(\.cost).reduce(0, +)
+        costComplete = attempts.allSatisfy { $0.cost != nil }
+    }
+
+    /// Time inside no phase: the engine's own work. Never clamped: a negative value would expose mis-attributed spans.
+    public var engineMs: Double { totalMs - observeMs - planMs - judgeMs - actionMs - waitMs }
+}
+
+public struct SkillUse: Codable, Sendable {
+    public var template: String
+    public var replayed: Bool
+    public var learned: Bool
+}
+
+public enum Verification: String, Codable, Sendable {
+    case verified
+    case unverified
+    /// A question was answered from what the app shows: the steps' checks held, but nothing checked the answer itself.
+    case answerShown = "answer_shown"
+}
+
+public struct GoalResult: Codable, Sendable {
+    public var status: GoalStatus
+    public var summary: String
+    public var steps: [StepRecord]
+    public var timing: Timing
+    public var observation: String?
+    public var pending: String?
+    public var skill: SkillUse?
+    public var app: String?
+    /// Why the goal stopped acting before it finished (cancelled or out of time); never set on success.
+    public var cancellation: String?
+    /// Set when all steps ran: whether checks proved the goal's outcome. `succeeded` always means verified.
+    public var verification: Verification?
+    /// The goal's obligations that no check proved.
+    public var unresolved: [String]?
+
+    public init(status: GoalStatus, summary: String, steps: [StepRecord] = [], timing: Timing = Timing(), observation: String? = nil,
+                pending: String? = nil, skill: SkillUse? = nil, app: String? = nil) {
+        self.status = status
+        self.summary = summary
+        self.steps = steps
+        self.timing = timing
+        self.observation = observation
+        self.pending = pending
+        self.skill = skill
+        self.app = app
+    }
+
+    /// Compact text for agents: status, summary, step outcomes and timing in a few lines.
+    public var compactText: String {
+        var lines = ["status: \(status.rawValue)", "summary: \(summary)"]
+        if let pending { lines.append("pending: \(pending)") }
+        if let cancellation { lines.append("cancelled: \(cancellation)") }
+        if let verification { lines.append("verification: \(verification.rawValue)" + (unresolved.map { " (unproven: \($0.joined(separator: "; ")))" } ?? "")) }
+        if let skill { lines.append("skill: \(skill.replayed ? "replayed" : "planned") \"\(skill.template)\"\(skill.learned ? " (learned)" : "")") }
+        for s in steps { lines.append("  \(s.id). \(s.description) → \(s.outcome)\(s.mode.map { " [\($0.rawValue)]" } ?? "") \(Int(s.ms)) ms") }
+        lines.append(String(format: "timing: total %.0f ms (plan %.0f ms in %d round(s), judge %.0f ms, actions %.0f ms, waits %.0f ms, observe %.0f ms, engine %.0f ms); provider time plan %.0f ms ×%d, judge %.0f ms ×%d; %d request(s)%@, cost %@$%.5f",
+                            timing.totalMs, timing.planMs, timing.planningRounds, timing.judgeMs, timing.actionMs, timing.waitMs,
+                            timing.observeMs, timing.engineMs, timing.planProviderMs, timing.planningCalls, timing.judgeProviderMs,
+                            timing.judgeCalls, timing.requests,
+                            timing.requestOutcomes.filter { $0.key != "ok" }.isEmpty ? "" : " (" + timing.requestOutcomes.sorted { $0.key < $1.key }.map { "\($0.value) \($0.key)" }.joined(separator: ", ") + ")",
+                            timing.costComplete ? "" : "at least ", timing.modelCost))
+        if let observation { lines.append("observation:\n\(observation)") }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// Locates controls visually when accessibility cannot name them (implemented with Set-of-Mark + a visual judge).
+public protocol VisualGrounder: Sendable {
+    func ground(_ description: String, app: AppRef, region: ScreenRect?, hints: [ScreenRect], covered: [ScreenRect]) async throws -> (rect: ScreenRect, probability: Double, usage: ModelUsage)?
+    /// Picks which of several candidate rectangles matches the description (ambiguity resolution).
+    func choose(_ description: String, app: AppRef, candidates: [ScreenRect]) async throws -> (index: Int, probability: Double, usage: ModelUsage)?
+    /// Probability that the control at `rect` is the described one (the confirming question of an uncertain choice).
+    func confirm(_ description: String, app: AppRef, rect: ScreenRect) async throws -> (pYes: Double, usage: ModelUsage)?
+}
+
+extension VisualGrounder {
+    public func confirm(_ description: String, app: AppRef, rect: ScreenRect) async throws -> (pYes: Double, usage: ModelUsage)? { nil }
+}
+
+/// Answers yes/no questions about the app's current screen (used for `check` expectations).
+public protocol ScreenChecker: Sendable {
+    func check(_ question: String, app: AppRef, detail: Bool) async throws -> (pYes: Double, usage: ModelUsage)
+}

@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    # Needs Xcode 26 (Swift 6.2). The unit tests use fakes and need no permissions or API keys.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Build
+        run: swift build -c release
+
+      - name: Test
+        run: swift test
+
+      - name: Test RCUPaint
+        working-directory: Packages/RCUPaint
+        run: swift test
+
+      - name: Check plugin manifests
+        run: |
+          for f in .claude-plugin/marketplace.json plugin/ras-computer-use/.claude-plugin/plugin.json \
+                   plugin/ras-computer-use/.codex-plugin/plugin.json plugin/ras-computer-use/plugin.json \
+                   plugin/ras-computer-use/.mcp.json plugin/ras-computer-use/mcp.json; do
+            python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$f" && echo "ok $f"
+          done
+          test -x plugin/ras-computer-use/bin/rcu-mcp

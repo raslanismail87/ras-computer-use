@@ -1,0 +1,11 @@
+#!/bin/sh
+# Starts the plugin's MCP server. The rcu binary is built from source (make plugin), so a missing one is explained.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+binary="$root/libexec/rcu"
+if [ ! -x "$binary" ]; then
+    echo "ras-computer-use: the rcu binary is missing ($binary)." >&2
+    echo "Build it in a checkout of the repository with 'make plugin' (needs Xcode 26 / Swift 6.2), then restart the host." >&2
+    echo "Codex keeps a copy of the plugin: remove and add the plugin again after building." >&2
+    exit 1
+fi
+exec "$binary" mcp "$@"

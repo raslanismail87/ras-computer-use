@@ -1,0 +1,24 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ras-computer-use",
+  "version": "0.1.0",
+  "description": "Fast macOS computer use: hand over a whole UI task in one call; it plans, acts in the background where possible, waits on events and verifies.",
+  "author": {
+    "name": "Raslan Ismail"
+  },
+  "keywords": ["computer-use", "macos", "automation", "accessibility", "mcp"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Ras Computer Use",
+        "shortDescription": "Drive macOS apps with one call per task",
+        "developerName": "Raslan Ismail",
+        "category": "Productivity",
+        "defaultPrompt": [
+          "In TextEdit, create a new document, type a short note and save it to the Desktop.",
+          "Look at the frontmost app and tell me which window is focused."
+        ]
+      }
+    }
+  }
+}

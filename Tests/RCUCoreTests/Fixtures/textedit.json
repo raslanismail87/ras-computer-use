@@ -1,0 +1,969 @@
+{
+  "app" : {
+    "bundleId" : "com.apple.TextEdit",
+    "name" : "TextEdit",
+    "pid" : 35112
+  },
+  "capturedAt" : 813518325.866061,
+  "durationMs" : 29.839833,
+  "elements" : [
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 4,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 420,
+        "width" : 586,
+        "x" : 185,
+        "y" : 151
+      },
+      "identifier" : "_NS:8",
+      "ref" : "e1",
+      "role" : "AXScrollArea",
+      "selected" : false,
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 4,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 22,
+        "width" : 85,
+        "x" : 192,
+        "y" : 122
+      },
+      "ref" : "e2",
+      "role" : "AXGroup",
+      "selected" : false,
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress",
+        "Name:Farben einblenden\nTarget:0x0\nSelector:(null)"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Textfarbe",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 22,
+        "width" : 22,
+        "x" : 280,
+        "y" : 122
+      },
+      "ref" : "e3",
+      "role" : "AXColorWell",
+      "selected" : false,
+      "value" : "rgb 0 0 0 1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress",
+        "Name:Farben einblenden\nTarget:0x0\nSelector:(null)"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Texthintergrundfarbe",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 22,
+        "width" : 22,
+        "x" : 305,
+        "y" : 122
+      },
+      "ref" : "e4",
+      "role" : "AXColorWell",
+      "selected" : false,
+      "value" : "rgb 1 1 1 1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress",
+        "AXShowMenu"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Schriftschnitt",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 22,
+        "width" : 82,
+        "x" : 330,
+        "y" : 122
+      },
+      "ref" : "e5",
+      "role" : "AXPopUpButton",
+      "selected" : false,
+      "value" : "Helvetica",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress",
+        "AXShowMenu"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Stil",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 22,
+        "width" : 82,
+        "x" : 415,
+        "y" : 122
+      },
+      "ref" : "e6",
+      "role" : "AXPopUpButton",
+      "selected" : false,
+      "value" : "Regular",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXConfirm"
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "description" : "Schriftgröße",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 22,
+        "width" : 52,
+        "x" : 500,
+        "y" : 122
+      },
+      "ref" : "e7",
+      "role" : "AXComboBox",
+      "selected" : false,
+      "value" : "12",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 4,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 22,
+        "width" : 85,
+        "x" : 555,
+        "y" : 122
+      },
+      "ref" : "e8",
+      "role" : "AXGroup",
+      "selected" : false,
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Listenstil",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 22,
+        "width" : 48,
+        "x" : 643,
+        "y" : 122
+      },
+      "ref" : "e9",
+      "role" : "AXMenuButton",
+      "selected" : false,
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress",
+        "AXShowMenu"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Zeilenabstand",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 22,
+        "width" : 53,
+        "x" : 694,
+        "y" : 122
+      },
+      "ref" : "e10",
+      "role" : "AXPopUpButton",
+      "selected" : false,
+      "value" : "1,0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 193,
+        "y" : 91
+      },
+      "ref" : "e11",
+      "role" : "AXButton",
+      "selected" : false,
+      "subrole" : "AXCloseButton",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 1,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 239,
+        "y" : 91
+      },
+      "ref" : "e12",
+      "role" : "AXButton",
+      "selected" : false,
+      "subrole" : "AXFullScreenButton",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 216,
+        "y" : 91
+      },
+      "ref" : "e13",
+      "role" : "AXButton",
+      "selected" : false,
+      "subrole" : "AXMinimizeButton",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "description" : "Dokumentaktionen",
+      "enabled" : false,
+      "focused" : false,
+      "frame" : {
+        "height" : 19.5,
+        "width" : 12,
+        "x" : 348,
+        "y" : 88.5
+      },
+      "ref" : "e14",
+      "role" : "AXMenuButton",
+      "rowLabel" : "Ohne Titel 2",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 1,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 17.310546875,
+        "width" : 82,
+        "x" : 267,
+        "y" : 89.689453125
+      },
+      "ref" : "e15",
+      "role" : "AXStaticText",
+      "selected" : false,
+      "value" : "Ohne Titel 2",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "enabled" : true,
+      "focused" : true,
+      "frame" : {
+        "height" : 382,
+        "width" : 586,
+        "x" : 185,
+        "y" : 183
+      },
+      "identifier" : "First Text View",
+      "parentRef" : "e1",
+      "ref" : "e16",
+      "role" : "AXTextArea",
+      "selected" : false,
+      "value" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "enabled" : false,
+      "focused" : false,
+      "frame" : {
+        "height" : 19,
+        "width" : 573,
+        "x" : 191.5,
+        "y" : 553
+      },
+      "identifier" : "_NS:24",
+      "parentRef" : "e1",
+      "ref" : "e17",
+      "role" : "AXScrollBar",
+      "selected" : false,
+      "value" : "0.1851851791143417",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "enabled" : false,
+      "focused" : false,
+      "frame" : {
+        "height" : 382.5,
+        "width" : 19,
+        "x" : 753,
+        "y" : 182
+      },
+      "identifier" : "_NS:27",
+      "parentRef" : "e1",
+      "ref" : "e18",
+      "role" : "AXScrollBar",
+      "selected" : false,
+      "value" : "0.615384578704834",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 15,
+      "depth" : 2,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 32,
+        "width" : 586,
+        "x" : 185,
+        "y" : 151
+      },
+      "parentRef" : "e1",
+      "ref" : "e19",
+      "role" : "AXRuler",
+      "selected" : false,
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Fett",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 20,
+        "width" : 20,
+        "x" : 193,
+        "y" : 123
+      },
+      "parentRef" : "e2",
+      "ref" : "e20",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "subrole" : "AXSegment",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Kursiv",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 20,
+        "width" : 20,
+        "x" : 214,
+        "y" : 123
+      },
+      "parentRef" : "e2",
+      "ref" : "e21",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "subrole" : "AXSegment",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Unterstrichen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 20,
+        "width" : 20,
+        "x" : 235,
+        "y" : 123
+      },
+      "parentRef" : "e2",
+      "ref" : "e22",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "subrole" : "AXSegment",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Durchgestrichen",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 20,
+        "width" : 20,
+        "x" : 256,
+        "y" : 123
+      },
+      "parentRef" : "e2",
+      "ref" : "e23",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "subrole" : "AXSegment",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Schriftgröße",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 13.5,
+        "width" : 19.5,
+        "x" : 528.5,
+        "y" : 126
+      },
+      "parentRef" : "e7",
+      "ref" : "e24",
+      "role" : "AXButton",
+      "selected" : false,
+      "title" : "",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Linksbündig",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 20,
+        "width" : 20,
+        "x" : 556,
+        "y" : 123
+      },
+      "parentRef" : "e8",
+      "ref" : "e25",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "subrole" : "AXSegment",
+      "value" : "1",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Zentrieren",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 20,
+        "width" : 20,
+        "x" : 577,
+        "y" : 123
+      },
+      "parentRef" : "e8",
+      "ref" : "e26",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "subrole" : "AXSegment",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Rechtsbündig",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 20,
+        "width" : 20,
+        "x" : 598,
+        "y" : 123
+      },
+      "parentRef" : "e8",
+      "ref" : "e27",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "subrole" : "AXSegment",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+        "AXPress"
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "description" : "Vollständiger Blocksatz",
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 20,
+        "width" : 20,
+        "x" : 619,
+        "y" : 123
+      },
+      "parentRef" : "e8",
+      "ref" : "e28",
+      "role" : "AXCheckBox",
+      "selected" : false,
+      "subrole" : "AXSegment",
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 2,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 14,
+        "width" : 14,
+        "x" : 240,
+        "y" : 92
+      },
+      "parentRef" : "e12",
+      "ref" : "e29",
+      "role" : "AXGroup",
+      "selected" : false,
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 6,
+        "width" : 9,
+        "x" : 186,
+        "y" : 160
+      },
+      "parentRef" : "e19",
+      "ref" : "e30",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 6,
+        "width" : 9,
+        "x" : 762,
+        "y" : 160
+      },
+      "parentRef" : "e19",
+      "ref" : "e31",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "20.31746031746032",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 10,
+        "width" : 9,
+        "x" : 186,
+        "y" : 156
+      },
+      "parentRef" : "e19",
+      "ref" : "e32",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "0",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 226,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e33",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "1.26984126984127",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 262,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e34",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "2.53968253968254",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 298,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e35",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "3.809523809523809",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 334,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e36",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "5.079365079365079",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 370,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e37",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "6.349206349206349",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 406,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e38",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "7.619047619047619",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 442,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e39",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "8.888888888888889",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 478,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e40",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "10.15873015873016",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 514,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e41",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "11.42857142857143",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 550,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e42",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "12.6984126984127",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 586,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e43",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "13.96825396825397",
+      "windowRef" : "w1"
+    },
+    {
+      "actions" : [
+
+      ],
+      "childCount" : 0,
+      "depth" : 3,
+      "enabled" : true,
+      "focused" : false,
+      "frame" : {
+        "height" : 9,
+        "width" : 6,
+        "x" : 622,
+        "y" : 157
+      },
+      "parentRef" : "e19",
+      "ref" : "e44",
+      "role" : "AXRulerMarker",
+      "selected" : false,
+      "value" : "15.23809523809524",
+      "windowRef" : "w1"
+    }
+  ],
+  "focusedRef" : "e16",
+  "id" : 1,
+  "truncated" : false,
+  "windows" : [
+    {
+      "frame" : {
+        "height" : 488,
+        "width" : 586,
+        "x" : 185,
+        "y" : 83
+      },
+      "isFocused" : true,
+      "isMain" : true,
+      "ref" : "w1",
+      "role" : "AXWindow",
+      "subrole" : "AXStandardWindow",
+      "title" : "Ohne Titel 2",
+      "windowId" : 31095
+    }
+  ]
+}

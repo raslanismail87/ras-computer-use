@@ -1,0 +1,53 @@
+# Credentials: never committed (keys are resolved at runtime by RCUModels.Secrets)
+.env
+.env.*
+
+# Build products
+.build/
+.swiftpm/
+Packages/RCUPaint/.build/
+Packages/RCUPaint/.swiftpm/
+plugin/ras-computer-use/libexec/
+DerivedData/
+*.xcuserstate
+
+# Editors, Python caches and macOS
+.DS_Store
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+
+# Local agent tooling and development history (kept by maintainers, not part of the published project)
+.claude/
+.agents/
+openspec/
+research_notes/
+reports/
+spikes/
+docs/spikes/
+docs/reviews/
+CODEX_HANDOFF.md
+
+# Benchmark and dogfood output: runs, logs, recorded trials, sandboxes and reference pictures
+bench/runs/
+bench/tmp/
+bench/drawings/
+bench/dogfood/logs/
+bench/dogfood/sandbox/
+bench/dogfood/scratch/
+bench/dogfood/results.jsonl
+bench/eval/*.jsonl
+bench/eval/*.json
+bench/eval/evaluation-set.md
+bench/eval/routing-comparison.md
+bench/eval/observation-profile.md
+bench/suite/artifacts/
+bench/suite/derived/
+bench/suite/history/
+bench/suite/history-index.json
+bench/suite/report/
+bench/suite/results/
+bench/suite/sandbox/
+bench/suite/selfcheck/
+bench/suite/trial-logs/

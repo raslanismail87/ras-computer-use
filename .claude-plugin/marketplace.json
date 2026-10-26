@@ -1,0 +1,14 @@
+{
+  "name": "ras-computer-use",
+  "description": "Fast macOS computer use plugin for Claude Code and Codex.",
+  "owner": {
+    "name": "Raslan Ismail"
+  },
+  "plugins": [
+    {
+      "name": "ras-computer-use",
+      "source": "./plugin/ras-computer-use",
+      "description": "Fast macOS computer use for Claude Code and Codex: one call per UI task."
+    }
+  ]
+}

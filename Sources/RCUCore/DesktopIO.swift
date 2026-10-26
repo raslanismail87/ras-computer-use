@@ -1,0 +1,345 @@
+import Foundation
+
+public enum MouseButton: String, Codable, Sendable {
+    case left, right, middle
+}
+
+public enum Modifier: String, Codable, Sendable, CaseIterable {
+    case command, shift, option, control, function
+}
+
+/// A key combination such as `cmd+shift+a`, `shift+backspace`, `return` or `f2`.
+public struct KeyCombo: Codable, Hashable, Sendable, CustomStringConvertible {
+    public var key: String
+    public var modifiers: [Modifier]
+
+    public init(key: String, modifiers: [Modifier] = []) {
+        self.key = key
+        self.modifiers = modifiers
+    }
+
+    public init?(parsing text: String) {
+        let parts = text.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard let last = parts.last else { return nil }
+        var mods: [Modifier] = []
+        for p in parts.dropLast() {
+            switch p {
+            case "cmd", "command", "⌘", "meta", "super": mods.append(.command)
+            case "shift", "⇧": mods.append(.shift)
+            case "alt", "opt", "option", "⌥": mods.append(.option)
+            case "ctrl", "control", "⌃": mods.append(.control)
+            case "fn", "function": mods.append(.function)
+            default: return nil
+            }
+        }
+        key = KeyCombo.canonicalKey(String(last))
+        modifiers = mods
+    }
+
+    public static func canonicalKey(_ k: String) -> String {
+        switch k {
+        case "enter": return "return"
+        case "esc": return "escape"
+        case "del", "delete", "bksp": return "backspace"
+        case "forwarddelete", "forward_delete", "fwddelete": return "forward_delete"
+        case "spacebar": return "space"
+        case "pgup": return "pageup"
+        case "pgdown", "pgdn": return "pagedown"
+        default: return k
+        }
+    }
+
+    public var description: String {
+        let names: [Modifier: String] = [.command: "cmd", .shift: "shift", .option: "option", .control: "ctrl", .function: "fn"]
+        return (modifiers.compactMap { names[$0] } + [key]).joined(separator: "+")
+    }
+}
+
+/// A reference to an accessibility element captured in a specific snapshot.
+public struct ElementHandle: Codable, Hashable, Sendable {
+    public var snapshotId: UInt64
+    public var ref: String
+
+    public init(snapshotId: UInt64, ref: String) {
+        self.snapshotId = snapshotId
+        self.ref = ref
+    }
+}
+
+/// Fully resolved actions: no selectors, only concrete elements and coordinates.
+/// Formatting of a text run (all runs in the range must share a trait for it to be true).
+public struct TextStyle: Sendable, Hashable, Codable {
+    public var bold: Bool
+    public var italic: Bool
+    public var underline: Bool
+    public var strikethrough: Bool
+    public var fontName: String?
+    public var size: Double?
+
+    public init(bold: Bool = false, italic: Bool = false, underline: Bool = false, strikethrough: Bool = false,
+                fontName: String? = nil, size: Double? = nil) {
+        self.bold = bold
+        self.italic = italic
+        self.underline = underline
+        self.strikethrough = strikethrough
+        self.fontName = fontName
+        self.size = size
+    }
+
+    /// Whether the style has every trait in `traits` ("bold", "!italic", German names accepted).
+    public func matches(_ traits: [String]) -> Bool {
+        traits.allSatisfy { raw in
+            var t = raw.lowercased().trimmingCharacters(in: .whitespaces)
+            let negated = t.hasPrefix("!") || t.hasPrefix("not ")
+            t = t.replacingOccurrences(of: "!", with: "").replacingOccurrences(of: "not ", with: "")
+            let value: Bool
+            switch t {
+            case "bold", "fett": value = bold
+            case "italic", "kursiv", "oblique": value = italic
+            case "underline", "underlined", "unterstrichen": value = underline
+            case "strikethrough", "strike", "durchgestrichen": value = strikethrough
+            case "regular", "plain", "normal": value = !bold && !italic && !underline && !strikethrough
+            default: return false
+            }
+            return value != negated
+        }
+    }
+}
+
+public enum PrimitiveAction: Sendable, Hashable {
+    case press(ElementHandle)
+    case setValue(ElementHandle, String)
+    case focus(ElementHandle)
+    case raise(ElementHandle)
+    case menu([String])
+    case click(ScreenPoint, button: MouseButton = .left, count: Int = 1, modifiers: [Modifier] = [])
+    /// `pacingMicros` nil = one point per display refresh (lossless; macOS coalesces faster synthetic drags).
+    case drag([ScreenPoint], pacingMicros: Int? = nil, button: MouseButton = .left, modifiers: [Modifier] = [])
+    case hover(ScreenPoint, dwellMs: Int)
+    case scroll(ScreenPoint, dx: Double, dy: Double)
+    case key(KeyCombo)
+    case keyDown(KeyCombo)
+    case keyUp(KeyCombo)
+    case type(String)
+    /// Selects the first occurrence of the text in a text element (nil = the focused element) through accessibility.
+    case selectText(ElementHandle?, String)
+}
+
+public enum DeliveryMode: String, Codable, Sendable {
+    case accessibility
+    case background
+    case foreground
+}
+
+/// What is known about an action that was sent. Errors cover input that was not sent.
+public enum DeliveryReceipt: String, Codable, Sendable {
+    /// An effect of the input was observed (a notification or changed pixels in the target window).
+    case applied
+    /// The input was sent but no effect was seen yet: it may be delayed, or the app may have dropped it.
+    case uncertain
+}
+
+public struct ActionOutcome: Codable, Sendable {
+    public var mode: DeliveryMode
+    /// For value writes: whether the app honored the write (read-back matched). Nil when not applicable.
+    public var honored: Bool?
+    public var durationMs: Double
+    public var note: String?
+    /// Nil when delivery was not probed (accessibility actions acknowledge synchronously).
+    public var receipt: DeliveryReceipt?
+
+    public init(mode: DeliveryMode, honored: Bool? = nil, durationMs: Double, note: String? = nil, receipt: DeliveryReceipt? = nil) {
+        self.mode = mode
+        self.honored = honored
+        self.durationMs = durationMs
+        self.note = note
+        self.receipt = receipt
+    }
+}
+
+public enum DeliveryPreference: String, Codable, Sendable {
+    /// Try accessibility and background delivery first, fall back to the foreground (default).
+    case backgroundFirst
+    /// Activate the app and use foreground input (canvases, apps that reject background input).
+    case foreground
+}
+
+public enum CaptureTarget: Sendable, Hashable {
+    case display
+    case rect(ScreenRect)
+    case window(AppRef, windowId: UInt32?)
+}
+
+/// Captured pixels, RGBA8 straight alpha, with the mapping back to screen points.
+public struct CapturedImage: Sendable {
+    public var width: Int
+    public var height: Int
+    public var pixels: [UInt8]
+    /// Screen-point position of pixel (0, 0)'s top-left corner.
+    public var origin: ScreenPoint
+    /// Pixels per screen point.
+    public var scale: Double
+
+    public init(width: Int, height: Int, pixels: [UInt8], origin: ScreenPoint, scale: Double) {
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+        self.origin = origin
+        self.scale = scale
+    }
+
+    public func screenPoint(px x: Double, _ y: Double) -> ScreenPoint {
+        ScreenPoint(x: origin.x + x / scale, y: origin.y + y / scale)
+    }
+
+    public func pixel(of p: ScreenPoint) -> (x: Double, y: Double) {
+        ((p.x - origin.x) * scale, (p.y - origin.y) * scale)
+    }
+
+    public var frame: ScreenRect {
+        ScreenRect(x: origin.x, y: origin.y, width: Double(width) / scale, height: Double(height) / scale)
+    }
+}
+
+public enum UIEventKind: String, Codable, Sendable {
+    case windowCreated, windowDestroyed, windowMoved, windowResized, focusedWindowChanged, focusedElementChanged
+    case valueChanged, titleChanged, sheetCreated, menuOpened, menuClosed, elementDestroyed, layoutChanged, appActivated, selectionChanged
+}
+
+public struct UIEvent: Sendable {
+    public var kind: UIEventKind
+    public var title: String?
+    public var role: String?
+    public var timestamp: Date
+
+    public init(kind: UIEventKind, title: String? = nil, role: String? = nil, timestamp: Date = Date()) {
+        self.kind = kind
+        self.title = title
+        self.role = role
+        self.timestamp = timestamp
+    }
+}
+
+public enum RegionSignal: Sendable {
+    case changed
+    case stable
+}
+
+public protocol RegionWatch: AnyObject, Sendable {
+    /// Waits for the region to differ from the baseline (`changed`) or to stop changing for `quietMs` (`stable`).
+    func wait(for signal: RegionSignal, quietMs: Int, timeoutMs: Int) async -> Bool
+    func stop() async
+}
+
+/// The platform boundary of the engine. The macOS implementation lives in RCUMac; tests use fakes.
+public protocol DesktopIO: Sendable {
+    func frontmostApp() async -> AppRef?
+    func resolveApp(_ query: String?) async throws -> AppRef
+    func launch(_ query: String) async throws -> AppRef
+    func activate(_ app: AppRef) async throws
+
+    func snapshot(_ app: AppRef, options: SnapshotOptions) async throws -> Snapshot
+    func menuIndex(_ app: AppRef) async throws -> [MenuCommand]
+    func capture(_ target: CaptureTarget) async throws -> CapturedImage
+    func encodeJPEG(_ image: CapturedImage, maxSide: Int, quality: Double) throws -> Data
+    /// Recognizes text in `region`; with `app`, the app's own window is captured (works when it is covered or in the background).
+    func ocr(_ region: ScreenRect, in app: AppRef?) async throws -> [TextBox]
+
+    func events(for app: AppRef) async -> AsyncStream<UIEvent>
+    /// Starts watching the pixels of a screen region; the baseline is taken immediately.
+    func watchRegion(_ rect: ScreenRect) async throws -> any RegionWatch
+    /// Watches the region inside the app's own window, so covering windows neither hide nor fake a change.
+    func watchRegion(_ rect: ScreenRect, app: AppRef?) async throws -> any RegionWatch
+
+    func perform(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference) async throws -> ActionOutcome
+    /// Like `perform`, with the observed window input must reach (`window` is a window id from a snapshot). The input
+    /// is withheld (`destinationChanged`) when that window or the app no longer receives it.
+    func perform(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference, window: UInt32?) async throws -> ActionOutcome
+    func fileExists(_ path: String) -> Bool
+    /// When the file was last written (nil when it does not exist).
+    func fileStamp(_ path: String) -> FileStamp?
+    /// The text of a file (nil when it does not exist or is not text); large files are read in part.
+    func fileText(_ path: String) -> String?
+    /// Formatting of the first occurrence of `text` in a text element (nil = the focused element).
+    func textStyle(_ app: AppRef, element: ElementHandle?, text: String) async throws -> TextStyle
+    /// The pixel size of a raster image file (nil when it is none or cannot be read).
+    func imageSize(_ path: String) -> (width: Int, height: Int)?
+    /// How an sRGB colour reads back in a capture when an app draws its numbers without colour management (a Qt colour
+    /// swatch on a wide-gamut display); nil when that reads the same.
+    func uncorrected(_ rgb: (r: Int, g: Int, b: Int)) -> (r: Int, g: Int, b: Int)?
+}
+
+extension DesktopIO {
+    public func textStyle(_ app: AppRef, element: ElementHandle?, text: String) async throws -> TextStyle {
+        throw DesktopError.unsupported("text styles are not available on this desktop")
+    }
+
+    public func imageSize(_ path: String) -> (width: Int, height: Int)? { nil }
+
+    public func uncorrected(_ rgb: (r: Int, g: Int, b: Int)) -> (r: Int, g: Int, b: Int)? { nil }
+}
+
+public enum DesktopError: Error, CustomStringConvertible, Sendable {
+    case permissionMissing(String)
+    case appNotFound(String)
+    case appNotReady(String)
+    case elementGone(String)
+    case unsupported(String)
+    case refused(String)
+    case timeout(String)
+    case failed(String)
+    /// The person at the Mac is using the mouse or keyboard, so foreground input was held back or stopped.
+    case userBusy(String)
+    /// The operation lost its permission to act (cancelled or out of time); nothing more was sent.
+    case cancelled(String)
+    /// The app or window that was observed is no longer the one input would reach; nothing was sent.
+    case destinationChanged(String)
+
+    /// Errors raised before any event of the action was dispatched, so repeating the action cannot duplicate it.
+    public var nothingSent: Bool {
+        switch self {
+        case .destinationChanged, .appNotFound, .elementGone, .refused, .permissionMissing: return true
+        default: return false
+        }
+    }
+
+    public var description: String {
+        switch self {
+        case .cancelled(let s): return "cancelled: \(s)"
+        case .destinationChanged(let s): return "destination changed: \(s)"
+        case .permissionMissing(let s): return "permission missing: \(s)"
+        case .userBusy(let s): return "user busy: \(s)"
+        case .appNotFound(let s): return "app not found: \(s)"
+        case .appNotReady(let s): return "app not ready: \(s)"
+        case .elementGone(let s): return "element no longer available: \(s)"
+        case .unsupported(let s): return "unsupported: \(s)"
+        case .refused(let s): return "refused: \(s)"
+        case .timeout(let s): return "timed out: \(s)"
+        case .failed(let s): return "failed: \(s)"
+        }
+    }
+}
+
+public extension DesktopIO {
+    func watchRegion(_ rect: ScreenRect, app: AppRef?) async throws -> any RegionWatch { try await watchRegion(rect) }
+
+    func perform(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference, window: UInt32?) async throws -> ActionOutcome {
+        try await perform(action, on: app, preference: preference)
+    }
+
+    func fileText(_ path: String) -> String? {
+        let p = (path as NSString).expandingTildeInPath
+        guard let h = FileHandle(forReadingAtPath: p) else { return nil }
+        defer { try? h.close() }
+        guard let data = try? h.read(upToCount: 8 << 20) else { return nil }
+        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+    }
+
+    func fileStamp(_ path: String) -> FileStamp? {
+        let p = (path as NSString).expandingTildeInPath
+        guard fileExists(p) || fileExists(path),
+              let a = try? FileManager.default.attributesOfItem(atPath: p) else { return fileExists(path) ? FileStamp(modified: nil, size: nil) : nil }
+        return FileStamp(modified: a[.modificationDate] as? Date, size: (a[.size] as? NSNumber)?.intValue,
+                         inode: (a[.systemFileNumber] as? NSNumber)?.uint64Value)
+    }
+}
