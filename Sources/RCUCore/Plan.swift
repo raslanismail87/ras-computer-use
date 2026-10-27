@@ -232,13 +232,18 @@ public struct Program: Codable, Hashable, Sendable {
     public var steps: [Step]
     public var handlers: [Handler]
     public var doneWhen: Condition?
+    /// The work that remains once these steps ran (`next:`): the program stops where the screen will show something it
+    /// has not seen yet, and the rest is planned from that screen.
+    public var next: String?
 
-    public init(template: String? = nil, params: [String: String] = [:], steps: [Step], handlers: [Handler] = [], doneWhen: Condition? = nil) {
+    public init(template: String? = nil, params: [String: String] = [:], steps: [Step], handlers: [Handler] = [], doneWhen: Condition? = nil,
+                next: String? = nil) {
         self.template = template
         self.params = params
         self.steps = steps
         self.handlers = handlers
         self.doneWhen = doneWhen
+        self.next = next
     }
 
     /// Fills in `{name}` placeholders, then works out every `{=expression}` exactly.
@@ -270,6 +275,7 @@ public struct Program: Codable, Hashable, Sendable {
         p.steps = steps.map { $0.substituting(params) }
         p.handlers = handlers.map { Handler(when: $0.when.substituting(params), steps: $0.steps.map { $0.substituting(params) }) }
         p.doneWhen = doneWhen?.substituting(params)
+        p.next = next.map { Program.substitute($0, params) }
         return p
     }
 }
@@ -291,11 +297,16 @@ public struct PlanRequest: Sendable {
     public var visualUnavailable: Bool
     /// Descriptions of the steps earlier programs of this run performed (what a replan continues after).
     public var done: [String]
+    /// Where the run stands when the last program stopped at a new screen (its `next:`, or a reaction it did not foresee):
+    /// the plan continues from the current observation. Not a failure.
+    public var continuation: String?
 
     public init(goal: String, observation: String, failure: String? = nil, previous: Program? = nil, sessionId: String,
-                procedures: [String] = [], contract: GoalContract? = nil, visualUnavailable: Bool = false, done: [String] = []) {
+                procedures: [String] = [], contract: GoalContract? = nil, visualUnavailable: Bool = false, done: [String] = [],
+                continuation: String? = nil) {
         self.visualUnavailable = visualUnavailable
         self.done = done
+        self.continuation = continuation
         self.goal = goal
         self.observation = observation
         self.failure = failure
@@ -380,14 +391,6 @@ public enum Answer: Sendable, Hashable, Codable {
     case yesNo(Double)
     case choice(String, probabilities: [String: Double], confidence: Double)
     case score(Double, probabilities: [String: Double], confidence: Double)
-
-    /// Probability mass of the top answer (yes/no → max(p, 1-p)).
-    public var topProbability: Double {
-        switch self {
-        case .yesNo(let p): return max(p, 1 - p)
-        case .choice(_, let probs, _), .score(_, let probs, _): return probs.values.max() ?? 0
-        }
-    }
 }
 
 public struct Verdict: Sendable {

@@ -81,6 +81,31 @@ public final class OpenRouterClient: @unchecked Sendable {
         session.dataTask(with: req).resume()
     }
 
+    public enum KeyStatus: Sendable, Equatable {
+        /// `remainingCredit` is nil for a key without a credit limit.
+        case accepted(remainingCredit: Double?)
+        case rejected(status: Int)
+        case unreachable(String)
+    }
+
+    /// Asks OpenRouter whether it accepts the key (its key-info endpoint: no model call, no cost). A key file can exist
+    /// while every request is refused (revoked, expired or out of credits).
+    public func keyStatus(timeout: TimeInterval = 8) async -> KeyStatus {
+        var req = URLRequest(url: base.appendingPathComponent("api/v1/key"))
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = timeout
+        do {
+            let (data, response) = try await Self.data(session, req, MetricsCollector(), within: timeout)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if [401, 402, 403].contains(status) { return .rejected(status: status) }
+            guard status == 200 else { return .unreachable("HTTP \(status)") }
+            let info = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["data"] as? [String: Any]
+            return .accepted(remainingCredit: info?["limit_remaining"] as? Double)
+        } catch {
+            return .unreachable(redactKeys(error.localizedDescription))
+        }
+    }
+
     // MARK: Chat completions (Mercury)
 
     /// `route` > 0 sends the request as a hedge: its own session id and connection, so it can reach another backend.

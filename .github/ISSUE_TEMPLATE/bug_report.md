@@ -12,7 +12,7 @@ labels: bug
 
 - Goal (exact text):
 - App and version:
-- Tool (`do`, `act`, `look`, `ask`, `paint`) and host (Claude Code / Codex / CLI):
+- Tool (`do`, `act`, `look`, `ask`) and host (Claude Code / Codex / CLI):
 
 **Result**
 

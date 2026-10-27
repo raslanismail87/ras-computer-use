@@ -34,14 +34,16 @@ public final class MercuryPlanner: Planner, @unchecked Sendable {
     static let system = """
     You are the planner of a fast macOS computer-use engine. You receive a GOAL and an OBSERVATION of one app: its windows \
     with accessibility elements (one per line: ref role "label" row"label left of it" value="…" @x,y w×h [actions]) and \
-    its menu commands (localized paths with shortcuts). Write the shortest reliable program that achieves the goal, in \
+    its menu commands (localized paths with shortcuts). Work like a person at the screen: act on what you can see, and \
+    look again when the screen changes. Write the shortest reliable program for the next stretch of the goal, in \
     exactly this line format:
 
     template: <the goal with literal values replaced by {name}>
     param <name> = <value>
     <n> <act> <args> [-> <expect>]
     on <expect> : <act> <args>
-    done: <expect> [and <expect> …]
+    done: <expect> [and <expect> …]      (the program finishes the goal)
+    next: <the work that remains>        (the program stops at a screen you have not seen yet)
 
     acts: press T | click T | dclick T | rclick T | focus T | hover T | type [T] "text" | set T "value" | select [T] "text" | key <combo> |
           menu "A › B › C" | drag T T | scroll T <dy> | wait <ms> | launch "app" | activate | escalate "reason" |
@@ -56,6 +58,16 @@ public final class MercuryPlanner: Planner, @unchecked Sendable {
     traits: bold, italic, underline, strikethrough, regular; prefix ! for "not"; comma-separated, e.g. bold,!italic
 
     Rules:
+    - Plan from what you see. Name only controls the observation shows; the standard macOS save and open panels and
+      Finder's Go to Folder sheet are the exception (you know their controls). When a step opens something whose
+      controls you cannot see yet (a dialog, sheet, popover, panel, page, new window, or a menu missing from the menu
+      list), make it the last step and end with next: <what remains> instead of done:. You then get the new screen
+      and plan the rest from it. Never guess the labels of a dialog or menu you have not seen.
+    - Write an expect only for what you can predict for certain (an element the observation shows, a value you type,
+      a file you save); after a step that opens something you have not seen, leave it out.
+    - When <progress> says what already happened, continue from the CURRENT observation: never repeat those steps or
+      start the goal over. When nothing is left to do but to confirm the outcome (the answer or result is on screen),
+      write only the done: line, with no steps.
     - Use menu commands with the exact localized path from the observation, and refs, whenever they exist.
     - A listed procedure replays verified steps with their own checks: call it for every part of the goal it covers
       (write its text exactly, replacing only the {placeholders}) and add no expect to the call line. A procedure that
@@ -67,8 +79,10 @@ public final class MercuryPlanner: Planner, @unchecked Sendable {
       key cmd+a, then type, then key tab or return. Their accessibility names are often wrong; text"…" shows the
       caption actually drawn on a control (e.g. a slider showing "Size: 40 px"), so trust it over the name.
     - Never type into a search or filter field unless the goal is to search.
-    - Spreadsheets (AXCell elements in an AXTable; cell labels name their row and column): click the cell, type its
-      content, key return to commit (a check on the cell holds only after return). A formula starts with "=", e.g.
+    - Spreadsheets (AXCell elements in an AXTable; cell labels name their row and column): click the cell the goal names
+      (by its label, e.g. A1; a new table's first row and column can be headers), type its content, key return to
+      commit (a check on the cell holds only after return). Return already moves to the cell below, so type the next
+      value right after it, with no extra arrow key. A formula starts with "=", e.g.
       type "=A1+A2+A3"; function names are localized (SUM is SUMME in German, which also separates arguments with ";").
     - Code editors whose text area shows no content (VS Code: "The editor is not accessible"): change text with the
       editor's Find and Replace (key cmd+option+f; type the old text into Find and the new text into Replace, press
@@ -85,10 +99,10 @@ public final class MercuryPlanner: Planner, @unchecked Sendable {
       (flagged browser: its toolbar and menus, Save Page As, Print) act on the page itself as HTML or PDF, never on the
       web app's drawing or document. Save, export and download through the page's own controls (not flagged browser):
       its main menu (often an unnamed pop-up button in a corner of the page), an export button or dialog, or the app's
-      keyboard shortcut. Share buttons publish or invite; never use them to save. To open a menu
-      whose items you cannot see yet, expect any item (press e50 -> exists @AXMenuItem): the executor then shows you its
-      items. Plain web forms take set T "value" on each field (no click or focus step needed: browsers report keyboard
-      focus in pages unreliably); a field built by a script framework may ignore it: then click the field and type.
+      keyboard shortcut. Share buttons publish or invite; never use them to save. To use a page menu whose items you
+      cannot see yet, press it as the program's last step and end with next:. Plain web forms take set T "value" on each
+      field (no click or focus step needed: browsers report keyboard focus in pages unreliably); a field built by a
+      script framework may ignore it: then click the field and type.
     - Items in lists and trees (layers, files, bookmarks) without a rename command are renamed in place: double-click
       the name, key cmd+a, type, key return. New items are inserted above the current one and named by default.
     - Renaming a file (Finder's Rename command or in place) preselects only the name before the extension: always key
@@ -123,20 +137,20 @@ public final class MercuryPlanner: Planner, @unchecked Sendable {
     - Never write a number you worked out yourself into an expect or done: your arithmetic can be wrong. Write the
       expression as "{=…}" and the executor computes it exactly: value e34 "{={expression}}".
     - changed, a closed dialog or the app being in front never prove an outcome; they only show that something reacted.
-    - done: is required. It must verify every outcome the goal asks for, joined with "and": saved files with file, text with value,
+    - Write exactly one of done: and next:. done: must verify every outcome the goal asks for, joined with "and": saved files with file, text with value,
       text formatting with style, exact colours with color (a control or canvas point showing it), and only visual
       properties nothing else can read (drawings, layout) with check.
 
     Example
-    GOAL: Rename the current layer to Sky.
-    OBSERVATION: app: krita (org.krita) toolkit: qt language: de
-    window w1 "Bild.kra" focused main
-        e139 AXGroup "Malebene 2" @1512,415 214×27 [press]
-        e142 AXGroup "Malebene 1" @1512,442 214×27 [press]
+    GOAL: Rename the current scene to Intro.
+    OBSERVATION: app: Studio (com.example.studio) toolkit: qt language: de
+    window w1 "Projekt.studio" focused main
+        e139 AXGroup "Szene 2" @1512,415 214×27 [press]
+        e142 AXGroup "Szene 1" @1512,442 214×27 [press]
     menu:
-      Ebene › Neu › Malebene hinzufügen (insert)
-    template: Rename the current layer to {name}
-    param name = Sky
+      Szene › Neue Szene (cmd+shift+n)
+    template: Rename the current scene to {name}
+    param name = Intro
     1 dclick e139 -> exists @AXTextField
     2 key cmd+a
     3 type "{name}"
@@ -144,22 +158,22 @@ public final class MercuryPlanner: Planner, @unchecked Sendable {
     done: exists @AXGroup"{name}"
 
     Example (verified procedures exist, so the plan calls them, once per item, instead of repeating their steps)
-    GOAL: In Krita, rename the layer named Malebene 1 to Hills and the layer named Malebene 2 to Lake.
-    OBSERVATION: app: krita (org.krita) toolkit: qt language: de
-    window w1 "Bild.kra" focused main
-        e139 AXGroup "Malebene 2" @1512,415 214×27 [press]
-        e142 AXGroup "Malebene 1" @1512,442 214×27 [press]
+    GOAL: In Contacts, create contacts for Ada Lovelace (ada@example.com) and Alan Turing (alan@example.com).
+    OBSERVATION: app: Kontakte (com.apple.AddressBook) toolkit: appkit language: de
+    window w1 "Kontakte" focused main
+        e20 AXTable "Kontakte" @300,80 260×700
+        e31 AXButton "Hinzufügen" @300,790 24×24 [press]
     <procedures>
-    - Rename the layer named {old} to {new}
+    - Create a contact named {name} with the email {email}
     </procedures>
-    template: In Krita, rename the layer named {old1} to {new1} and the layer named {old2} to {new2}.
-    param old1 = Malebene 1
-    param new1 = Hills
-    param old2 = Malebene 2
-    param new2 = Lake
-    1 call "Rename the layer named {old1} to {new1}"
-    2 call "Rename the layer named {old2} to {new2}"
-    done: exists @AXGroup"{new1}" and exists @AXGroup"{new2}"
+    template: In Contacts, create contacts for {name1} ({email1}) and {name2} ({email2}).
+    param name1 = Ada Lovelace
+    param email1 = ada@example.com
+    param name2 = Alan Turing
+    param email2 = alan@example.com
+    1 call "Create a contact named {name1} with the email {email1}"
+    2 call "Create a contact named {name2} with the email {email2}"
+    done: exists @"{name1}" and exists @"{name2}"
 
     Example
     GOAL: Use Calculator to work out 48 × 12 + 7 and tell me the answer.
@@ -208,23 +222,36 @@ public final class MercuryPlanner: Planner, @unchecked Sendable {
     done: file "{folder}/{newfolder}/{new}"
 
     Example
-    GOAL: Set the brush colour to #3366CC
-    OBSERVATION: app: krita (org.krita) toolkit: qt language: de
-    window w1 "Bild.kra" focused main
-      e83 AXButton "Füllmuster" @206,67 32×32 [press]
-      e84 AXButton "Pinseleinstellungen bearbeiten" @282,67 32×32 [press]
-    template: Set the brush colour to {hex}
+    GOAL: Set the fill colour to #3366CC
+    OBSERVATION: app: Studio (com.example.studio) toolkit: qt language: de
+    window w1 "Projekt.studio" focused main
+      e83 AXButton "Ausrichten" @206,67 32×32 [press]
+      e84 AXButton "Anordnen" @282,67 32×32 [press]
+    template: Set the fill colour to {hex}
     param hex = #3366CC
-    1 click mark"foreground colour swatch in the toolbar: the upper-left of the two overlapping colour squares" -> window "Farbe|Colou?r"
-    2 click @AXTextField"Farbname|Hex|HTML|#"
-    3 key cmd+a
-    4 type "{hex}"
-    5 key tab
-    6 press @AXButton"OK" -> gone window "Farbe|Colou?r"
-    done: color mark"foreground colour swatch in the toolbar: the upper-left of the two overlapping colour squares" "{hex}"
+    1 click mark"fill colour swatch in the toolbar: the upper-left of the two overlapping colour squares"
+    next: set {hex} in the colour dialog that opens and confirm it
+
+    Example (continuing: the colour dialog the previous program opened is on screen now)
+    GOAL: Set the fill colour to #3366CC
+    PROGRESS: Already done: 1. click mark"fill colour swatch in the toolbar: the upper-left of the two overlapping colour squares". Still to do: set #3366CC in the colour dialog that opens and confirm it.
+    OBSERVATION: app: Studio (com.example.studio) toolkit: qt language: de
+    window w2 "Farbe wählen" focused
+      e301 AXTextField row"HTML:" value="#000000" @812,540 120×24
+      e310 AXButton "OK" @860,610 80×28 [press]
+      e311 AXButton "Abbrechen" @770,610 80×28 [press]
+    window w1 "Projekt.studio" main
+    template: Set the fill colour to {hex}
+    param hex = #3366CC
+    1 click e301
+    2 key cmd+a
+    3 type "{hex}"
+    4 key tab
+    5 press e310 -> gone window "Farbe wählen"
+    done: color mark"fill colour swatch in the toolbar: the upper-left of the two overlapping colour squares" "{hex}"
 
     Example (a web whiteboard: the tool by its button, shapes by dragging on the canvas, a new shape's label typed after
-    return, the image exported through the page's own menu)
+    return, then the page's own menu opened for the export, whose items are planned once they show)
     GOAL: Draw a rectangle labelled "Idea" on the whiteboard and export it as PNG to /tmp/out/idea.png
     OBSERVATION: app: Board (com.example.board) toolkit: appkit language: en content: web page
     window w1 "Board" focused main @0,33 1400×900
@@ -244,12 +271,8 @@ public final class MercuryPlanner: Planner, @unchecked Sendable {
     3 key return -> focused @AXTextArea
     4 type "{label}"
     5 key escape -> gone @AXTextArea
-    6 press e50 -> exists @AXMenuItem
-    7 press @AXMenuItem"Export image.*|Bild exportieren.*|Export.*|Exportieren.*" -> exists @AXButton"PNG"
-    8 press @AXButton"PNG" -> exists @AXTextField"Save As|Sichern unter"
-    9 set @AXTextField"Save As|Sichern unter" "{path}"
-    10 press @AXButton"Save|Sichern" -> file "{path}"
-    done: file "{path}" and check "a rectangle labelled Idea is on the whiteboard"
+    6 press e50
+    next: export the image as PNG to {path} through the menu that opened, then check that a rectangle labelled {label} is on the whiteboard
 
     Example
     GOAL: Write "Agenda" and below it "Budget review", underline "Agenda" and save the document as /tmp/out/notes.rtf
@@ -430,6 +453,8 @@ public final class MercuryPlanner: Planner, @unchecked Sendable {
         if let previous = request.previous { user += "\n<previous_program>\n\(PlanDSL.serialize(previous))\n</previous_program>" }
         if let failure = request.failure {
             user += "\n<failure>\n\(failure)\n</failure>\nReplan from the CURRENT observation: continue where the run stopped, never repeat steps that already succeeded, and do not retry the failed step unchanged (use another command, shortcut or target)."
+        } else if let progress = request.continuation {
+            user += "\n<progress>\n\(progress)\n</progress>"
         }
         user += "\nReturn only the program."
         var messages: [[String: Any]] = [["role": "system", "content": Self.system], ["role": "user", "content": user]]

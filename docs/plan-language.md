@@ -23,8 +23,28 @@ done: exists @AXGroup"{name}"
 | `<n> <act> <args> [-> <expect>]` | Step `n`. The executor waits for the expectation instead of sleeping. |
 | `on <expect> : <act> <args>` | A handler: runs when the expectation becomes true during the run (for example, a dialog appears). |
 | `done: <expect> [and <expect> …]` | What proves the goal is achieved. |
+| `next: <the work that remains>` | Ends a program that stops at a screen the planner has not seen yet. Instead of `done:`. |
 
 With `act`, plain numbered steps are enough. `template`, `param` and `done` are optional.
+
+### Planning in rounds
+
+The planner works like a person at the screen. It names only controls the observation shows; the standard macOS save
+and open panels and Finder's Go to Folder sheet are the exception. When a step opens something it cannot see yet (a
+dialog, a menu, a page, a new window), that step ends the program with `next:`:
+
+```
+template: Set the fill colour to {hex}
+param hex = #3366CC
+1 click mark"fill colour swatch in the toolbar"
+next: set {hex} in the colour dialog that opens and confirm it
+```
+
+The executor waits for the app to settle, observes the new screen and asks for the next program, which is told what
+already happened. The same happens when a step takes effect but the app reacts differently than its expectation said
+and the next step's target is not there. These rounds are not failures. They are bounded by the run's time budget and
+a round limit, and rounds that leave the screen unchanged count as being stuck. The goal's obligations (files, quoted
+names, colours) are checked when the run completes, so a partial program does not have to cover them.
 
 ## Acts
 

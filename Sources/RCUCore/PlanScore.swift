@@ -43,27 +43,34 @@ public enum PlanScore {
         let screen = observation.lowercased()
         var reasons: [String] = []
         let contract = contract ?? GoalContract.derive(goal: goal, criterion: nil)
-        for path in contract.outputs where !covers(executed, path) { reasons.append("missing-output") }
+        // A program that stops at a screen it has not seen (`next:`) leaves the rest of the goal to the programs planned
+        // from that screen: its obligations are checked when the run completes, not here.
+        let partial = p.next != nil
+        for path in contract.outputs where !partial && !covers(executed, path) { reasons.append("missing-output") }
         // A name inside an output path ("Idea" in …/idea.svg) is not the name typed or drawn.
         var named = executed
         for path in contract.outputs {
             named = named.replacingOccurrences(of: path.lowercased(), with: " ")
                 .replacingOccurrences(of: (path as NSString).expandingTildeInPath.lowercased(), with: " ")
         }
-        for name in quoted(goal) where !named.contains(name.lowercased()) && !screen.contains(name.lowercased()) {
+        for name in quoted(goal) where !partial && !named.contains(name.lowercased()) && !screen.contains(name.lowercased()) {
             if !contract.outputs.contains(where: { $0.contains(name) }) { reasons.append("missing-name") }
         }
-        for hex in colours(goal) where !executed.contains(hex.lowercased()) && !executed.contains(String(hex.lowercased().dropFirst())) {
+        for hex in colours(goal) where !partial && !executed.contains(hex.lowercased()) && !executed.contains(String(hex.lowercased().dropFirst())) {
             reasons.append("missing-colour")
         }
-        for size in dimensions(goal) where !size.allSatisfy({ executed.contains($0) }) { reasons.append("missing-size") }
-        for n in unitNumbers(goal) where !containsNumber(executed, n.number) { reasons.append("missing-number") }
-        if contract.drawing == true, !drawsSomething(p) { reasons.append("missing-drawing") }
+        for size in dimensions(goal) where !partial && !size.allSatisfy({ executed.contains($0) }) { reasons.append("missing-size") }
+        for n in unitNumbers(goal) where !partial && !containsNumber(executed, n.number) { reasons.append("missing-number") }
+        if !partial, contract.drawing == true, !drawsSomething(p) { reasons.append("missing-drawing") }
         if visualUnavailable, usesVisualJudge(p) { reasons.append("visual-unavailable") }
         if savesBeforeChange(p, contract: contract) != nil { reasons.append("saves-before-change") }
 
         var c: [String: Double] = ["steps": Double(p.steps.count)]
-        if p.doneWhen == nil { c["no-check"] = 5 }
+        if partial { c["continues"] = 2 } else if p.doneWhen == nil { c["no-check"] = 5 }
+        // A control named by a label the screen does not show is a guess about a dialog or menu not yet open: such
+        // programs fail at the guess, where one that stops there sees the real controls.
+        let guesses = unseenTargets(p, observation: Resolver.fold(observation), goal: Resolver.fold(goal))
+        if guesses > 0 { c["unseen-targets"] = 3 * Double(guesses) }
         // Typing at an element the observation shows is no text input sends keys nowhere useful (or is refused).
         for step in p.steps where step.action == .type || step.action == .set {
             guard let ref = step.target?.ref, let role = role(of: ref, in: observation) else { continue }
@@ -143,6 +150,19 @@ public enum PlanScore {
     }
 
     static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField"]
+
+    /// Steps whose target is named only by a label that no alternative of appears on screen or in the goal (a file or item
+    /// the goal names is the user's data, not a guess), standard macOS words such as Save or Cancel aside (the native
+    /// panels that show them are known).
+    static func unseenTargets(_ p: Program, observation: String, goal: String) -> Int {
+        func unseen(_ t: Target?) -> Bool {
+            guard let t, t.ref == nil, t.mark == nil, t.text == nil, t.point == nil, let label = t.label else { return false }
+            let bases = label.components(separatedBy: "|").map { Resolver.fold(UIWords.split($0).0) }.filter { $0.count >= 2 }
+            guard !bases.isEmpty else { return false }
+            return !bases.contains { observation.contains($0) || goal.contains($0) || UIWords.byWord[$0] != nil }
+        }
+        return p.resolved.steps.filter { unseen($0.target) || unseen($0.to) }.count
+    }
 
     /// What the program does, lowercased: the text it types or sets, menus, keys, call names and the names of its
     /// targets (a ref counts with the element's line in the observation). Template, parameters and checks are excluded.

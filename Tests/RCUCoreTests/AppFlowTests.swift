@@ -55,8 +55,8 @@ func openSavePanel(_ s: inout FakeDesktop.State) {
                    el("e92", "AXButton", "Sichern", frame: ScreenRect(x: 600, y: 450, width: 80, height: 28), window: "wp")]
 }
 
-@Suite struct G5FlowTests {
-    static let path = "/tmp/rcu-flow-g5/scene.kra"
+@Suite struct LayerFillFlowTests {
+    static let path = "/tmp/rcu-flow-layers/scene.kra"
     static let canvas = ScreenRect(x: 300, y: 200, width: 400, height: 300)
     static let swatch = ScreenRect(x: 20, y: 600, width: 24, height: 24)
 

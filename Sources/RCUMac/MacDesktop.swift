@@ -468,7 +468,9 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         let points = Self.points(of: action)
         let background = preference == .backgroundFirst && !Apps.isFrontmost(app.pid) && Background.isAvailable
             && trait(app.pid, "pointer") != false
-        if background, let observed = window ?? Background.focusedWindowId(pid: app.pid) {
+        // A window on another Space (or minimized) takes no background input: the app is brought forward, as a person
+        // would switch to it, and gets real input once the window shows.
+        if background, let observed = window ?? Background.focusedWindowId(pid: app.pid), Background.window(observed)?.onScreen == true {
             let sheet = Background.sheet(of: observed, pid: app.pid)
             let target = sheet.flatMap { s in s.frame.map { f in !points.isEmpty && points.allSatisfy(f.contains) } == true ? s.id : nil } ?? observed
             let seen = try await inBackground(app, window: target, around: points) { poster in
@@ -481,6 +483,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         try await yieldToUser()
         try live()
         try await Apps.activate(app.pid)
+        await Self.waitOnScreen(window ?? Background.focusedWindowId(pid: app.pid))
         try await EventPoster.shared.run(validate: { try Self.validatePointer(points, app: app, window: window) }) { poster in
             try Self.deliver(action, poster: poster, target: .hid, windowId: nil)
         }
@@ -594,7 +597,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             return ActionOutcome(mode: .foreground, durationMs: elapsed())
         }
         if preference == .backgroundFirst, Background.isAvailable, trait(app.pid, "keys") != false,
-           let observed = window ?? Background.focusedWindowId(pid: app.pid) {
+           let observed = window ?? Background.focusedWindowId(pid: app.pid), Background.window(observed)?.onScreen == true {
             // Made key in the background, the window itself would take the keys its sheet is meant to get.
             let target = Background.sheet(of: observed, pid: app.pid)?.id ?? observed
             let seen = try await inBackground(app, window: target) { try body($0, .process(app.pid)) }
@@ -605,9 +608,20 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         try await yieldToUser()
         try live()
         try await activateKeepingWindow(app.pid)
+        await Self.waitOnScreen(window ?? Background.focusedWindowId(pid: app.pid))
         await ensureKeyWindow(app.pid)
         try await EventPoster.shared.run(validate: { try Self.validateKeys(app: app, window: window) }) { try body($0, .hid) }
         return ActionOutcome(mode: .foreground, durationMs: elapsed())
+    }
+
+    /// Activating an app whose window is on another Space switches to that Space with an animation; input waits (bounded)
+    /// until the window is on screen.
+    static func waitOnScreen(_ window: CGWindowID?, timeoutMs: Int = 1500) async {
+        guard let window else { return }
+        for _ in 0..<(timeoutMs / 10) {
+            if Background.window(window)?.onScreen == true { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 
     // MARK: Experiments

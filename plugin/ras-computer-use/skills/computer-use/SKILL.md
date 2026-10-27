@@ -1,6 +1,6 @@
 ---
 name: computer-use
-description: Use when a task needs a native macOS app's UI (TextEdit, Finder, Notes, Krita, System apps, any app without its own tool): typing, menus, dialogs, saving files, reading what an app shows, or drawing. Hand the whole task to the `do` tool in one call instead of clicking step by step.
+description: Use when a task needs a macOS app's UI (documents, spreadsheets, Finder, Mail, forms in a browser window, design and drawing apps, any app without its own tool): typing, menus, dialogs, forms, saving files, reading what an app shows, or drawing with the mouse. Hand the whole task to the `do` tool in one call instead of clicking step by step.
 ---
 
 # Computer use on macOS
@@ -27,7 +27,6 @@ The `computer` MCP server drives Mac apps through accessibility, keyboard and mo
 - `look`: the app's state as compact text (windows, controls, labels, values; `menu: true` adds menu commands) in milliseconds. Use `query` to get a short answer instead of the full text, and `image: true` only when you truly need pixels.
 - `ask`: visual questions about the window (yes/no, choice, score) in one call. It can be wrong about fine detail such as font weight; prefer `look` for text, values and formatting.
 - `act`: exact steps in the plan language when you already know them, e.g. `1 menu "File › New"`, `2 type "Hello"`, `3 key cmd+s`, `4 drag (100,200) (300,400)`. A malformed step, check or handler rejects the whole program before anything runs. Targets: `e12` (ref), `@AXButton"Save"`, `text"…"`, `mark"…"` (a visual control), `e42@(0.3,0.4)` (a point inside element e42, e.g. a blank canvas), `(x,y)`. Checks include `file "…"`, `value T "…"`, `style T "…" bold`, `color T "#RRGGBB"`, and `{=12*3}` for numbers the executor computes. Prefer `do`.
-- `paint`: reproduce a reference image in Krita on named layers (a long job).
 
 ## Safety
 

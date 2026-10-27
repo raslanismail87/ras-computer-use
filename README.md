@@ -4,15 +4,17 @@ Fast computer use for macOS, as a plugin for [Claude Code](https://claude.com/cl
 [Codex](https://github.com/openai/codex). The host agent hands over a whole UI task in one tool call, for example "create a
 document, type this, make the first line bold, save it as RTF to ~/Desktop/a.rtf". The plugin then:
 
-1. plans the task with a fast model;
+1. plans the next steps from what the app shows, with a fast model;
 2. acts through accessibility, keyboard and mouse;
-3. waits on real UI events instead of sleeping;
+3. waits on real UI events instead of sleeping, and looks again whenever a step opens something new;
 4. verifies the result before it answers.
 
-Repeated tasks replay from memory without any model call.
+Nothing is scripted for particular apps. Every task is planned from what the app shows at that moment, so the same
+plugin drives a word processor, a spreadsheet, a browser form, a file manager or a drawing app. The only steps it reuses
+are the ones it learned from your own verified runs, and those are checked against the live UI before each step.
 
 - **One call per task.** `do` plans, acts, waits and verifies internally. A task costs the host one turn instead of a
-  screenshot-and-click loop.
+  screenshot-and-click loop. Repeated tasks replay from memory without any model call.
 - **Background first.** Accessibility actions, keys and menu commands reach the target app while your frontmost app stays
   in front. When a background attempt shows no effect, the step is repeated as foreground input.
 - **Checked results.** Files, values, text formatting and colours are verified directly. A visual model is asked only about
@@ -28,12 +30,13 @@ Repeated tasks replay from memory without any model call.
 ## How it works
 
 ```
-host agent ──(MCP: do / look / ask / act / paint / job)──▶ rcu mcp
+host agent ──(MCP: do / look / ask / act / job)──▶ rcu mcp
                                                            │
      observe (accessibility tree + menu index, ~20 ms) ────┤
-     plan (Mercury 2.5, a few candidates, ranked) ─────────┤
+     plan what is visible (Mercury 2.5, ranked drafts) ────┤
      act (AX actions, keys, mouse; background first) ──────┤
      wait (AX notifications, window/frame events) ─────────┤
+     new screen? observe again and plan the next stretch ──┤
      verify (files, values, styles, pixels; Luna only for visual facts)
      learn (a verified run becomes a replayable skill)
 ```
@@ -72,14 +75,14 @@ The app that launches the plugin needs two permissions in **System Settings › 
 terminal, Claude or Codex.
 
 - **Accessibility:** to read and operate apps.
-- **Screen & System Audio Recording:** to capture windows for visual checks and drawing.
+- **Screen & System Audio Recording:** to capture windows for visual checks and pixel colours.
 
 ```bash
 plugin/ras-computer-use/libexec/rcu doctor
 ```
 
-`doctor` shows which permissions are missing and whether an API key was found. It also shows where skills and the model log
-are kept.
+`doctor` shows which permissions are missing, whether an API key was found and whether OpenRouter accepts it (a free
+check, no model call). It also shows where skills and the model log are kept.
 
 ### 3. Store the API key
 
@@ -138,7 +141,6 @@ To uninstall, remove the plugin, then its marketplace:
 | `look` | The app's state as compact text, with no model call. `query` returns a short answer instead, and `image` adds a JPEG. | 0.1–0.3 s |
 | `ask` | Yes/no, choice or score questions about what the window shows, all in one call. | about 1 s |
 | `act` | Exact steps in the [plan language](docs/plan-language.md), without planning. | milliseconds plus app time |
-| `paint` | Reproduces a reference image in Krita on named layers with brush strokes. | minutes, as a job |
 | `job` | Waits for (up to 40 s per call), checks or cancels long work. | |
 
 A call still running at 45 s continues as a job and returns its id, so no call outlives the host's tool timeout. The
@@ -210,16 +212,16 @@ Progress goes to stderr. `rcu --help` lists every command:
 |---|---|
 | Inspection | `look`, `ask`, `menu`, `capture`, `ocr`, `events` |
 | Memory | `skills` |
-| Painting | `paint plan`, `paint run` |
-| Benchmarks | `bench` (see [bench/README.md](bench/README.md)) |
+| Benchmarks | `bench capture` (capture latency); task suites in [bench/README.md](bench/README.md) |
 | Developer checks | `dev`, `harness` |
 
 ## Troubleshooting
 
 - **"permission missing" or nothing happens:** run `rcu doctor` and grant the missing permission to the host app it
   names, then restart the host.
-- **"the planner is unavailable":** no key was found or OpenRouter rejected it. Run `rcu setup --from <file>`, then check
-  with `rcu doctor`. A rejected key is not retried for 60 s.
+- **"the planner is unavailable", or visual checks never run:** no key was found or OpenRouter rejects it (revoked,
+  expired or out of credits). `rcu doctor` says which. Store a working key with `rcu setup --from <file>`. A rejected key
+  is not retried for 60 s.
 - **The host says the binary is missing:** run `make plugin` in the repository. For Codex, remove and add the plugin
   again afterwards.
 - **A goal keeps failing:** run it in a terminal with `rcu do --app <App> "<goal>"` to see each step on stderr. Phrase the
@@ -234,7 +236,6 @@ Progress goes to stderr. `rcu --help` lists every command:
 - Planning quality is the main source of failures. Unfamiliar apps can need several replans, or fail with `needs_help`.
 - Without a working OpenRouter key, visual checks are unavailable. Runs whose outcome only a visual check can prove then
   end `unverified`.
-- `paint` is tuned for Krita and for flat, cartoon-like pictures.
 
 ## Development
 

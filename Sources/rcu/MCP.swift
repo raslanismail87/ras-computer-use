@@ -2,9 +2,7 @@ import ArgumentParser
 import Foundation
 import RCUCore
 import RCUMac
-import RCUCanvas
 import RCUModels
-import RCUPaint
 import RCUServer
 
 struct MCP: AsyncParsableCommand {
@@ -42,42 +40,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
         case "look": return try await look(a)
         case "ask": return try await ask(a)
         case "act": return try await act(a, context)
-        case "paint": return try await paint(a, context)
         default: throw DesktopError.unsupported("unknown tool \(tool)")
-        }
-    }
-
-    /// Plans the reference, creates a document of its size, paints it layer by layer and saves it (a long job).
-    private func paint(_ a: [String: JSONValue], _ context: ToolCallContext) async throws -> ToolResult {
-        guard let reference = a["reference"]?.string else { return .text("`reference` is required", isError: true) }
-        let app = a["app"]?.string ?? "org.krita"
-        let engine = self.engine
-        return try await exclusive {
-            context.progress("planning the strokes", fraction: 0)
-            let (plan, scale, rec, labels) = try await PaintPlanning.make(reference: reference, offlineLabels: false) { context.progress($0) }
-            let target = try await desktop.resolveApp(app)
-            let ops = CanvasOps(engine: engine, desktop: desktop, app: target)
-            try await ops.newDocument(width: plan.width, height: plan.height)
-            let session = CanvasSession(ops: ops, desktop: desktop, plan: plan, scale: scale,
-                                        replan: PaintPlanning.replanner(reference: reference, labels: labels, recommendation: rec)) { message, fraction in
-                context.progress(message, fraction: fraction)
-            }
-            let save = a["save_to"]?.string.map { ($0 as NSString).expandingTildeInPath }
-            var options = PaintJobOptions(savePath: save)
-            options.reference = try? RGBAImage.load(url: URL(fileURLWithPath: (reference as NSString).expandingTildeInPath))
-            let report = try await session.run(options)
-            var lines = ["status: \(report.verified ? "succeeded" : "failed")",
-                         String(format: "painted %d pieces on %d layers in %d tiles (%@ order); %d colour and %d size changes; %d interruptions; %d strokes corrected",
-                                report.pieces, plan.layers.count, report.tiles, report.strategy, report.colorChanges, report.sizeChanges,
-                                report.interruptions, report.corrected)]
-            if let saved = report.saved { lines.append("saved: \(saved)") }
-            if let q = report.quality {
-                lines.append(String(format: "quality against the %@: SSIM %.4f, mean ΔE %.2f, IoU %.4f (%@)", q.against, q.metrics.ssim,
-                                    q.metrics.meanDeltaE, q.metrics.iou, q.passed ? "meets the targets" : "below the targets"))
-            }
-            if !report.unmet.isEmpty { lines.append("unverified: " + report.unmet.joined(separator: "; ")) }
-            lines.append("time: " + report.seconds.sorted { $0.key < $1.key }.map { String(format: "%@ %.0f s", $0.key, $0.value) }.joined(separator: ", "))
-            return ToolResult([.text(lines.joined(separator: "\n"))], isError: !report.verified, outcome: report.verified ? "succeeded" : "failed")
         }
     }
 

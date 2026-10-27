@@ -90,12 +90,21 @@ public final class SkillMemory: @unchecked Sendable {
         var names: [String] = []
         var rest = Substring(norm)
         while let open = rest.firstIndex(of: "{"), let close = rest[open...].firstIndex(of: "}") {
-            pattern += literal(String(rest[..<open]))
+            var before = String(rest[..<open])
+            var after = rest[rest.index(after: close)...]
+            // A quoted placeholder ("{label}") also matches its value without the quotes: planners drop them when they
+            // restate a goal as a procedure call.
+            let quoted = before.hasSuffix("\"") && after.hasPrefix("\"")
+            if quoted {
+                before.removeLast()
+                after = after.dropFirst()
+            }
+            pattern += literal(before)
             let name = String(rest[rest.index(after: open)..<close])
             guard name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil else { return nil }
             names.append(name)
-            pattern += "(.+?)"
-            rest = rest[rest.index(after: close)...]
+            pattern += quoted ? "\"?(.+?)\"?" : "(.+?)"
+            rest = after
         }
         pattern += literal(String(rest)) + "$"
         guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }

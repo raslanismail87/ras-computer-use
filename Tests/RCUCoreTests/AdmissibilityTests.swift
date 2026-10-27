@@ -64,4 +64,26 @@ import Testing
             .run(GoalRequest(app: "Fake", goal: goal))
         #expect(r.status == .needsHelp && d.performed.isEmpty)
     }
+
+    @Test func aProgramThatStopsAtANewScreenOwesTheRestOfTheGoalToLaterRounds() throws {
+        let goal = "In Studio, create a new project named \"Intro\" and save it as /tmp/out/intro.studio"
+        let partial = try PlanDSL.parse("1 menu \"Ablage › Neues Projekt …\"\nnext: name the project Intro, create it and save it")
+        let a = PlanScore.assess(partial, goal: goal, observation: "app: Studio")
+        #expect(a.admissible, "\(a.reasons)")
+        #expect(a.components["no-check"] == nil && a.components["continues"] == 2)
+        // Without next: the same program leaves the output and the name out and is not admitted.
+        let truncated = try PlanDSL.parse("1 menu \"Ablage › Neues Projekt …\"")
+        #expect(Set(PlanScore.assess(truncated, goal: goal, observation: "app: Studio").reasons) == ["missing-output", "missing-name"])
+    }
+
+    @Test func controlsTheScreenDoesNotShowCountAsGuessesUnlessTheGoalOrTheStandardPanelsNameThem() throws {
+        let goal = "In Studio, select a.txt and export it"
+        let obs = "app: Studio\n  e1 AXButton \"Exportieren\" @0,0 10×10"
+        func guesses(_ text: String) throws -> Double? { PlanScore.assess(try PlanDSL.parse(text + "\ndone: changed"), goal: goal, observation: obs).components["unseen-targets"] }
+        #expect(try guesses("1 press @AXButton\"Projekt anlegen\"") == 3)
+        #expect(try guesses("1 press @AXButton\"Exportieren\"") == nil)
+        #expect(try guesses("1 press @AXButton\"Sichern|Save\"") == nil)
+        #expect(try guesses("1 click @\"a.txt\"") == nil)
+        #expect(try guesses("1 press e1") == nil)
+    }
 }

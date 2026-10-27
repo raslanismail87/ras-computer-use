@@ -11,7 +11,7 @@ public final class TaskEngine: @unchecked Sendable {
     public let renderer: ObservationRenderer
     public let sessionId: String
     public let maxReplans: Int
-    public let resolver: Resolver
+    let resolver: Resolver
     let waits: WaitHub
     let visibleText = VisibleTextMemory()
 
@@ -212,6 +212,9 @@ public final class TaskEngine: @unchecked Sendable {
     enum ExecOutcome {
         case completed
         case failed(step: Step, reason: String)
+        /// The step took effect and the app reacted, but into a screen the program did not foresee (its expectation
+        /// missed and the next step's target is not there): the rest is planned from what the screen shows now.
+        case checkpoint(step: Step, reason: String)
         case gated(step: Step, decision: SafetyGate.Decision)
         case escalated(step: Step, reason: String)
         case outOfTime(step: Step)
@@ -378,7 +381,7 @@ public final class TaskEngine: @unchecked Sendable {
             }
             return accept(Program(template: program.template, params: program.params.merging(next.params) { _, n in n },
                                   steps: next.steps, handlers: next.handlers + program.handlers,
-                                  doneWhen: Self.mergedDone(earlier, next.doneWhen)))
+                                  doneWhen: Self.mergedDone(earlier, next.doneWhen), next: next.next))
         }
         func refreshObservation() async {
             if let (snap, text) = try? await run.measure(\.observeMs, { try await observe(app) }) {
@@ -389,7 +392,8 @@ public final class TaskEngine: @unchecked Sendable {
             }
         }
         func alreadyDone() -> String {
-            let done = Self.performed(run.records).map { "\($0.id). \($0.description)" }.joined(separator: "; ")
+            let done = Self.readable(run.performed, fingerprints: run.fingerprints, params: program.params)
+                .enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "; ")
             return done.isEmpty ? "" : " Already done: \(done). Do not redo these."
         }
 
@@ -411,11 +415,41 @@ public final class TaskEngine: @unchecked Sendable {
             run.pass += 1
             return true
         }
+        // Looking again after the screen changed is how the goal moves on, not a failure: a program stops where its next
+        // steps depend on a screen it has not seen (`next:`), or the app reacts in a way it did not foresee, and the rest
+        // is planned from the new screen. Rounds that leave the screen as an earlier plan saw it count as being stuck.
+        var continuations = 0
+        func mayContinue() async -> Bool {
+            guard replanBudget > 0, planner != nil, skill == nil, run.remainingMs > 1500, continuations < Self.maxContinuations else { return false }
+            await refreshObservation()
+            let fresh = run.planningSnapshot.map { planStates.insert(Self.digest($0)).inserted } ?? false
+            if !fresh {
+                guard stuck < replanBudget else { return false }
+                stuck += 1
+            }
+            continuations += 1
+            run.pass += 1
+            return true
+        }
+        func continueFromScreen(_ note: String, after step: Step?) async -> Bool {
+            guard let next = await plan(run, observation: observation, failure: nil, previous: program, continuation: note) else { return false }
+            program = continuing(next)
+            let completed = Self.performed(run.records).map(\.description)
+            let repeated = max(Self.restartedPrefix(program, completed: completed),
+                               step == nil ? 0 : Self.repeatedTail(program, completed: completed, failed: ""))
+            if repeated > 0 {
+                progress?("skipping \(repeated) planned step(s) that repeat work already done")
+                program.steps.removeFirst(repeated)
+            }
+            return true
+        }
         var verified = false
         var unresolved: [String] = []
         while true {
             let resolvedProgram = program.resolved
-            let outcome = await execute(resolvedProgram, source: program, run: run)
+            var outcome = await execute(resolvedProgram, source: program, run: run)
+            // A remembered procedure or a given program has no planner to continue with: an unforeseen reaction fails it.
+            if case .checkpoint(let step, let reason) = outcome, skill != nil || replanBudget == 0 { outcome = .failed(step: step, reason: reason) }
             if case .cancelled(let step, let reason) = outcome { return cancelled(run, reason, at: step) }
             if case .failed = outcome, let reason = Self.cancellationReason() { return cancelled(run, reason) }
             switch outcome {
@@ -433,6 +467,17 @@ public final class TaskEngine: @unchecked Sendable {
                               observation: compact(run), skill: skillUse)
             case .outOfTime(let step):
                 return finish(run, .failed, "time budget of \(request.timeBudgetMs) ms ran out at step \(step.id)", observation: compact(run), skill: skillUse)
+            case .checkpoint(let step, let reason):
+                guard await mayContinue() else {
+                    return finish(run, .needsHelp, "step \(step.id) failed: \(reason)", observation: compact(run), skill: skillUse)
+                }
+                progress?("step \(step.id): the screen is not what the plan foresaw; looking at it again")
+                let note = "At step \(step.id) (\(PlanDSL_describe(step))) the screen was not what the program foresaw: \(reason)."
+                    + "\(alreadyDone()) Plan the next steps from the CURRENT observation."
+                guard await continueFromScreen(note, after: step) else {
+                    return finish(run, .needsHelp, "planning from the new screen failed after step \(step.id)", observation: compact(run), skill: skillUse)
+                }
+                continue
             case .failed(let step, let reason):
                 if let s = skill {
                     memory?.invalidate(s.id, app: app)
@@ -471,7 +516,25 @@ public final class TaskEngine: @unchecked Sendable {
                 }
                 continue
             case .completed:
-                break
+                // A program that stops at a new screen continues there, unless the goal is already proven.
+                let proven: Bool = await {
+                    guard let c = Self.completion(program.resolved.doneWhen, contract: contract), Self.provesOutcome(c, contract: contract) else { return false }
+                    return await waits.evaluate(c, app: run.app)
+                }()
+                if let remaining = program.resolved.next, !proven {
+                    // The last step opened something (a dialog, a menu, a page): it is read once the app has settled.
+                    _ = await run.measure(\.waitMs) { await waits.quiet(app, quietMs: 250, minMs: 100, maxMs: min(2500, Double(max(0, run.remainingMs)))) }
+                    guard await mayContinue() else {
+                        return finish(run, .needsHelp, "the steps ran, but the rest of the goal (\(remaining)) could not be planned within the run's budget",
+                                      observation: compact(run), skill: skillUse)
+                    }
+                    progress?("looking at the new screen; still to do: \(remaining)")
+                    let note = "The previous program ran to its end.\(alreadyDone()) Still to do: \(remaining). Plan the next steps from the CURRENT observation."
+                    guard await continueFromScreen(note, after: nil) else {
+                        return finish(run, .needsHelp, "planning from the new screen failed (still to do: \(remaining))", observation: compact(run), skill: skillUse)
+                    }
+                    continue
+                }
             }
             // Verify: the plan's own checks and the goal's obligations, which no plan can drop.
             let criterion = Self.completion(program.resolved.doneWhen, contract: contract)
@@ -556,6 +619,7 @@ public final class TaskEngine: @unchecked Sendable {
                 var generic = program
                 generic.template = template
                 generic.params = fixed
+                generic.next = nil
                 // Replay the steps that took effect across every pass (a replan continues earlier work, so its program
                 // alone would start mid-way); an expectation that proved wrong is dropped.
                 var fingerprints: [Int: Fingerprint] = [:]
@@ -802,6 +866,19 @@ public final class TaskEngine: @unchecked Sendable {
         }
     }
 
+    /// What earlier steps did, in words a plan made from a later screen can follow: a ref names an element of an old
+    /// snapshot, so it is replaced by the role and name of the element it acted on.
+    static func readable(_ performed: [(step: Step, key: Int, unverified: Bool)], fingerprints: [Int: Fingerprint], params: [String: String]) -> [String] {
+        performed.map { p in
+            var step = p.step.substituting(params)
+            if step.target?.ref != nil, let fp = fingerprints[p.key] {
+                let name = fp.item ?? fp.names.first { !$0.isEmpty }
+                step.target = Target(role: fp.role, label: name)
+            }
+            return PlanDSL_describe(step)
+        }
+    }
+
     /// A replan sometimes resumes by repeating the steps that just succeeded (adding the layer again before renaming it):
     /// those leading steps would duplicate their effects. A repeat of the failed step itself is a retry and is kept.
     static func repeatedTail(_ program: Program, completed: [String], failed: String) -> Int {
@@ -903,9 +980,9 @@ public final class TaskEngine: @unchecked Sendable {
         return r.render(snap, language: Self.language)
     }
 
-    func plan(_ run: Run, observation: String, failure: String?, previous: Program?) async -> Program? {
+    func plan(_ run: Run, observation: String, failure: String?, previous: Program?, continuation: String? = nil) async -> Program? {
         guard let planner else { return nil }
-        run.progress?(failure == nil ? "planning" : "replanning")
+        run.progress?(failure != nil ? "replanning" : continuation != nil ? "planning the next steps" : "planning")
         run.timing.planningRounds += 1
         OperationContext.current?.requests.round = run.timing.planningRounds
         defer { OperationContext.current?.requests.round = 0 }
@@ -913,7 +990,7 @@ public final class TaskEngine: @unchecked Sendable {
             let request = PlanRequest(goal: run.request.goal, observation: observation, failure: failure, previous: previous,
                                       sessionId: sessionId, procedures: procedures(for: run.app).filter { !run.failedProcedures.contains($0) }, contract: run.contract,
                                       visualUnavailable: run.visualUnavailable || (grounder == nil && checker == nil),
-                                      done: Self.performed(run.records).map(\.description))
+                                      done: Self.performed(run.records).map(\.description), continuation: continuation)
             let r = try await run.measure(\.planMs) { try await planner.plan(request) }
             for u in r.usage { run.timing.add(u, planning: true) }
             return r.program
@@ -1062,6 +1139,11 @@ public final class TaskEngine: @unchecked Sendable {
                     }
                 }
                 if recovered { continue }
+                // A control the program named by a label it had not seen is not there now that the screen has changed
+                // (a dialog opened since it was planned): it guessed, and the rest is planned from the screen shown.
+                if Self.guessedLabel(step, reason: reason), await screenChangedSincePlanning(run) {
+                    return .checkpoint(step: step, reason: reason)
+                }
                 if run.records.last?.outcome.hasPrefix("unverified") == true {
                     note(index, unverified: true)
                     // The app reacted, so a wrong expectation is the likelier cause (planners often guess a window title
@@ -1072,6 +1154,7 @@ public final class TaskEngine: @unchecked Sendable {
                         index += 1
                         continue
                     }
+                    return .checkpoint(step: step, reason: reason)
                 }
                 return .failed(step: step, reason: reason)
             case .gated(let d):
@@ -1086,6 +1169,18 @@ public final class TaskEngine: @unchecked Sendable {
     }
 
     static let maxUnverifiedContinues = 3
+
+    static func guessedLabel(_ step: Step, reason: String) -> Bool {
+        guard let t = step.target, t.ref == nil, t.mark == nil, t.label != nil else { return false }
+        return reason.hasPrefix("no element matches")
+    }
+
+    func screenChangedSincePlanning(_ run: Run) async -> Bool {
+        guard let planned = run.planningSnapshot, let now = try? await freshSnapshot(run) else { return false }
+        return Self.digest(now) != Self.digest(planned)
+    }
+    /// Rounds of planning from a new screen in one run (on top of replans after failures); the time budget bounds them too.
+    static let maxContinuations = 12
 
     static let textInputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXIncrementor"]
 
@@ -1120,12 +1215,6 @@ public final class TaskEngine: @unchecked Sendable {
     static func mentionsSearch(_ goal: String) -> Bool {
         // Replacing text goes through a find field too.
         goal.range(of: #"(?i)\b(search|filter|find|look up|such|filtr|replace|ersetz)"#, options: .regularExpression) != nil
-    }
-
-    /// Whether `c` holds right now (one evaluation, no waiting).
-    public func holds(_ c: Condition, app: AppRef) async -> Bool {
-        await waits.listen(app)
-        return await waits.evaluate(c, app: app)
     }
 
     /// Verified procedures a plan for `app` may call: the app's skills that succeeded, most reliable first.
@@ -1474,7 +1563,9 @@ public final class TaskEngine: @unchecked Sendable {
     static func windowId(of resolved: ResolvedTarget?, in snap: Snapshot) -> UInt32? {
         if let w = resolved?.element?.windowRef { return snap.window(w)?.windowId }
         guard let p = resolved?.point else { return nil }
-        return snap.windows.first { $0.frame?.contains(p) == true }?.windowId
+        // A hidden window can share the frame of the one shown (an app's template chooser behind its document).
+        let containing = snap.windows.filter { $0.frame?.contains(p) == true }
+        return (containing.first(where: \.isFocused) ?? containing.first(where: \.isMain) ?? containing.first)?.windowId
     }
 
     /// The smallest interactive element under a point, in the front-most window that contains it: what a click there operates.

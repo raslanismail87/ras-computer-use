@@ -33,6 +33,18 @@ import Testing
         return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    @Test func theKeyCheckTellsAnAcceptedKeyFromARejectedOne() async {
+        StubProtocol.reset([.http(200, #"{"data":{"label":"k","usage":1.5,"limit":10,"limit_remaining":8.5}}"#)])
+        #expect(await client().keyStatus() == .accepted(remainingCredit: 8.5))
+        #expect(StubProtocol.requests.first?.url?.path == "/api/v1/key" && StubProtocol.requests.first?.httpMethod == "GET")
+
+        StubProtocol.reset([.http(200, #"{"data":{"label":"k","usage":0,"limit":null,"limit_remaining":null}}"#)])
+        #expect(await client().keyStatus() == .accepted(remainingCredit: nil))
+
+        StubProtocol.reset([.http(401, #"{"error":{"message":"User not found.","code":401}}"#)])
+        #expect(await client().keyStatus() == .rejected(status: 401))
+    }
+
     @Test func retriesOnceOn529ThenSucceeds() async throws {
         StubProtocol.reset([.http(529, "{}"), .http(200, Self.okChat)])
         let r = try await client().chat(model: "m", messages: [], maxTokens: 10, temperature: 0.5, reasoningEffort: "none", purpose: "t", deadline: 5)

@@ -6,7 +6,7 @@ import Testing
     @Test func outputPathsAreTheFilesToSave() {
         #expect(GoalContract.outputPaths(in: "Open /a/photo.png in Preview, rotate it, and export it as JPEG to /a/photo-rotated.jpg.") == ["/a/photo-rotated.jpg"])
         #expect(GoalContract.outputPaths(in: "In Krita, reproduce the image /a/target.png on a new document, and save it as /a/circle.kra.") == ["/a/circle.kra"])
-        #expect(GoalContract.outputPaths(in: "save the document as /x/g5/scene.kra") == ["/x/g5/scene.kra"])
+        #expect(GoalContract.outputPaths(in: "save the document as /x/out/scene.kra") == ["/x/out/scene.kra"])
         #expect(GoalContract.outputPaths(in: "Speichere das Bild unter ~/Bilder/heidi.kra") == ["~/Bilder/heidi.kra"])
         #expect(GoalContract.outputPaths(in: "In Finder, open the folder /a/g2 and rename draft.txt").isEmpty)
     }

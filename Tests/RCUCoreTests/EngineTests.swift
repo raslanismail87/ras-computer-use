@@ -232,8 +232,75 @@ func dialogProgram() -> Program {
         #expect(learned.map(\.action) == [.menu, .type] && learned[0].expect == nil && learned.map(\.id) == [1, 2])
         #expect(d.performed.filter { if case .menu = $0 { return true }; return false }.count == 1)
         #expect(d.state.windows.count == 2)
-        #expect(planner.requests[1].failure?.contains("the UI changed") == true)
+        // The reaction it did not foresee is where the run looks again, not a failure.
+        #expect(planner.requests[1].failure == nil && planner.requests[1].continuation?.contains("the UI changed") == true)
         #expect(r.timing.totalMs < 2500)
+    }
+
+    @Test func aProgramThatStopsAtANewScreenContinuesFromWhatItShows() async {
+        let d = FakeDesktop()
+        d.mutate { $0.menu = [MenuCommand(path: ["Ablage", "Neu"])] }
+        d.react = { action, state in
+            switch action {
+            case .menu:
+                state.windows.append(WindowInfo(ref: "w2", title: "Ohne Titel", role: "AXWindow", isMain: true, isFocused: true))
+                state.elements = [UIElement(ref: "e1", role: "AXTextArea", value: "", focused: true)]
+                return .windowCreated
+            case .type(let t):
+                state.elements[0].value = (state.elements[0].value ?? "") + t
+                return .valueChanged
+            default: return nil
+            }
+        }
+        let opens = Program(template: "new doc with {text}", params: ["text": "Hi"], steps: [Step(id: 1, action: .menu, menu: ["Ablage", "Neu"])],
+                            next: "type {text} into the new document")
+        let types = Program(steps: [Step(id: 1, action: .type, target: Target(ref: "e1"), text: "Hi")], doneWhen: .valueEquals(Target(ref: "e1"), "Hi"))
+        let planner = FakePlanner([.success(opens), .success(types)])
+        let memory = SkillMemory(directory: tempDir())
+        let r = await TaskEngine(desktop: d, planner: planner, memory: memory).run(GoalRequest(app: "Fake", goal: "new doc with Hi"))
+        #expect(r.status == .succeeded && r.verification == .verified, "\(r.compactText)")
+        #expect(planner.calls == 2 && planner.requests[1].failure == nil)
+        #expect(planner.requests[1].continuation?.contains("Still to do: type Hi into the new document") == true)
+        #expect(planner.requests[1].observation.contains("Ohne Titel"), "the second plan is made from the new window")
+        // The skill holds the whole task, so a repeat runs without any plan.
+        let learned = memory.list().first?.program
+        #expect(learned?.steps.map(\.action) == [.menu, .type] && learned?.next == nil)
+    }
+
+    @Test func aGuessedButtonInADialogThatOpenedLeadsToALookNotAFailedReplan() async {
+        let d = FakeDesktop()
+        d.mutate { $0.menu = [MenuCommand(path: ["Datei", "Neu"])] }
+        d.react = { action, state in
+            switch action {
+            case .menu:
+                state.windows.append(WindowInfo(ref: "w2", title: "Neues Bild", role: "AXWindow", frame: ScreenRect(x: 100, y: 100, width: 300, height: 200),
+                                                isFocused: true))
+                state.elements = [el("e5", "AXButton", "Anlegen", window: "w2", actions: ["AXPress"])]
+                return .windowCreated
+            case .press:
+                state.windows.removeLast()
+                state.elements = [el("e9", "AXImage", "Bild")]
+                return .windowDestroyed
+            default: return nil
+            }
+        }
+        let guess = Program(steps: [Step(id: 1, action: .menu, menu: ["Datei", "Neu"]), Step(id: 2, action: .press, target: Target(role: "AXButton", label: "OK|Erstellen"))],
+                            doneWhen: .exists(Target(role: "AXImage", label: "Bild")))
+        let seen = Program(steps: [Step(id: 1, action: .press, target: Target(ref: "e5"))], doneWhen: .exists(Target(role: "AXImage", label: "Bild")))
+        let planner = FakePlanner([.success(guess), .success(seen)])
+        let r = await TaskEngine(desktop: d, planner: planner).run(GoalRequest(app: "Fake", goal: "Create a new image"))
+        #expect(r.status == .succeeded, "\(r.compactText)")
+        #expect(planner.calls == 2 && planner.requests[1].failure == nil && planner.requests[1].continuation?.contains("OK|Erstellen") == true)
+        #expect(planner.requests[1].observation.contains("Anlegen"), "the second plan sees the dialog's real button")
+    }
+
+    @Test func roundsThatLeaveTheScreenUnchangedStopAsStuck() async {
+        let d = FakeDesktop()
+        let idle = Program(steps: [Step(id: 1, action: .key, text: "escape")], next: "look again")
+        let planner = FakePlanner(Array(repeating: .success(idle), count: 20))
+        let r = await TaskEngine(desktop: d, planner: planner).run(GoalRequest(app: "Fake", goal: "do something"))
+        #expect(r.status == .needsHelp, "\(r.compactText)")
+        #expect(planner.calls == 3, "the first plan, then one round per allowed stuck replan: \(planner.calls)")
     }
 
     @Test func wrongExpectationBeforeAGroundedStepContinuesWithoutReplanning() async {
@@ -441,4 +508,20 @@ func dialogProgram() -> Program {
     #expect(SkillMemory.extract(template: template, goal: "In TextEdit, make the first line italic") == nil)
     let negated = "Create a new document with two lines: \"A\" and \"B\" Make not only the first line bold, then save it as rich text (RTF) to /tmp/x.rtf."
     #expect(SkillMemory.extract(template: template, goal: negated) == nil)
+}
+
+@Test func aQuotedPlaceholderAlsoMatchesTheValueWithoutItsQuotes() {
+    // Planners drop the quotes when they restate a goal as a procedure call.
+    let template = "In Excalidraw, draw an ellipse labelled \"{label}\" and export the drawing as {format} to {path}."
+    let call = "In Excalidraw, draw an ellipse labelled Idea and export the drawing as SVG to /tmp/d4/idea.svg."
+    #expect(SkillMemory.extract(template: template, goal: call) == ["label": "Idea", "format": "SVG", "path": "/tmp/d4/idea.svg"])
+    #expect(SkillMemory.extract(template: template, goal: call.replacingOccurrences(of: "Idea", with: "\"Idea\""))?["label"] == "Idea")
+}
+
+@Test func progressNotesNameTheElementsEarlierStepsActedOn() {
+    let fp = Fingerprint(role: "AXTextField", names: ["Breite"], identifier: nil, windowTitle: "Neues Bild", relativeFrame: nil, item: nil)
+    let done = TaskEngine.readable([(Step(id: 1, action: .set, target: Target(ref: "e657"), text: "{w}"), 7, false),
+                                    (Step(id: 2, action: .menu, menu: ["Datei", "Neu"]), 8, false)],
+                                   fingerprints: [7: fp], params: ["w": "400"])
+    #expect(done == [#"set @AXTextField"Breite" "400""#, #"menu "Datei › Neu""#])
 }

@@ -77,7 +77,7 @@ func start(_ backend: FakeBackend = FakeBackend(), deadlineMs: Int = 45_000) -> 
         t.receive(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#)
         t.receive(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         let tools = try #require(await t.response(2)?["result"]?["tools"]?.array)
-        #expect(tools.compactMap { $0["name"]?.string } == ["do", "look", "ask", "act", "paint", "job"])
+        #expect(tools.compactMap { $0["name"]?.string } == ["do", "look", "ask", "act", "job"])
         for tool in tools {
             #expect(tool["inputSchema"]?["type"] == "object")
             #expect((tool["description"]?.string?.count ?? 0) > 40)
@@ -155,7 +155,7 @@ func start(_ backend: FakeBackend = FakeBackend(), deadlineMs: Int = 45_000) -> 
         #expect(d["ttlMs"]?.number != nil && d["cacheScope"] == "public" && d["capabilities"]?["tools"] != nil)
         t.receive(#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{\#(Self.meta)}}"#)
         let list = try #require(await t.response(2)?["result"])
-        #expect(list["tools"]?.array?.count == 6)
+        #expect(list["tools"]?.array?.count == 5)
         #expect(list["resultType"] == "complete" && list["ttlMs"]?.number != nil && list["cacheScope"] == "public")
         t.receive(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"do","arguments":{"goal":"g"},\#(Self.meta)}}"#)
         #expect(await t.response(3)?["result"]?["resultType"] == "complete")

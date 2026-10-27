@@ -155,7 +155,6 @@ public actor MCPServer {
         let backend = self.backend
         let work = Task { try await backend.call(name, arguments: arguments, context: context) }
         enum Race: Sendable { case done(Result<ToolResult, Error>), deadline }
-        let deadlineMs = name == "paint" ? 0 : softDeadlineMs
         // First of {work done, deadline} wins. (A task group would wait for the work before returning, defeating the deadline.)
         let first: Race = await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Race, Never>) in
@@ -166,7 +165,7 @@ public actor MCPServer {
                     if once.claim() { continuation.resume(returning: .done(r)) }
                 }
                 Task {
-                    try? await Task.sleep(nanoseconds: UInt64(deadlineMs) * 1_000_000)
+                    try? await Task.sleep(nanoseconds: UInt64(softDeadlineMs) * 1_000_000)
                     if once.claim() { continuation.resume(returning: .deadline) }
                 }
             }
@@ -186,7 +185,7 @@ public actor MCPServer {
             })
             let status = await jobs.status(id)
             return .success(.text("""
-            status: running as job \(id) (still working after \(deadlineMs / 1000) s)
+            status: running as job \(id) (still working after \(softDeadlineMs / 1000) s)
             progress: \(status?.progress ?? "started")
             Call `job` with job_id "\(id)" to wait for the result (up to 40 s per call) or to cancel it.
             """))

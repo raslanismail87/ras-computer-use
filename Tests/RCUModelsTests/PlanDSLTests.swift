@@ -172,6 +172,21 @@ func everyPointSpellingIsTheSamePoint(_ spelling: String) throws {
     #expect(p.steps[0].target?.point == ScreenPoint(x: 10, y: 20))
 }
 
+@Test func aProgramWithOnlyItsCompletionCheckParsesButNotOneWithNeither() throws {
+    let check = try PlanDSL.parse(#"done: value e38 "Order received: 3 x Atlas""#)
+    #expect(check.steps.isEmpty && check.doneWhen != nil)
+    #expect((try? PlanDSL.parse("template: nothing")) == nil)
+    let partial = try PlanDSL.parse("1 menu \"Ablage › Neu\"\nnext: fill in the dialog")
+    #expect(partial.next == "fill in the dialog" && partial.doneWhen == nil)
+    #expect(try PlanDSL.parse(PlanDSL.serialize(partial)) == partial)
+}
+
+@Test func aShortcutCopiedIntoAMenuPathIsDropped() throws {
+    #expect(try PlanDSL.parse(#"1 menu "Datei › Neu ... (cmd+n)""#).steps[0].menu == ["Datei", "Neu ..."])
+    #expect(try PlanDSL.parse(#"1 menu "Datei › Neu ... (cmd:n""#).steps[0].menu == ["Datei", "Neu ..."])
+    #expect(try PlanDSL.parse(#"1 menu "Format › Rich Text (RTF)""#).steps[0].menu == ["Format", "Rich Text (RTF)"])
+}
+
 @Test func malformedProgramsSendNoInput() async throws {
     let text = "1 press e1\ndone: exits @AXButton\"OK\""
     #expect((try? PlanDSL.parse(text)) == nil)
@@ -192,8 +207,11 @@ func everyPointSpellingIsTheSamePoint(_ spelling: String) throws {
         let contract = GoalContract.derive(goal: String(goal), criterion: nil)
         let assessment = PlanScore.assess(program, goal: String(goal), observation: observation, contract: contract)
         #expect(assessment.admissible, "\(goal): \(assessment.reasons)")
-        let done = try #require(program.doneWhen, "\(goal) has no done")
-        #expect(TaskEngine.provesOutcome(TaskEngine.completion(done, contract: contract)!, contract: contract), "\(goal): \(done)")
+        #expect(assessment.components["unseen-targets"] == nil, "\(goal) names controls its observation does not show")
+        #expect((program.doneWhen == nil) != (program.next == nil), "\(goal) needs exactly one of done: and next:")
+        if let done = program.doneWhen {
+            #expect(TaskEngine.provesOutcome(TaskEngine.completion(done, contract: contract)!, contract: contract), "\(goal): \(done)")
+        }
         #expect(try PlanDSL.parse(PlanDSL.serialize(program)) == program, "\(goal) does not round-trip")
     }
 }

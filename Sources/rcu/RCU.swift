@@ -9,7 +9,7 @@ struct RCU: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "rcu",
         abstract: "Fast macOS computer use for Claude Code and Codex.",
-        subcommands: [MCP.self, Paint.self, Doctor.self, Setup.self, Launch.self, Look.self, Ask.self, Do.self, Act.self, Skills.self, MenuCmd.self, CaptureCmd.self, OCRCmd.self, EventsCmd.self, Harness.self,
+        subcommands: [MCP.self, Doctor.self, Setup.self, Launch.self, Look.self, Ask.self, Do.self, Act.self, Skills.self, MenuCmd.self, CaptureCmd.self, OCRCmd.self, EventsCmd.self, Harness.self,
                       Bench.self, Dev.self])
 }
 
@@ -48,6 +48,18 @@ struct Doctor: AsyncParsableCommand {
         print("background delivery: \(report.backgroundDelivery ? "available" : "unavailable (foreground only)")")
         let key = Secrets.resolve()
         print("openrouter key:      \(key.key != nil ? "found in \(key.source ?? "environment")" : "MISSING")")
+        var rejected = false
+        if key.key != nil, let client = try? Models.client() {
+            switch await client.keyStatus() {
+            case .accepted(let credit):
+                print("openrouter accepts:  yes\(credit.map { String(format: " (credit left: $%.2f)", $0) } ?? "")")
+            case .rejected(let status):
+                rejected = true
+                print("openrouter accepts:  NO (HTTP \(status): the key is invalid, revoked, expired or out of credits)")
+            case .unreachable(let reason):
+                print("openrouter accepts:  not checked (\(reason))")
+            }
+        }
         let inception = Secrets.resolveInception()
         print("inception fallback:  \(inception.key != nil ? "found in \(inception.source ?? "environment")" : "not configured")")
         print("skills:              \(SkillMemory.defaultDirectory)")
@@ -56,6 +68,7 @@ struct Doctor: AsyncParsableCommand {
         for w in key.warnings { print("→ \(w)") }
         for w in inception.warnings { print("→ \(w)") }
         if key.key == nil { print("→ Run `rcu setup --from <path to .env>` to store OPENROUTER_API_KEY for every host.") }
+        if rejected { print("→ Without an accepted key, planning uses the Inception fallback (if configured) and visual checks are off. Store a working key with `rcu setup --from <path to .env>`.") }
     }
 }
 

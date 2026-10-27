@@ -1,6 +1,6 @@
 import Foundation
 
-/// Desktop operations whose effect is verified, shared by goals and painting so neither trusts a click alone.
+/// Desktop operations whose effect is verified, so a goal never trusts a click alone.
 public enum VerifiedOps {
     public enum RowSelection: Sendable, Equatable {
         /// The highlight moved onto the row.
@@ -45,14 +45,5 @@ public enum VerifiedOps {
             }
         }
         return .notSelected
-    }
-
-    /// The app's focused text editor when it shows exactly `text` (any text when nil), read from a fresh snapshot: the
-    /// only state in which typing into an in-place editor is safe.
-    public static func focusedEditor(app: AppRef, desktop: DesktopIO, showing text: String? = nil) async throws -> (Snapshot, UIElement)? {
-        let snap = try await desktop.snapshot(app, options: SnapshotOptions(allWindows: false))
-        guard let e = TaskEngine.focusedElement(snap), TaskEngine.isTextInput(e) else { return nil }
-        if let text, Resolver.fold(e.value ?? "") != Resolver.fold(text) { return nil }
-        return (snap, e)
     }
 }

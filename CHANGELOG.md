@@ -2,6 +2,21 @@
 
 All notable changes are listed here. The project follows [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- `do` plans in rounds, like a person at the screen: each program names only controls the screen shows and stops with
+  `next:` where a step opens something unseen; the rest is planned from the new screen. A step the app reacts to
+  differently than expected leads to the same look-again instead of a failed replan. Plans that guess labels of
+  dialogs or menus not yet open rank lower.
+- Removed the `paint` tool, the `rcu paint` commands and the Krita painting pipeline (`RCUCanvas`, `Packages/RCUPaint`).
+  Drawing is an ordinary `do` goal now: it is planned from what the app shows and drawn with the mouse like any other
+  task.
+- Removed the short-task benchmark suite (`rcu bench suite`, `compare`, `krita`, `score`, `diff`, `offset`) and its
+  trial records. `rcu bench capture` remains; the dogfood tasks are the test bed across apps.
+- The planner's examples no longer use Krita; they show the same techniques in app-neutral settings.
+- `rcu doctor` asks OpenRouter whether it accepts the key (a free key-info request), so a revoked, expired or exhausted
+  key no longer goes unnoticed while every request fails.
+
 ## 0.1.0 — first public release
 
 - MCP server and CLI in one Swift binary (`rcu`) for Claude Code and Codex, with these tools:

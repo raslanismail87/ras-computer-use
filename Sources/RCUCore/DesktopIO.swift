@@ -295,14 +295,6 @@ public enum DesktopError: Error, CustomStringConvertible, Sendable {
     /// The app or window that was observed is no longer the one input would reach; nothing was sent.
     case destinationChanged(String)
 
-    /// Errors raised before any event of the action was dispatched, so repeating the action cannot duplicate it.
-    public var nothingSent: Bool {
-        switch self {
-        case .destinationChanged, .appNotFound, .elementGone, .refused, .permissionMissing: return true
-        default: return false
-        }
-    }
-
     public var description: String {
         switch self {
         case .cancelled(let s): return "cancelled: \(s)"

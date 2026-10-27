@@ -12,16 +12,6 @@ public struct ScreenPoint: Codable, Hashable, Sendable {
     }
 }
 
-public struct ScreenSize: Codable, Hashable, Sendable {
-    public var width: Double
-    public var height: Double
-
-    public init(width: Double, height: Double) {
-        self.width = width
-        self.height = height
-    }
-}
-
 public struct ScreenRect: Codable, Hashable, Sendable {
     public var x: Double
     public var y: Double

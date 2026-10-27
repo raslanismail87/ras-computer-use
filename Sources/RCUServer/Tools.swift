@@ -183,25 +183,8 @@ public enum ToolCatalog {
             ],
             readOnly: false, alwaysLoad: false),
         ToolDefinition(
-            name: "paint", title: "Paint an image in a painting app",
-            description: """
-            Reproduce a reference image in a painting app (Krita) on named layers using only brush and pen strokes, \
-            verified against the reference. Runs as a job: returns a job id at once; follow it with `job`.
-            """,
-            inputSchema: [
-                "type": "object",
-                "properties": [
-                    "reference": ["type": "string", "description": "Absolute path of the reference image."],
-                    "app": ["type": "string", "description": "Painting app (default Krita)."],
-                    "save_to": ["type": "string", "description": "Optional path of the .kra file to save at the end."],
-                ],
-                "required": ["reference"],
-                "additionalProperties": false,
-            ],
-            readOnly: false, alwaysLoad: false),
-        ToolDefinition(
             name: "job", title: "Follow a long-running job",
-            description: "Check, wait for (up to 40 s per call) or cancel a job returned by `do` or `paint`; without an id, list jobs. A finished job returns the call's own result, with the job state first.",
+            description: "Check, wait for (up to 40 s per call) or cancel a job returned by `do`; without an id, list jobs. A finished job returns the call's own result, with the job state first.",
             inputSchema: [
                 "type": "object",
                 "properties": [

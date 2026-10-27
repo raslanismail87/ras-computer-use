@@ -9,22 +9,16 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.5.0"),
-        .package(path: "Packages/RCUPaint"),
     ],
     targets: [
         .target(name: "RCUCore"),
         .target(name: "RCUMac", dependencies: ["RCUCore"]),
         .target(name: "RCUModels", dependencies: ["RCUCore"]),
-        .target(
-            name: "RCUCanvas",
-            dependencies: ["RCUCore", .product(name: "RCUPaint", package: "RCUPaint")]
-        ),
         .target(name: "RCUServer", dependencies: ["RCUCore"]),
         .executableTarget(
             name: "rcu",
             dependencies: [
-                "RCUCore", "RCUMac", "RCUModels", "RCUCanvas", "RCUServer",
-                .product(name: "RCUPaint", package: "RCUPaint"),
+                "RCUCore", "RCUMac", "RCUModels", "RCUServer",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ]
         ),
@@ -32,9 +26,5 @@ let package = Package(
         .testTarget(name: "RCUMacTests", dependencies: ["RCUMac", "RCUCore"]),
         .testTarget(name: "RCUModelsTests", dependencies: ["RCUModels", "RCUCore"]),
         .testTarget(name: "RCUServerTests", dependencies: ["RCUServer", "RCUCore"]),
-        .testTarget(
-            name: "RCUCanvasTests",
-            dependencies: ["RCUCanvas", "RCUCore", .product(name: "RCUPaint", package: "RCUPaint")]
-        ),
     ]
 )

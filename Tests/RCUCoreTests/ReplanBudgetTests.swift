@@ -14,22 +14,23 @@ import Testing
         #expect(planner.calls == 3)
     }
 
-    @Test func replansThatFollowProgressGetMoreRoomWithinACap() async {
+    @Test func roundsThatFollowProgressGetMoreRoomWithinACap() async {
         let d = FakeDesktop()
-        d.mutate { $0.elements = (1...9).map { el("e\($0)", "AXButton", "Page \($0)") } }
+        d.mutate { $0.elements = (1...20).map { el("e\($0)", "AXButton", "Page \($0)") } }
         d.react = { action, state in
             guard case .press(let h) = action else { return nil }
             state.elements.append(el("e\(state.elements.count + 1)", "AXStaticText", "Opened \(h.ref)"))
             return .layoutChanged
         }
-        // Every plan opens a page the earlier ones did not, then fails on a control that never appears.
-        let planner = FakePlanner((1...9).map { i in
+        // Every plan opens a page the earlier ones did not, then names a control that never appears: each time the run
+        // looks at the new page again, up to the cap.
+        let planner = FakePlanner((1...20).map { i in
             .success(Program(steps: [Step(id: 1, action: .press, target: Target(ref: "e\(i)"),
                                           expect: .exists(Target(role: "AXStaticText", label: "Opened e\(i)"))), Self.missing()]))
         })
         let result = await TaskEngine(desktop: d, planner: planner).run(GoalRequest(app: "Fake", goal: "finish the wizard"))
         #expect(result.status == .needsHelp)
-        #expect(planner.calls == 1 + 2 + TaskEngine.progressReplans)
+        #expect(planner.calls == 1 + TaskEngine.maxContinuations)
     }
 
     @Test func aFixedProgramNeverReplans() async {

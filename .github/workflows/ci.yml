@@ -31,10 +31,6 @@ jobs:
       - name: Test
         run: swift test
 
-      - name: Test RCUPaint
-        working-directory: Packages/RCUPaint
-        run: swift test
-
       - name: Check plugin manifests
         run: |
           for f in .claude-plugin/marketplace.json plugin/ras-computer-use/.claude-plugin/plugin.json \

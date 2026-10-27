@@ -1,8 +1,7 @@
 # Dogfood tasks
 
-These are everyday tasks in apps the benchmark suite does not use, or uses differently. Each task has an outcome check that
-reads the file the task must leave, or the answer it must give. They exist to find general engine gaps. They are not
-benchmark trials.
+These are everyday tasks across many apps, given to `rcu do` exactly as a user would phrase them. Each task has an outcome
+check that reads the file the task must leave, or the answer it must give. They exist to find general engine gaps.
 
 ```bash
 python3 -I bench/dogfood/dogfood.py list

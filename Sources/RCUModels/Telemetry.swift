@@ -55,22 +55,4 @@ public final class Telemetry: @unchecked Sendable {
     }
 
     public func snapshot() -> [Record] { lock.withLock { records } }
-
-    public struct Summary: Codable, Sendable {
-        public var model: String
-        public var calls: Int
-        public var p50Ms: Double
-        public var p95Ms: Double
-        public var totalCost: Double
-        public var failures: Int
-    }
-
-    public static func summarize(_ records: [Record]) -> [Summary] {
-        Dictionary(grouping: records, by: \.model).map { model, rs in
-            let lat = rs.map(\.latencyMs).sorted()
-            func pct(_ p: Double) -> Double { lat.isEmpty ? 0 : lat[min(lat.count - 1, Int((p * Double(lat.count - 1)).rounded()))] }
-            return Summary(model: model, calls: rs.count, p50Ms: pct(0.5), p95Ms: pct(0.95), totalCost: rs.compactMap(\.cost).reduce(0, +),
-                           failures: rs.filter { $0.outcome != "ok" }.count)
-        }.sorted { $0.model < $1.model }
-    }
 }

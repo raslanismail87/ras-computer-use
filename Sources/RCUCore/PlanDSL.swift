@@ -9,6 +9,8 @@ import Foundation
 ///     3 key return -> gone @AXTextField"Name"
 ///     on window "Ersetzen|Replace" : escalate "overwrite"
 ///     done: exists @AXRow"{name}"
+///
+/// A program that stops at a screen it cannot see yet ends with `next: <the work that remains>` instead of `done:`.
 public enum PlanDSL {
     public struct ParseError: Error, CustomStringConvertible {
         public var issues: [String]
@@ -53,6 +55,9 @@ public enum PlanDSL {
             } else if lower.hasPrefix("done:") {
                 // A completion check that does not parse would leave the plan without one: the whole plan is rejected.
                 do { program.doneWhen = try parseCondition(String(line.dropFirst(5))) } catch { issues.append("bad completion check '\(line)': \(error)") }
+            } else if lower.hasPrefix("next:") {
+                let rest = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if rest.isEmpty { issues.append("next: needs the work that remains") } else { program.next = rest }
             } else if lower.hasPrefix("on ") {
                 guard let colon = splitOutsideQuotes(String(line.dropFirst(3)), separator: " : ") else {
                     issues.append("bad handler: \(line)"); continue
@@ -69,7 +74,8 @@ public enum PlanDSL {
             }
             // Any other line is prose around the program (it carries no steps, guards or checks) and is skipped.
         }
-        if program.steps.isEmpty { issues.append("no steps") }
+        // A program with nothing left to do but its completion check (the answer is on screen) has no steps.
+        if program.steps.isEmpty && program.doneWhen == nil { issues.append("no steps") }
         // `{=…}` is worked out by the executor and allows only arithmetic: anything else (a method call, splitting a path)
         // could never be checked, so the plan is rejected instead of running with a check that cannot hold.
         for expr in invalidExpressions(program) { issues.append("{=\(expr)} is not arithmetic: use only numbers, + - * / and parentheses") }
@@ -146,6 +152,11 @@ public enum PlanDSL {
         case .menu:
             guard let s = string(&tokens) else { throw LineError("menu needs a quoted path") }
             step.menu = s.components(separatedBy: CharacterSet(charactersIn: "›>")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            // The observation lists commands with their shortcut ("Neu … (cmd+n)"); a planner copies it into the path.
+            if let last = step.menu?.last, let r = last.range(of: #"\s*\((cmd|command|ctrl|control|alt|opt|option|shift|fn|⌘|⌃|⌥|⇧)\b[^)]*\)?\s*$"#,
+                                                               options: [.regularExpression, .caseInsensitive]), r.lowerBound > last.startIndex {
+                step.menu![step.menu!.count - 1] = String(last[..<r.lowerBound])
+            }
         case .drag:
             step.target = try target(&tokens, required: true)
             step.to = try target(&tokens, required: true)
@@ -197,7 +208,7 @@ public enum PlanDSL {
             }
             return open
         }
-        let statement = try! NSRegularExpression(pattern: #"^\s*(\d+\s|on\s|done:|template:|param\s)"#, options: [.caseInsensitive])
+        let statement = try! NSRegularExpression(pattern: #"^\s*(\d+\s|on\s|done:|next:|template:|param\s)"#, options: [.caseInsensitive])
         var out: [String] = []
         for line in lines {
             if let last = out.last, opensQuote(last),
@@ -535,6 +546,7 @@ public enum PlanDSL {
             lines.append("on \(h.when) : " + h.steps.map { String(serialize($0).drop(while: { $0 != " " }).dropFirst()) }.joined(separator: " ; "))
         }
         if let d = p.doneWhen { lines.append("done: \(d)") }
+        if let n = p.next { lines.append("next: \(n)") }
         return lines.joined(separator: "\n")
     }
 

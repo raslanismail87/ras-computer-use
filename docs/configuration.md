@@ -64,7 +64,7 @@ rcu dev plan --mercury-route inception --app TextEdit "Create a new document"
 | `RCU_NO_REMOTE_IMAGES` | unset | `1` disables every remote image use (`ask`, visual checks, grounding of `mark"…"` targets). Accessibility text still goes to the planner. |
 | `RCU_YIELD` | on | `0` stops foreground input from waiting while someone is using the mouse or keyboard. |
 | `RCU_YIELD_WAIT` | `20` | Seconds that foreground input waits for the person to pause (one second of idle) before giving up. |
-| `RCU_MARK_HINTS` | unset | A JSON file that maps words of a `mark"…"` description to a screen rectangle in points, for example `{"foreground colour swatch": [246, 70, 14, 14]}`. Useful for unlabeled controls when the visual model is unavailable. |
+| `RCU_MARK_HINTS` | unset | A JSON file that maps words of a `mark"…"` description to a screen rectangle in points, for example `{"fill colour swatch": [246, 70, 14, 14]}`. Useful for unlabeled controls when the visual model is unavailable. |
 | `RCU_AX_WORKERS` | `2` | Parallel accessibility readers per snapshot. |
 | `RCU_SKILLS_DIR` | `~/Library/Application Support/ras-computer-use/skills` | Where learned skills are stored. |
 | `RCU_LOG_DIR` | `~/Library/Logs/ras-computer-use` | Where the model log (`models.jsonl`: latency, tokens, cost; no content) is written. |
@@ -82,22 +82,8 @@ Each of these prints extra detail to stderr when set. Stdout of `rcu mcp` carrie
 | `RCU_DEBUG_STEPTIME` | Per-step timing: input barrier, action, wait. |
 | `RCU_DEBUG_MARKS` | How `mark"…"` targets were grounded. |
 | `RCU_DEBUG_ROWS` | Row-highlight confirmations in item views. |
-| `RCU_DEBUG_RECIPES`, `RCU_DEBUG_SIZE` | Painting: GUI recipes and brush-size entry. |
-| `RCU_DEBUG_STROKES=<dir>` | Painting: writes the captures of the probe strokes into the folder. |
 
 `RCU_DEBUG_DRAFTS` prints plan text, which can include text from your apps.
-
-## Benchmark provenance
-
-`rcu bench suite record` reads these variables when the matching option is not given. See
-[bench/suite/README.md](../bench/suite/README.md).
-
-| Variable | Recorded as |
-|---|---|
-| `RCU_HOST_MODEL` | the exact host model |
-| `RCU_HOST_EFFORT` | the host's reasoning effort |
-| `RCU_BUILD_ID` | the build under test, for example the plugin binary's SHA-256 |
-| `RCU_PROTOCOL` | the comparison protocol, for example `interleaved-ABAB` |
 
 ## Data locations
 

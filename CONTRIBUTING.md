@@ -16,10 +16,6 @@ swift build -c release
 swift test
 ```
 
-```bash
-cd Packages/RCUPaint && swift test
-```
-
 `make plugin` builds the universal binary into `plugin/ras-computer-use/libexec/rcu`, which the hosts launch. Validate
 the plugin manifests with:
 
@@ -30,18 +26,6 @@ claude plugin validate plugin/ras-computer-use
 ```bash
 claude plugin validate .
 ```
-
-### Opt-in tests
-
-A few RCUPaint tests need a picture or document of your own. They are skipped unless you name one:
-
-| Variable | Used by |
-|---|---|
-| `RCUPAINT_REFERENCE=<png>` | Reference-plan and metric tests (`swift test -c release --filter referencePlan`). |
-| `RCUPAINT_KRA=<kra>` | The `.kra` reader test. |
-| `RCUPAINT_SCRATCH=<dir>` | Where debug images go (default: a temporary folder). |
-
-See [Packages/RCUPaint/README.md](Packages/RCUPaint/README.md).
 
 ### Trying goals live
 
@@ -62,10 +46,9 @@ input, resolution or verification code. The short version:
 
 - **Module boundaries:**
   - `RCUCore` is platform-free (Foundation only) and talks to the world through `DesktopIO`, `Planner` and `Judge`.
-  - `RCUPaint` never touches the desktop.
   - Only `Sources/rcu` combines the concrete implementations.
-- **App-agnostic engine:** no app-specific code paths in `RCUCore` or `RCUCanvas`. Fix the general behaviour (a toolkit
-  quirk, a localisation rule) instead of special-casing an app.
+- **App-agnostic engine:** no app-specific code paths or scripted routines in `RCUCore`. Every task is planned from what
+  the app shows. Fix the general behaviour (a toolkit quirk, a localisation rule) instead of special-casing an app.
 - **No fixed sleeps** in engine code. Waits are event-driven (`WaitHub`) and always bounded.
 - **Verification over hope:** a change that adds a way to act needs a way to verify its effect. "Something changed"
   never proves an outcome.
@@ -79,10 +62,10 @@ input, resolution or verification code. The short version:
 ## Pull requests
 
 1. Keep a change focused, and describe the behaviour it fixes or adds.
-2. Make sure `swift build -c release` has no warnings and both test suites pass.
+2. Make sure `swift build -c release` has no warnings and `swift test` passes.
 3. Update `README.md`, `docs/` or `AGENTS.md` when user-visible behaviour or an engine contract changes.
-4. Do not commit build products (`libexec/rcu`), run outputs, logs, recorded trials, sandboxes, reference pictures you
-   do not own, or personal paths. `.gitignore` covers the usual ones.
+4. Do not commit build products (`libexec/rcu`), run outputs, logs, sandboxes, pictures you do not own, or personal
+   paths. `.gitignore` covers the usual ones.
 
 ## Reporting a failing goal
 
