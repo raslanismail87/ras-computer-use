@@ -25,6 +25,28 @@ enum UIWords {
         ["done", "fertig", "terminé", "listo", "fine", "gereed", "готово", "完了", "完成", "تم"],
     ]
 
+    /// Titles of a submenu that lists documents opened before, folded (`Resolver.fold`). Kept out of `groups`: a
+    /// planner's guess at the submenu's title is no reason to widen it.
+    static let recentDocuments: [String] = [
+        "open recent", "recent documents", "recent files", "recent items", "reopen document", "open recent file",
+        "benutzte dokumente", "zuletzt verwendet", "zuletzt benutzt", "zuletzt geoffnet", "zuletzt benutzte dokumente", "letzte dokumente",
+        "ouvrir l'element recent", "ouvrir un element recent", "ouvrir recent", "documents recents", "elements recents", "fichiers recents",
+        "abrir recientes", "abrir reciente", "abrir documento reciente", "documentos recientes", "archivos recientes", "elementos recientes",
+        "apri recenti", "apri recente", "documenti recenti", "elementi recenti", "file recenti",
+        "open recente", "recente documenten", "recente bestanden", "recente onderdelen", "abrir recente", "abrir recentes",
+        "documentos recentes", "itens recentes", "открыть недавние", "недавние документы", "недавние объекты",
+        "最近使った項目を開く", "最近使った項目", "最近使用的项目", "打开最近使用", "最近打开", "فتح الأخيرة", "المستندات الأخيرة", "العناصر الأخيرة",
+    ].map(Resolver.fold)
+
+    /// Commands of a recent-documents submenu that are not documents (folded, without a trailing ellipsis).
+    static let recentMenuCommands: Set<String> = Set([
+        "clear menu", "clear recent", "clear recents", "clear recent documents", "clear recent items", "clear items", "clear list", "more", "show all",
+        "einträge löschen", "menü leeren", "liste löschen", "verlauf löschen", "mehr", "weitere", "alle anzeigen",
+        "effacer le menu", "effacer la liste", "plus", "tout afficher", "borrar menú", "vaciar menú", "borrar lista", "más", "mostrar todo",
+        "cancella menu", "svuota menu", "altro", "mostra tutto", "wis menu", "menu wissen", "meer", "limpar menu", "mais",
+        "очистить меню", "メニューを消去", "清除菜单", "مسح القائمة", "المزيد",
+    ].map(Resolver.fold))
+
     /// Words that confirm a dialog (its default button): save, open, export, create, choose, done, OK.
     static let confirming: Set<String> = {
         var words: Set<String> = ["ok"]

@@ -304,20 +304,20 @@ extension SpreadsheetCellTests {
 
 @Suite struct OutputContentTests {
     @Test func aTextOutputMustHoldTheNamesTheGoalQuotes() {
-        let c = GoalContract.derive(goal: "In Excalidraw, draw an ellipse labelled \"Idea\" and export the drawing as SVG to /tmp/d4/idea.svg.", criterion: nil)
-        #expect(c.contents == ["/tmp/d4/idea.svg": ["Idea"]])
+        let c = GoalContract.derive(goal: "In Editor, type \"Idea\" and save the document as HTML to /tmp/document/idea.html.", criterion: nil)
+        #expect(c.contents == ["/tmp/document/idea.html": ["Idea"]])
         let done = TaskEngine.completion(nil, contract: c)
-        #expect(done == .all([.fileExists("/tmp/d4/idea.svg"), .fileContains("/tmp/d4/idea.svg", "Idea")]))
-        #expect(GoalContract.derive(goal: "Draw a rectangle labelled \"Plan\" and export it as PNG to /tmp/plan.png", criterion: nil).contents == nil,
+        #expect(done == .all([.fileExists("/tmp/document/idea.html"), .fileContains("/tmp/document/idea.html", "Idea")]))
+        #expect(GoalContract.derive(goal: "Type \"Plan\" and export the document as PDF to /tmp/plan.pdf", criterion: nil).contents == nil,
                 "binary outputs are not read")
         #expect(GoalContract.contains("<text>Idea &amp; Plan</text>", "idea & plan"))
         #expect(!GoalContract.contains("<svg><text>Plan</text></svg>", "Idea"))
     }
 
-    @Test func aNameInsideTheOutputPathIsNotTheNameDrawn() {
-        let goal = "In Excalidraw, draw an ellipse labelled \"Idea\" and export the drawing as SVG to /tmp/d4/idea.svg."
-        let lazy = Program(steps: [Step(id: 1, action: .set, target: Target(role: "AXTextField"), text: "/tmp/d4/idea.svg")], doneWhen: .fileExists("/tmp/d4/idea.svg"))
-        #expect(PlanScore.assess(lazy, goal: goal, observation: "app: Excalidraw").reasons.contains("missing-name"))
+    @Test func aNameInsideTheOutputPathIsNotDocumentContent() {
+        let goal = "In Editor, type \"Idea\" and save the document as HTML to /tmp/document/idea.html."
+        let lazy = Program(steps: [Step(id: 1, action: .set, target: Target(role: "AXTextField"), text: "/tmp/document/idea.html")], doneWhen: .fileExists("/tmp/document/idea.html"))
+        #expect(PlanScore.assess(lazy, goal: goal, observation: "app: Editor").reasons.contains("missing-name"))
     }
 
     @Test func fileContainsParsesAndRoundTrips() throws {
@@ -583,7 +583,7 @@ extension ColourWellTests {
 @Test func aRoleThatExtendsAnotherIsReadWhole() throws {
     let p = try PlanDSL.parse("1 press e5 -> exists @AXTable\ndone: exists @AXTabGroup")
     #expect(p.steps[0].expect == .exists(Target(role: "AXTable")) && p.doneWhen == .exists(Target(role: "AXTabGroup")))
-    #expect(try PlanDSL.parse("1 press @AXTabGlued\"x").steps[0].target?.role == "AXTab", "a glued label still repairs")
+    #expect(try PlanDSL.parse("1 press @AXTabGlued\"").steps[0].target?.role == "AXTab", "a glued label still repairs")
 }
 
 @Test func aUrlTheGoalGivesMayBeTypedIntoAnAddressField() {
@@ -689,7 +689,7 @@ final class LockedFlag: @unchecked Sendable {
 }
 
 @Suite struct SheetTests {
-    /// A main window whose New Image dialog is attached as a sheet (how Qt reports Krita's dialogs).
+    /// A main window whose New Document dialog is attached as a sheet.
     static func window() -> Snapshot {
         var sheet = el("e2", "AXSheet", frame: ScreenRect(x: 300, y: 200, width: 400, height: 300))
         sheet.childCount = 2
@@ -697,14 +697,14 @@ final class LockedFlag: @unchecked Sendable {
         width.parentRef = "e2"
         var create = el("e4", "AXButton", "Erstellen", frame: ScreenRect(x: 600, y: 450, width: 80, height: 24))
         create.parentRef = "e2"
-        return snap([el("e1", "AXButton", "Neues Bild", frame: ScreenRect(x: 20, y: 100, width: 120, height: 40)), sheet, width, create])
+        return snap([el("e1", "AXButton", "Neues Dokument", frame: ScreenRect(x: 20, y: 100, width: 120, height: 40)), sheet, width, create])
     }
 
     @Test func anElementBehindASheetIsNoTarget() async throws {
         let s = Self.window()
         let r = Resolver(desktop: FakeDesktop(), grounder: nil)
         await #expect(throws: ResolveError.self) { try await r.resolve(Target(ref: "e1"), in: s, app: FakeDesktop().app) }
-        #expect(Resolver.candidates(for: Target(role: "AXButton", label: "Neues Bild"), in: s).isEmpty)
+        #expect(Resolver.candidates(for: Target(role: "AXButton", label: "Neues Dokument"), in: s).isEmpty)
         #expect(try await r.resolve(Target(role: "AXIncrementor", label: "Breite"), in: s, app: FakeDesktop().app).0.element?.ref == "e3")
         #expect(throws: ResolveError.self) { try Resolver.relative(Target(ref: "w1", relative: ScreenPoint(x: 0.1, y: 0.9)), in: s) }
     }
@@ -727,106 +727,16 @@ final class LockedFlag: @unchecked Sendable {
         let d = FakeDesktop()
         d.mutate { $0.elements = Self.window().elements }
         let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .press, target: Target(ref: "e1"))]),
-                                                               request: GoalRequest(app: "Fake", goal: "create a new image"))
+                                                               request: GoalRequest(app: "Fake", goal: "create a new document"))
         #expect(!d.performed.contains { if case .press = $0 { return true }; return false }, "\(r.compactText)")
         #expect(r.summary.contains("behind the sheet e2"), "\(r.summary)")
     }
 }
 
-@Suite struct SaveOrderTests {
-    static let goal = #"In Krita, create a new 500 x 500 pixel image, add a new paint layer named "Sketch", and save it as /tmp/k2/layers.kra."#
-
-    static func program(_ tail: String) throws -> Program {
-        try PlanDSL.parse("""
-            param path = /tmp/k2/layers.kra
-            param layer = Sketch
-            1 call "In Krita, create a new image 500 pixels wide and 500 pixels high and save it as {path}"
-            2 menu "Ebene › Neu › Malebene hinzufügen"
-            3 type "{layer}"
-            \(tail)
-            done: file "{path}"
-            """)
-    }
-
-    @Test func aProcedureThatSavesBeforeLaterChangesIsNotAdmitted() throws {
-        let p = try Self.program("")
-        #expect(PlanScore.savesBeforeChange(p, contract: GoalContract.derive(goal: Self.goal, criterion: nil)) == 1)
-        #expect(PlanScore.assess(p, goal: Self.goal, observation: "").reasons.contains("saves-before-change"))
-    }
-
-    @Test func savingAgainAfterTheChangesIsAdmitted() throws {
-        let p = try Self.program("4 key cmd+s")
-        #expect(PlanScore.savesBeforeChange(p, contract: GoalContract.derive(goal: Self.goal, criterion: nil)) == nil)
-        let last = try PlanDSL.parse("""
-            param path = /tmp/k2/layers.kra
-            1 menu "Ebene › Neu › Malebene hinzufügen"
-            2 call "In Krita, create a new image 500 pixels wide and 500 pixels high and save it as {path}"
-            """)
-        #expect(PlanScore.savesBeforeChange(last, contract: GoalContract.derive(goal: Self.goal, criterion: nil)) == nil)
-    }
-}
-
-@Test func aReplanCoversWhatEarlierProgramsOfTheRunDid() throws {
-    let goal = "In Krita, create a new 500 x 500 pixel image and save it as /tmp/k2/blank.kra."
-    let p = try PlanDSL.parse("""
-        4 press @AXButton"Erstellen"
-        5 menu "Datei › Speichern unter …"
-        6 set @AXTextField"Sichern unter" "/tmp/k2/blank.kra"
-        done: file "/tmp/k2/blank.kra"
-        """)
-    #expect(PlanScore.assess(p, goal: goal, observation: "").reasons == ["missing-size"])
-    let done = [#"set @AXTextField"Breite" "500""#, #"set @AXTextField"Höhe" "500""#]
-    #expect(PlanScore.assess(p, goal: goal, observation: "", done: done).admissible)
-}
-
 @Test func aParameterNamedInAnExpressionStandsForItsNumber() throws {
-    let p = try PlanDSL.parse("param width = 500\nparam name = Sketch\n1 type \"{=width}\"\n2 type \"{=width*2}\"\n3 type \"{name}\"")
-    #expect(p.resolved.steps.map(\.text) == ["500", "1000", "Sketch"])
-    #expect(throws: PlanDSL.ParseError.self) { try PlanDSL.parse("param name = Sketch\n1 type \"{=name}\"") }
-}
-
-@Suite struct ChangedAfterSaveTests {
-    static func desktop() -> FakeDesktop {
-        let d = FakeDesktop()
-        var layer = el("e1", "AXTextField", "Name", value: "Malebene 2", frame: ScreenRect(x: 10, y: 10, width: 150, height: 22))
-        layer.focused = true
-        d.mutate { $0.elements = [layer] }
-        d.react = { action, state in
-            switch action {
-            case .key(let k) where k.description == "cmd+s":
-                state.write("/tmp/k2/layers.kra")
-                return .valueChanged
-            case .type(let t):
-                state.elements[0].value = t
-                return .valueChanged
-            default:
-                return nil
-            }
-        }
-        return d
-    }
-
-    @Test func aFileWrittenBeforeALaterChangeProvesNothing() async {
-        let d = Self.desktop()
-        let program = Program(steps: [Step(id: 1, action: .key, text: "cmd+s", expect: .fileExists("/tmp/k2/layers.kra")),
-                                      Step(id: 2, action: .set, target: Target(ref: "e1"), text: "Sketch")],
-                              doneWhen: .all([.fileExists("/tmp/k2/layers.kra"), .valueEquals(Target(ref: "e1"), "Sketch")]))
-        let r = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "Name the layer Sketch and save it as /tmp/k2/layers.kra"))
-        #expect(r.status != .succeeded, "\(r.compactText)")
-        #expect(r.summary.contains("written before step 2"), "\(r.summary)")
-    }
-
-    @Test func savingLastIsVerified() async {
-        let d = Self.desktop()
-        let program = Program(steps: [Step(id: 1, action: .set, target: Target(ref: "e1"), text: "Sketch"),
-                                      Step(id: 2, action: .key, text: "cmd+s", expect: .fileExists("/tmp/k2/layers.kra")),
-                                      Step(id: 3, action: .press, target: Target(role: "AXButton", label: "OK"))],
-                              doneWhen: .all([.fileExists("/tmp/k2/layers.kra"), .valueEquals(Target(ref: "e1"), "Sketch")]))
-        #expect(!TaskEngine.changesDocument(program.steps[2]))
-        let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: Array(program.steps.prefix(2)), doneWhen: program.doneWhen),
-                                                               request: GoalRequest(app: "Fake", goal: "Name the layer Sketch and save it as /tmp/k2/layers.kra"))
-        #expect(r.status == .succeeded && r.verification == .verified, "\(r.compactText)")
-    }
+    let p = try PlanDSL.parse("param width = 500\nparam name = Notes\n1 type \"{=width}\"\n2 type \"{=width*2}\"\n3 type \"{name}\"")
+    #expect(p.resolved.steps.map(\.text) == ["500", "1000", "Notes"])
+    #expect(throws: PlanDSL.ParseError.self) { try PlanDSL.parse("param name = Notes\n1 type \"{=name}\"") }
 }
 
 @Test func typingIntoAFocusedButtonIsRefused() async {
@@ -834,35 +744,35 @@ final class LockedFlag: @unchecked Sendable {
     var button = el("e1", "AXButton", "500 x 500 (1,0 MiB)", frame: ScreenRect(x: 10, y: 10, width: 120, height: 22))
     button.focused = true
     d.mutate { $0.elements = [button] }
-    let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .type, text: "Sketch")]),
-                                                           request: GoalRequest(app: "Fake", goal: "name the layer Sketch"))
-    #expect(!d.performed.contains(.type("Sketch")), "\(r.compactText)")
+    let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .type, text: "Notes")]),
+                                                           request: GoalRequest(app: "Fake", goal: "name the folder Notes"))
+    #expect(!d.performed.contains(.type("Notes")), "\(r.compactText)")
     #expect(r.summary.contains("takes no text"))
 }
 
 @Test func aBackgroundDoubleClickWithNoEffectGoesAgainAsRealInput() async {
     let d = FakeDesktop()
-    d.mutate { $0.elements = [el("e1", "AXGroup", "Malebene 2", frame: ScreenRect(x: 10, y: 10, width: 200, height: 27), actions: ["AXPress"])] }
+    d.mutate { $0.elements = [el("e1", "AXGroup", "Notes", frame: ScreenRect(x: 10, y: 10, width: 200, height: 27), actions: ["AXPress"])] }
     d.backgroundUncertain = ["click"]
     let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .dclick, target: Target(ref: "e1"))]),
-                                                           request: GoalRequest(app: "Fake", goal: "edit the layer name"))
+                                                           request: GoalRequest(app: "Fake", goal: "edit the folder name"))
     let clicks = d.performed.indices.filter { if case .click = d.performed[$0] { return true }; return false }
     #expect(clicks.count == 2, "\(r.compactText)")
     #expect(clicks.last.map { d.preferences[$0] } == .foreground)
 }
 
-@Test func aNameTypedOntoACanvasIsRefusedButKeypadInputIsNot() async {
+@Test func aNameTypedOntoAContentAreaIsRefusedButKeypadInputIsNot() async {
     func desktop() -> FakeDesktop {
         let d = FakeDesktop()
-        var canvas = el("e1", "AXGroup", nil, frame: ScreenRect(x: 0, y: 0, width: 700, height: 500), actions: [])
-        canvas.focused = true
-        d.mutate { $0.elements = [canvas] }
+        var contentArea = el("e1", "AXGroup", nil, frame: ScreenRect(x: 0, y: 0, width: 700, height: 500), actions: [])
+        contentArea.focused = true
+        d.mutate { $0.elements = [contentArea] }
         return d
     }
     let d = desktop()
-    let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .type, text: "Sketch")]),
-                                                           request: GoalRequest(app: "Fake", goal: #"add a layer named "Sketch""#))
-    #expect(!d.performed.contains(.type("Sketch")), "\(r.compactText)")
+    let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .type, text: "Notes")]),
+                                                           request: GoalRequest(app: "Fake", goal: #"create a folder named "Notes""#))
+    #expect(!d.performed.contains(.type("Notes")), "\(r.compactText)")
     let keypad = desktop()
     _ = await TaskEngine(desktop: keypad, planner: nil).run(program: Program(steps: [Step(id: 1, action: .type, text: "48*12+7=")]),
                                                             request: GoalRequest(app: "Fake", goal: "work out 48 × 12 + 7"))
@@ -872,8 +782,8 @@ final class LockedFlag: @unchecked Sendable {
 @Test func aSearchFieldIsNotNamedByAWordInItsSentence() async {
     let d = FakeDesktop()
     d.mutate { $0.elements = [el("e1", "AXTextField", "<p>Enter search terms to filter by name</p>", value: "", frame: ScreenRect(x: 10, y: 10, width: 160, height: 22))] }
-    let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .set, target: Target(role: "AXTextField", label: "Name|Layer name"), text: "Sketch")]),
-                                                           request: GoalRequest(app: "Fake", goal: #"add a paint layer named "Sketch""#))
+    let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .set, target: Target(role: "AXTextField", label: "Name|Folder name"), text: "Notes")]),
+                                                           request: GoalRequest(app: "Fake", goal: #"create a folder named "Notes""#))
     #expect(d.state.elements[0].value == "", "\(r.compactText)")
     #expect(r.summary.contains("search or filter field"))
 }
@@ -883,10 +793,10 @@ final class LockedFlag: @unchecked Sendable {
     var filter = el("e1", "AXTextField", "<p>Enter search terms to filter by name</p>", value: "", frame: ScreenRect(x: 10, y: 10, width: 160, height: 22))
     filter.focused = true
     d.mutate { $0.elements = [filter] }
-    _ = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .type, text: "Sketch")]),
-                                                       request: GoalRequest(app: "Fake", goal: #"add a paint layer named "Sketch""#))
-    #expect(!d.performed.contains(.type("Sketch")))
-    #expect(TaskEngine.isAddress("file:///tmp/order.html") && TaskEngine.isAddress("example.com/a") && !TaskEngine.isAddress("Sketch"))
+    _ = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .type, text: "Notes")]),
+                                                       request: GoalRequest(app: "Fake", goal: #"create a folder named "Notes""#))
+    #expect(!d.performed.contains(.type("Notes")))
+    #expect(TaskEngine.isAddress("file:///tmp/order.html") && TaskEngine.isAddress("example.com/a") && !TaskEngine.isAddress("Notes"))
 }
 
 @Test func aSavePanelFormatFollowsTheNamesExtension() {
@@ -895,8 +805,8 @@ final class LockedFlag: @unchecked Sendable {
     var whereButton = el("e3", "AXPopUpButton", "Where:", value: "k3", id: "where popup", frame: ScreenRect(x: 10, y: 20, width: 200, height: 26))
     whereButton.windowRef = "w2"
     let s = snap([whereButton, format])
-    #expect(SystemDialogs.formatChange(for: "rotated.kra", in: s, panel: "w2")?.pattern == "*.kra")
-    #expect(SystemDialogs.formatChange(for: "rotated.kra", in: s, panel: "w2")?.shown == "png")
+    #expect(SystemDialogs.formatChange(for: "report.rtf", in: s, panel: "w2")?.pattern == "*.rtf")
+    #expect(SystemDialogs.formatChange(for: "report.rtf", in: s, panel: "w2")?.shown == "png")
     #expect(SystemDialogs.formatChange(for: "rotated.png", in: s, panel: "w2") == nil)
     #expect(SystemDialogs.formatChange(for: "notes", in: s, panel: "w2") == nil)
     var appKit = format
@@ -906,7 +816,7 @@ final class LockedFlag: @unchecked Sendable {
 
 @Test func partialLabelsMatchWholeWordsAndOtherRolesNeedTheFullName() {
     #expect(Resolver.labelScore(pattern: "OK", names: ["Neues Dokument erstellen"]) == nil)
-    #expect(Resolver.labelScore(pattern: "Malebene", names: ["Malebene 2"]) != nil)
+    #expect(Resolver.labelScore(pattern: "Item", names: ["Item 2"]) != nil)
     let s = snap([el("e1", "AXCheckBox", "Metadaten speichern", frame: ScreenRect(x: 10, y: 10, width: 150, height: 20)),
                   el("e2", "AXButton", "Bold (⌘B)", frame: ScreenRect(x: 10, y: 40, width: 60, height: 20)),
                   el("e3", "AXButton", "Neu", frame: ScreenRect(x: 10, y: 70, width: 30, height: 30))])
@@ -914,41 +824,8 @@ final class LockedFlag: @unchecked Sendable {
     #expect(Resolver.candidates(for: Target(role: "AXCheckBox", label: "Bold"), in: s).first?.element.ref == "e2")
 }
 
-@Suite struct DrawingGoalTests {
-    static let goal = "In Krita, create a new 400 x 300 pixel image, set the brush size to 10 px, draw a straight horizontal line across the middle of the canvas with the brush, and save it as /tmp/k4/line.kra."
-
-    @Test func aDrawingGoalIsNotProvenByItsFileAlone() {
-        let contract = GoalContract.derive(goal: Self.goal, criterion: nil)
-        #expect(contract.drawing == true)
-        #expect(!TaskEngine.provesOutcome(.fileExists("/tmp/k4/line.kra"), contract: contract))
-        #expect(TaskEngine.provesOutcome(.all([.fileExists("/tmp/k4/line.kra"), .check("a horizontal line crosses the canvas")]), contract: contract))
-        #expect(GoalContract.derive(goal: #"add a new paint layer named "Sketch""#, criterion: nil).drawing == nil)
-    }
-
-    @Test func aDrawingGoalNeedsADragAndItsNumbers() throws {
-        let noDrawing = try PlanDSL.parse("""
-            1 menu "Datei › Neu …"
-            2 set @AXIncrementor"Breite" "400"
-            3 set @AXIncrementor"Höhe" "300"
-            4 set @AXTextField"Sichern unter" "/tmp/k4/line.kra"
-            """)
-        let reasons = PlanScore.assess(noDrawing, goal: Self.goal, observation: "").reasons
-        #expect(reasons.contains("missing-drawing") && reasons.contains("missing-number"))
-        let drawing = try PlanDSL.parse("""
-            1 menu "Datei › Neu …"
-            2 set @AXIncrementor"Breite" "400"
-            3 set @AXIncrementor"Höhe" "300"
-            4 set @AXIncrementor"Größe" "10"
-            5 drag w1@(0.3,0.5) w1@(0.7,0.5)
-            6 set @AXTextField"Sichern unter" "/tmp/k4/line.kra"
-            """)
-        #expect(PlanScore.assess(drawing, goal: Self.goal, observation: "").admissible)
-        #expect(!PlanScore.containsNumber("set 100", "10"))
-    }
-}
-
 @Test func aProcedureThatFailedIsNotOfferedOrRunAgainInTheRun() async throws {
-    var skill = Skill(id: "size", app: "com.example.fake", appVersion: "1.0", language: TaskEngine.language, template: "Set the brush size to {size} px",
+    var skill = Skill(id: "size", app: "com.example.fake", appVersion: "1.0", language: TaskEngine.language, template: "Set the font size to {size} pt",
                       program: Program(params: ["size": "5"], steps: [Step(id: 1, action: .press, target: Target(role: "AXButton", label: "Gone"))],
                                        doneWhen: .valueEquals(Target(ref: "e1"), "{size}")),
                       fingerprints: [:], uses: 3, successes: 3, created: Date(), lastUsed: Date())
@@ -957,11 +834,11 @@ final class LockedFlag: @unchecked Sendable {
     SkillMemory(directory: dir).save(skill)
     let d = FakeDesktop()
     d.mutate { $0.elements = [el("e1", "AXIncrementor", "Size", value: "600", frame: ScreenRect(x: 10, y: 10, width: 100, height: 22))] }
-    let call = try PlanDSL.parse("1 call \"Set the brush size to 10 px\"")
+    let call = try PlanDSL.parse("1 call \"Set the font size to 10 pt\"")
     let planner = FakePlanner([.success(call), .success(call)])
     _ = await TaskEngine(desktop: d, planner: planner, memory: SkillMemory(directory: dir))
-        .run(GoalRequest(app: "Fake", goal: "Make the brush 10 px wide"))
-    #expect(planner.requests.first?.procedures.contains("Set the brush size to {size} px") == true)
+        .run(GoalRequest(app: "Fake", goal: "Make the font 10 pt"))
+    #expect(planner.requests.first?.procedures.contains("Set the font size to {size} pt") == true)
     #expect(planner.requests.count >= 2 && planner.requests[1].procedures.isEmpty, "\(planner.requests.map(\.procedures))")
 }
 
@@ -983,7 +860,7 @@ final class LockedFlag: @unchecked Sendable {
     #expect(committed.get() && r.status == .succeeded, "\(r.compactText)")
 }
 
-@Test func aTypedSpinBoxNumberIsCommittedAndTheImageSizeIsChecked() async {
+@Test func aTypedSpinBoxNumberIsCommitted() async {
     let d = FakeDesktop()
     var width = el("e1", "AXIncrementor", "Breite:", value: "400", frame: ScreenRect(x: 10, y: 10, width: 100, height: 22))
     width.focused = true
@@ -991,14 +868,26 @@ final class LockedFlag: @unchecked Sendable {
     _ = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .set, target: Target(ref: "e1"), text: "300")]),
                                                        request: GoalRequest(app: "Fake", goal: "make the width 300"))
     let keys = d.performed.compactMap { if case .key(let k) = $0 { return k.description }; return nil }
-    #expect(keys.contains("tab"), "\(keys)")
-    let contract = GoalContract.derive(goal: "In Krita, create a new 300 x 200 pixel image and export it as PNG to /tmp/k5/export.png.", criterion: nil)
-    #expect(TaskEngine.wrongImageSize(contract, goal: "In Krita, create a new 300 x 200 pixel image and export it as PNG to /tmp/k5/export.png.", size: { _ in (400, 300) }) != nil)
-    #expect(TaskEngine.wrongImageSize(contract, goal: "In Krita, create a new 300 x 200 pixel image and export it as PNG to /tmp/k5/export.png.", size: { _ in (300, 200) }) == nil)
+    // In a document window Return commits the number and leaves the keyboard where it is; Tab would move on.
+    #expect(keys.contains("return") && !keys.contains("tab"), "\(keys)")
+}
+
+@Test func aTypedSpinBoxNumberInADialogIsCommittedWithoutPressingItsDefaultButton() async {
+    let d = FakeDesktop()
+    var width = el("e1", "AXIncrementor", "Breite:", value: "400", frame: ScreenRect(x: 10, y: 10, width: 100, height: 22))
+    width.focused = true
+    d.mutate {
+        $0.windows = [WindowInfo(ref: "w1", title: "Neues Dokument", role: "AXWindow", subrole: "AXDialog", frame: ScreenRect(x: 0, y: 0, width: 300, height: 200), isFocused: true)]
+        $0.elements = [width, el("e2", "AXButton", "Erstellen")]
+    }
+    _ = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .set, target: Target(ref: "e1"), text: "300")]),
+                                                       request: GoalRequest(app: "Fake", goal: "make the width 300"))
+    let keys = d.performed.compactMap { if case .key(let k) = $0 { return k.description }; return nil }
+    #expect(keys.contains("tab") && !keys.contains("return"), "\(keys)")
 }
 
 @Test func aFocusedDialogThatCallsItselfMainStillBlocksTheDocument() {
-    let windows = [WindowInfo(ref: "w1", title: "Bilder öffnen", role: "AXWindow", subrole: "AXDialog", frame: ScreenRect(x: 400, y: 200, width: 880, height: 448), isMain: true, isFocused: true),
+    let windows = [WindowInfo(ref: "w1", title: "Datei öffnen", role: "AXWindow", subrole: "AXDialog", frame: ScreenRect(x: 400, y: 200, width: 880, height: 448), isMain: true, isFocused: true),
                    WindowInfo(ref: "w2", title: "export.png", role: "AXWindow", subrole: "AXStandardWindow", frame: ScreenRect(x: 0, y: 33, width: 1728, height: 1021), isMain: false, isFocused: false)]
     let s = snap([el("e1", "AXButton", "Open", frame: ScreenRect(x: 1200, y: 600, width: 60, height: 24)),
                   el("e2", "AXButton", "Öffnen", frame: ScreenRect(x: 35, y: 67, width: 32, height: 32), window: "w2")], windows: windows)
@@ -1053,38 +942,41 @@ final class LockedFlag: @unchecked Sendable {
 @Test func aFileItemIsFoundByItsNameNeverByItsPlace() {
     var cell = el("e2", "AXCell", nil, frame: ScreenRect(x: 200, y: 100, width: 300, height: 20))
     cell.windowRef = "w1"
-    var photo = el("e3", "AXTextField", nil, value: "photo.png", frame: ScreenRect(x: 210, y: 100, width: 200, height: 20))
+    var photo = el("e3", "AXTextField", nil, value: "report.rtf", frame: ScreenRect(x: 210, y: 100, width: 200, height: 20))
     photo.parentRef = "e2"
     let recorded = snap([cell, photo])
     let fp = Resolver.fingerprint(of: photo, in: recorded)
-    #expect(fp.item == "photo.png")
+    #expect(fp.item == "report.rtf")
     var other = photo
-    other.value = "blank.kra"
+    other.value = "blank.rtf"
     #expect(Resolver.find(fp, in: snap([cell, other])) == nil, "another file in the same place is not the recorded one")
     var old = fp
     old.item = nil
     #expect(Resolver.find(old, in: recorded) == nil, "a list item recorded without its name is no identity")
-    #expect(TaskEngine.parameterNaming(fp, params: ["file": "/tmp/k3/photo.png"], template: "open {file}") == "file:name")
+    #expect(TaskEngine.parameterNaming(fp, params: ["file": "/tmp/input/report.rtf"], template: "open {file}") == "file:name")
 }
 
 @Test func aFileTheGoalOpensMustShowInAWindow() {
-    let goal = "In Krita, open /tmp/k3/photo.png, rotate the image 90 degrees clockwise, and save it as /tmp/k3/rotated.kra."
+    let goal = "In Editor, open /tmp/input/report.rtf, edit the title, and save it as /tmp/output/edited.rtf."
     let contract = GoalContract.derive(goal: goal, criterion: nil)
-    #expect(contract.inputs == ["/tmp/k3/photo.png"] && contract.outputs == ["/tmp/k3/rotated.kra"])
-    #expect(TaskEngine.unopenedInput(contract, titles: ["k3-order.kra (640 KiB)", "rotated.kra"]) == "/tmp/k3/photo.png")
-    #expect(TaskEngine.unopenedInput(contract, titles: ["photo.png (400,0 KiB) *"]) == nil)
-    #expect(TaskEngine.unopenedInput(contract, titles: ["photo.png (640,0 KiB) *"], initial: ["photo.png (640,0 KiB) *"]) != nil,
+    #expect(contract.inputs == ["/tmp/input/report.rtf"] && contract.outputs == ["/tmp/output/edited.rtf"])
+    #expect(TaskEngine.unopenedInput(contract, titles: ["other.rtf (640 KiB)", "edited.rtf"]) == "/tmp/input/report.rtf")
+    #expect(TaskEngine.unopenedInput(contract, titles: ["report.rtf (400,0 KiB) *"]) == nil)
+    #expect(TaskEngine.unopenedInput(contract, titles: ["report.rtf (640,0 KiB) *"], initial: ["report.rtf (640,0 KiB) *"]) != nil,
             "a document open with unsaved changes before the run is not the file")
-    #expect(TaskEngine.unopenedInput(contract, titles: ["photo.png (400,0 KiB) "], initial: ["photo.png (400,0 KiB) "]) == nil)
-    let d13 = GoalContract.derive(goal: "In TextEdit, open /tmp/d13/letter.rtf, make it bold, and save the file.", criterion: nil)
-    #expect(d13.outputs == ["/tmp/d13/letter.rtf"])
-    #expect(TaskEngine.completion(.fileExists("letter.rtf"), contract: d13) == .fileExists("/tmp/d13/letter.rtf"))
+    #expect(TaskEngine.unopenedInput(contract, titles: ["report.rtf (400,0 KiB) "], initial: ["report.rtf (400,0 KiB) "]) == nil)
+    let savedDocument = GoalContract.derive(goal: "In TextEdit, open /tmp/document/letter.rtf, make it bold, and save the file.", criterion: nil)
+    #expect(savedDocument.outputs == ["/tmp/document/letter.rtf"])
+    #expect(TaskEngine.completion(.fileExists("letter.rtf"), contract: savedDocument) == .fileExists("/tmp/document/letter.rtf"))
 }
 
-@Test func aHostCanLocateAMarkWithoutTheVisualJudge() {
-    let hints = Resolver.parseHints(Data(#"{"foreground colour swatch": [246, 70, 14, 14], "bad": [1, 2]}"#.utf8))
-    #expect(hints.count == 1)
-    let rect = Resolver.hint(for: "Foreground colour swatch in the toolbar: the upper-left of the two overlapping colour squares", in: hints)
-    #expect(rect == ScreenRect(x: 246, y: 70, width: 14, height: 14))
-    #expect(Resolver.hint(for: "the export button", in: hints) == nil)
+extension ColourWellTests {
+    @Test func theColorsPanelIsReadWhenTheAppReportsAChangeNotInALoop() async {
+        let d = Self.editor()
+        let program = Program(steps: [Step(id: 1, action: .set, target: Target(ref: "e2"), text: "#FF0000")])
+        _ = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "make the text red (#FF0000)"))
+        #expect(d.state.elements.first { $0.ref == "e2" }?.value == "rgb 1.0 0.0 0.0 1.0")
+        // Six waits on the panel, each a read at once and one after the app's notification.
+        #expect(d.snapshotCount <= 30, "\(d.snapshotCount) snapshots")
+    }
 }

@@ -1,8 +1,9 @@
 import Foundation
+import Synchronization
 
 /// URLProtocol stub returning queued responses; records every request.
 final class StubProtocol: URLProtocol, @unchecked Sendable {
-    enum Reply { case http(Int, String), httpHeaders(Int, String, [String: String]), failure(URLError.Code), pending }
+    enum Reply { case http(Int, String), httpHeaders(Int, String, [String: String]), failure(URLError.Code), pending, delayed(Double, Int, String) }
     nonisolated(unsafe) static var replies: [Reply] = []
     /// Replies for one host, used before the shared queue (to model a slow primary beside a quick direct provider).
     nonisolated(unsafe) static var hostReplies: [String: [Reply]] = [:]
@@ -41,8 +42,15 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(code))
         case .pending:
             break
+        case .delayed(let ms, let status, let body):
+            DispatchQueue.global().asyncAfter(deadline: .now() + ms / 1000) { [self] in
+                guard !stopped.withLock({ $0 }) else { return }
+                respond(status, body, [:])
+            }
         }
     }
+
+    private let stopped = Mutex(false)
 
     private func respond(_ status: Int, _ body: String, _ headers: [String: String]) {
         let resp = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/2",
@@ -52,7 +60,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() { stopped.withLock { $0 = true } }
 
     static func session() -> URLSession {
         let config = URLSessionConfiguration.ephemeral

@@ -16,6 +16,9 @@ final class EffectProbe: @unchecked Sendable {
     private var events = 0
     private var listener: Task<Void, Never>?
     private var baseline: [Float] = []
+    /// The window's running view and what it showed before the input, when the window can be watched that way.
+    private var pulse: WindowPulse?
+    private var mark: WindowPulse.Mark?
 
     private init(pid: pid_t, window: CGWindowID?, region: ScreenRect?) {
         self.pid = pid
@@ -38,13 +41,27 @@ final class EffectProbe: @unchecked Sendable {
                 probe.lock.withLock { probe.events += 1 }
             }
         }
-        probe.baseline = (try? await thumbnail(pid: pid, window: window, region: region)) ?? []
+        if let window, let pulse = await WindowPulses.shared.pulse(pid: pid, window: window) {
+            probe.pulse = pulse
+            probe.mark = pulse.mark()
+        } else {
+            probe.baseline = (try? await thumbnail(pid: pid, window: window, region: region)) ?? []
+        }
         return probe
     }
 
     func observed(withinMs timeout: Int) async -> Bool {
         defer { listener?.cancel() }
         let deadline = Date().addingTimeInterval(Double(timeout) / 1000)
+        if let pulse, let mark {
+            // The next changed frame answers; notifications are looked at between short waits for it.
+            while true {
+                if lock.withLock({ events > 0 }) { return true }
+                let left = Int(deadline.timeIntervalSinceNow * 1000)
+                if left <= 0 { return false }
+                if await pulse.changed(since: mark, in: region, withinMs: min(left, 20)) { return true }
+            }
+        }
         while Date() < deadline {
             if lock.withLock({ events > 0 }) { return true }
             try? await Task.sleep(nanoseconds: 60_000_000)
@@ -52,7 +69,7 @@ final class EffectProbe: @unchecked Sendable {
             if let now = try? await Self.thumbnail(pid: pid, window: window, region: region) {
                 if Self.debug {
                     let d = zip(baseline, now).map { abs($0 - $1) }.max() ?? -1
-                    FileHandle.standardError.write(Data("probe: cells \(baseline.count)/\(now.count) max diff \(d) events \(lock.withLock { events })\n".utf8))
+                    Diagnostics.write("probe: cells \(baseline.count)/\(now.count) max diff \(d) events \(lock.withLock { events })\n")
                 }
                 if Self.differs(baseline, now) { return true }
             }
@@ -72,7 +89,7 @@ final class EffectProbe: @unchecked Sendable {
 
     /// 32×32 grid of mean luma over `region` of the app's main window (default: below the title bar).
     private static func thumbnail(pid: pid_t, window: CGWindowID?, region: ScreenRect?) async throws -> [Float] {
-        let image = try await Capture.window(pid: pid, windowId: window, maxWidth: region == nil ? 512 : nil)
+        let image = try await bounded(ms: 1500, "the window capture") { try await Capture.window(pid: pid, windowId: window, maxWidth: region == nil ? 512 : nil) }
         let s = image.scale
         let area = region ?? ScreenRect(x: image.origin.x, y: image.origin.y + 30, width: Double(image.width) / s, height: Double(image.height) / s - 30)
         let x0 = max(0, Int((area.x - image.origin.x) * s)), y0 = max(0, Int((area.y - image.origin.y) * s))

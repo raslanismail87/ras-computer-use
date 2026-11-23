@@ -1,7 +1,7 @@
 {
   "name": "ras-computer-use",
   "version": "0.1.0",
-  "description": "Fast macOS computer use: hand over a whole UI task in one call; it plans, acts in the background where possible, waits on events and verifies.",
+  "description": "Fast macOS computer use: hand over a whole UI task in one call, or run your own program of steps (drawings, table entry); it acts on background windows, waits on events and verifies.",
   "author": {
     "name": "Raslan Ismail"
   },

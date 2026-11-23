@@ -7,7 +7,9 @@ the host's environment. Codex does not forward environment variables to plugins,
 
 ### OpenRouter (required)
 
-`OPENROUTER_API_KEY` is searched in this order. The first source that has it wins.
+`OPENROUTER_API_KEY` serves planning (Claude Haiku 5.5 unless `RCU_PLANNER_MODEL` says otherwise) and visual questions
+(`ask`, `check` expectations, the grounding of `mark"…"` targets). It is searched in this order. The first source that
+has it wins.
 
 1. The `OPENROUTER_API_KEY` environment variable.
 2. The file named by `RCU_ENV_FILE`.
@@ -26,10 +28,13 @@ A key file must meet three conditions. A file that fails any of them is skipped 
 
 The file holds a line `OPENROUTER_API_KEY=…`. The key is never printed or logged.
 
-### Inception (optional fallback for planning)
+### Inception (optional, for a Mercury planner)
 
-`INCEPTION_API_KEY` adds a direct route to Inception's API for Mercury. It is used when OpenRouter fails or is slow (it
-joins a planning round at its first hedge). It is searched like the OpenRouter key:
+`INCEPTION_API_KEY` is used only when `RCU_PLANNER_MODEL` names a Mercury model (`mercury-3`). OpenRouter no longer
+serves Mercury (as of November 2026 it lists no provider for it) and Inception does not serve every region, so a
+Mercury planner goes to Inception's own API; with both keys it also asks OpenRouter, and a route that answers that the
+model is unavailable is set aside. `rcu setup` stores only the OpenRouter key: create `.env.inception` yourself, with a
+line `INCEPTION_API_KEY=…` and the same file rules. It is searched like the OpenRouter key:
 
 1. the environment variable;
 2. `RCU_INCEPTION_ENV_FILE`;
@@ -38,8 +43,8 @@ joins a planning round at its first hedge). It is searched like the OpenRouter k
 5. the project's `.env.inception`;
 6. the build checkout.
 
-Requests go to `https://api.inceptionlabs.ai/v1/chat/completions` with model `mercury-2.5`. Luna (visual questions) is
-only available through OpenRouter.
+Requests go to `https://api.inceptionlabs.ai/v1/chat/completions` with the model without its prefix (`mercury-3`). The visual
+judge is only available through OpenRouter.
 
 Diagnostics:
 
@@ -47,27 +52,22 @@ Diagnostics:
 rcu doctor
 ```
 
-```bash
-rcu dev models --mercury-only --mercury-route inception
-```
-
-```bash
-rcu dev plan --mercury-route inception --app TextEdit "Create a new document"
-```
-
-`--mercury-route` accepts `auto`, `openrouter` or `inception`. It applies to that diagnostic command only.
-
 ## Behaviour
 
 | Variable | Default | Effect |
 |---|---|---|
+| `RCU_PLANNER_MODEL` | `anthropic/claude-haiku-5.5` | The model that writes plans: an OpenRouter model id, or a Mercury model (`mercury-3`, the `inception/` prefix optional), which needs `INCEPTION_API_KEY`. Plans are asked for without reasoning, so a model that cannot turn it off is refused by its provider. |
+| `RCU_HANDOFF_MS` | `55000` | The longest the MCP server holds a call before it answers with a job id instead of the result. Keep it below the host's tool timeout. Values outside 5000–600000 are brought into that range. |
+| `RCU_STRUCTURED` | on | `0` leaves `structuredContent` out of tool results (for a host that mishandles it). The text result is the same either way. |
 | `RCU_NO_REMOTE_IMAGES` | unset | `1` disables every remote image use (`ask`, visual checks, grounding of `mark"…"` targets). Accessibility text still goes to the planner. |
 | `RCU_YIELD` | on | `0` stops foreground input from waiting while someone is using the mouse or keyboard. |
 | `RCU_YIELD_WAIT` | `20` | Seconds that foreground input waits for the person to pause (one second of idle) before giving up. |
-| `RCU_MARK_HINTS` | unset | A JSON file that maps words of a `mark"…"` description to a screen rectangle in points, for example `{"fill colour swatch": [246, 70, 14, 14]}`. Useful for unlabeled controls when the visual model is unavailable. |
 | `RCU_AX_WORKERS` | `2` | Parallel accessibility readers per snapshot. |
 | `RCU_SKILLS_DIR` | `~/Library/Application Support/ras-computer-use/skills` | Where learned skills are stored. |
 | `RCU_LOG_DIR` | `~/Library/Logs/ras-computer-use` | Where the model log (`models.jsonl`: latency, tokens, cost; no content) is written. |
+
+A call is normally answered when its run ends, at most about 3 s after its `time_budget_ms`. `RCU_HANDOFF_MS` only
+matters for runs with a longer budget than the host waits for, and for calls that wait for another call to finish.
 
 ## Diagnostics
 

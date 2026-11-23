@@ -22,14 +22,14 @@ func dialogDesktop() -> FakeDesktop {
             return false
         }()
         if opens {
-            s.windows.append(WindowInfo(ref: "w2", title: "Neues Bild", role: "AXWindow", subrole: "AXDialog", frame: ScreenRect(x: 100, y: 100, width: 300, height: 200), isFocused: true))
+            s.windows.append(WindowInfo(ref: "w2", title: "Neues Dokument", role: "AXWindow", subrole: "AXDialog", frame: ScreenRect(x: 100, y: 100, width: 300, height: 200), isFocused: true))
             s.elements += [el("e2", "AXTextField", "Name", value: "", window: "w2"), el("e3", "AXButton", "Erstellen", window: "w2")]
             return .windowCreated
         }
         if case .press(let h) = action, h.ref == "e3" {
             s.windows.removeAll { $0.ref == "w2" }
             s.elements.removeAll { $0.windowRef == "w2" }
-            s.files.insert("/tmp/out.kra")
+            s.files.insert("/tmp/out.rtf")
             return .windowDestroyed
         }
         return nil
@@ -38,12 +38,12 @@ func dialogDesktop() -> FakeDesktop {
 }
 
 func dialogProgram() -> Program {
-    Program(template: "create image named {name}", params: ["name": "Heidi"], steps: [
-        Step(id: 1, action: .press, target: Target(label: "Öffnen|Open"), expect: .windowAppears("Neues Bild|New Image")),
+    Program(template: "create document named {name}", params: ["name": "Example"], steps: [
+        Step(id: 1, action: .press, target: Target(label: "Öffnen|Open"), expect: .windowAppears("Neues Dokument|New Document")),
         Step(id: 2, action: .set, target: Target(role: "AXTextField", label: "Name"), text: "{name}",
              expect: .valueEquals(Target(role: "AXTextField", label: "Name"), "{name}")),
-        Step(id: 3, action: .press, target: Target(role: "AXButton", label: "Erstellen|Create"), expect: .windowGone("Neues Bild")),
-    ], doneWhen: .fileExists("/tmp/out.kra"))
+        Step(id: 3, action: .press, target: Target(role: "AXButton", label: "Erstellen|Create"), expect: .windowGone("Neues Dokument")),
+    ], doneWhen: .fileExists("/tmp/out.rtf"))
 }
 
 @Suite struct EngineTests {
@@ -51,7 +51,7 @@ func dialogProgram() -> Program {
         let d = dialogDesktop()
         let planner = FakePlanner([.success(dialogProgram())])
         let engine = TaskEngine(desktop: d, planner: planner, memory: SkillMemory(directory: tempDir()))
-        let r = await engine.run(GoalRequest(app: "Fake", goal: "Create image named Heidi"))
+        let r = await engine.run(GoalRequest(app: "Fake", goal: "Create document named Example"))
         #expect(r.status == .succeeded, "\(r.compactText)")
         #expect(r.steps.count == 3 && r.steps.allSatisfy { $0.outcome == "ok" })
         #expect(planner.calls == 1 && r.timing.planningCalls == 1)
@@ -64,7 +64,7 @@ func dialogProgram() -> Program {
         program.doneWhen = nil
         let memory = SkillMemory(directory: tempDir())
         let r = await TaskEngine(desktop: d, planner: FakePlanner([.success(program)]), memory: memory)
-            .run(GoalRequest(app: "Fake", goal: "Create image named Heidi"))
+            .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
         #expect(r.status == .needsHelp && r.verification == .unverified)
         #expect(r.summary.contains("unverified"))
         #expect(r.skill?.learned != true && memory.list().isEmpty)
@@ -86,12 +86,12 @@ func dialogProgram() -> Program {
         let dir = tempDir()
         let d = dialogDesktop()
         let first = await TaskEngine(desktop: d, planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
-            .run(GoalRequest(app: "Fake", goal: "Create image named Heidi"))
+            .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
         #expect(first.status == .succeeded)
         let d2 = dialogDesktop()
         let planner2 = FakePlanner([])
         let second = await TaskEngine(desktop: d2, planner: planner2, memory: SkillMemory(directory: dir))
-            .run(GoalRequest(app: "Fake", goal: "Create image named Peter"))
+            .run(GoalRequest(app: "Fake", goal: "Create document named Peter"))
         #expect(second.status == .succeeded, "\(second.compactText)")
         #expect(planner2.calls == 0 && second.timing.planningCalls == 0)
         #expect(second.skill?.replayed == true)
@@ -102,11 +102,11 @@ func dialogProgram() -> Program {
     @Test func replayOverheadIsSmallAgainstResponsiveApp() async {
         let dir = tempDir()
         _ = await TaskEngine(desktop: dialogDesktop(), planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
-            .run(GoalRequest(app: "Fake", goal: "Create image named Heidi"))
+            .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
         let d = dialogDesktop()
         d.reactionDelayMs = 0
         let r = await TaskEngine(desktop: d, planner: FakePlanner([]), memory: SkillMemory(directory: dir))
-            .run(GoalRequest(app: "Fake", goal: "Create image named Anna"))
+            .run(GoalRequest(app: "Fake", goal: "Create document named Anna"))
         #expect(r.status == .succeeded)
         #expect(r.timing.engineMs <= 50, "engine overhead \(r.timing.engineMs) ms")
     }
@@ -114,20 +114,20 @@ func dialogProgram() -> Program {
     @Test func guardFailureInvalidatesSkillAndRelearns() async {
         let dir = tempDir()
         _ = await TaskEngine(desktop: dialogDesktop(), planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
-            .run(GoalRequest(app: "Fake", goal: "Create image named Heidi"))
+            .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
         // The app's button was renamed: the stored skill cannot bind its first step.
         let d = dialogDesktop()
         d.mutate { $0.elements = [el("e1", "AXButton", "Importieren", id: "import")] }
         d.react = { action, s in
             if case .press(let h) = action, h.ref == "e1" {
-                s.windows.append(WindowInfo(ref: "w2", title: "Neues Bild", role: "AXWindow", subrole: "AXDialog", isFocused: true))
+                s.windows.append(WindowInfo(ref: "w2", title: "Neues Dokument", role: "AXWindow", subrole: "AXDialog", isFocused: true))
                 s.elements += [el("e2", "AXTextField", "Name", value: "", window: "w2"), el("e3", "AXButton", "Erstellen", window: "w2")]
                 return .windowCreated
             }
             if case .press(let h) = action, h.ref == "e3" {
                 s.windows.removeAll { $0.ref == "w2" }
                 s.elements.removeAll { $0.windowRef == "w2" }
-                s.files.insert("/tmp/out.kra")
+                s.files.insert("/tmp/out.rtf")
                 return .windowDestroyed
             }
             return nil
@@ -136,7 +136,7 @@ func dialogProgram() -> Program {
         relearned.steps[0].target = Target(label: "Importieren")
         let planner = FakePlanner([.success(relearned)])
         let memory = SkillMemory(directory: dir)
-        let r = await TaskEngine(desktop: d, planner: planner, memory: memory).run(GoalRequest(app: "Fake", goal: "Create image named Max"))
+        let r = await TaskEngine(desktop: d, planner: planner, memory: memory).run(GoalRequest(app: "Fake", goal: "Create document named Max"))
         #expect(r.status == .succeeded, "\(r.compactText)")
         #expect(planner.calls == 1)
         #expect(r.skill?.learned == true)
@@ -193,9 +193,9 @@ func dialogProgram() -> Program {
     }
 
     @Test func replanThatRepeatsTheLastStepsSkipsThem() {
-        let add = Step(id: 1, action: .menu, menu: ["Ebene", "Neu", "Malebene hinzufügen"])
+        let add = Step(id: 1, action: .menu, menu: ["Datei", "Neu", "Item hinzufügen"])
         let edit = Step(id: 2, action: .dclick, target: Target(ref: "e9"))
-        let name = Step(id: 3, action: .type, text: "Sketch")
+        let name = Step(id: 3, action: .type, text: "Notes")
         let d = { (s: Step) in PlanDSL_describe(s) }
         let completed = [d(Step(id: 1, action: .menu, menu: ["Datei", "Neu"])), d(add)]
         #expect(TaskEngine.repeatedTail(Program(steps: [add, edit, name]), completed: completed, failed: d(Step(id: 3, action: .key, text: "cmd+a"))) == 1)
@@ -273,7 +273,7 @@ func dialogProgram() -> Program {
         d.react = { action, state in
             switch action {
             case .menu:
-                state.windows.append(WindowInfo(ref: "w2", title: "Neues Bild", role: "AXWindow", frame: ScreenRect(x: 100, y: 100, width: 300, height: 200),
+                state.windows.append(WindowInfo(ref: "w2", title: "Neues Dokument", role: "AXWindow", frame: ScreenRect(x: 100, y: 100, width: 300, height: 200),
                                                 isFocused: true))
                 state.elements = [el("e5", "AXButton", "Anlegen", window: "w2", actions: ["AXPress"])]
                 return .windowCreated
@@ -329,13 +329,13 @@ func dialogProgram() -> Program {
     }
 
     @Test func learnedTemplatesComeFromTheGoalText() {
-        let goal = "Create a new document, type the text 'Quarterly report' then a new line and 'Revenue grew by 12 percent.', and save it to /tmp/g1.rtf"
-        let params = ["first_line": "Quarterly report", "second_line": "Revenue grew by 12 percent.", "path": "/tmp/g1.rtf", "font": "Helvetica"]
+        let goal = "Create a new document, type the text 'Quarterly report' then a new line and 'Revenue grew by 12 percent.', and save it to /tmp/first.rtf"
+        let params = ["first_line": "Quarterly report", "second_line": "Revenue grew by 12 percent.", "path": "/tmp/first.rtf", "font": "Helvetica"]
         let learned = SkillMemory.learnTemplate(goal: goal, params: params)
         #expect(learned?.template == "Create a new document, type the text '{first_line}' then a new line and '{second_line}', and save it to {path}")
         #expect(learned?.fixed == ["font": "Helvetica"])
-        let other = "Create a new document, type the text 'Q3 plan' then a new line and 'Costs fell.', and save it to /tmp/g2.rtf"
-        #expect(SkillMemory.extract(template: learned!.template, goal: other) == ["first_line": "Q3 plan", "second_line": "Costs fell.", "path": "/tmp/g2.rtf"])
+        let other = "Create a new document, type the text 'Q3 plan' then a new line and 'Costs fell.', and save it to /tmp/second.rtf"
+        #expect(SkillMemory.extract(template: learned!.template, goal: other) == ["first_line": "Q3 plan", "second_line": "Costs fell.", "path": "/tmp/second.rtf"])
         let square = SkillMemory.learnTemplate(goal: "Create a new image that is 200 pixels wide and 200 pixels high",
                                                params: ["height": "200", "width": "200"], order: ["width", "height"])
         #expect(square?.template == "Create a new image that is {width} pixels wide and {height} pixels high")
@@ -456,19 +456,19 @@ func dialogProgram() -> Program {
 }
 
 @Test func planScorePrefersDraftsThatCoverEveryGoalName() throws {
-    let obs = "app: Krita (org.krita)\n  e1 AXGroup \"Wolke\" @0,0 10×10\n  e2 AXGroup \"Malebene 2\" @0,10 10×10"
-    let goal = "Rename the layer named Wolke to Sky and the layer named Malebene 2 to Ground."
-    let partial = try PlanDSL.parse("1 call \"Rename the layer named Wolke to Sky\"\ndone: exists @\"Sky\"")
-    let full = try PlanDSL.parse("1 call \"Rename the layer named Wolke to Sky\"\n2 call \"Rename the layer named Malebene 2 to Ground\"\ndone: exists @\"Sky\" and exists @\"Ground\"")
-    #expect(PlanScore.uncovered(partial, goal: goal, observation: obs) == ["malebene 2"])
+    let obs = "app: Editor (com.example.editor)\n  e1 AXGroup \"Draft\" @0,0 10×10\n  e2 AXGroup \"Notes\" @0,10 10×10"
+    let goal = "Rename the item named Draft to Archive and the item named Notes to Inbox."
+    let partial = try PlanDSL.parse("1 call \"Rename the item named Draft to Archive\"\ndone: exists @\"Archive\"")
+    let full = try PlanDSL.parse("1 call \"Rename the item named Draft to Archive\"\n2 call \"Rename the item named Notes to Inbox\"\ndone: exists @\"Archive\" and exists @\"Inbox\"")
+    #expect(PlanScore.uncovered(partial, goal: goal, observation: obs) == ["notes"])
     #expect(PlanScore.uncovered(full, goal: goal, observation: obs).isEmpty)
     #expect(PlanScore.best([partial, full], goal: goal, observation: obs) == full)
 }
 
 @Test func callStepsParseAndRoundTrip() throws {
-    let p = try PlanDSL.parse("1 call \"Rename the layer named A to B\"")
-    #expect(p.steps[0].action == .call && p.steps[0].text == "Rename the layer named A to B")
-    #expect(PlanDSL.serialize(p).contains("1 call \"Rename the layer named A to B\""))
+    let p = try PlanDSL.parse("1 call \"Rename the item named A to B\"")
+    #expect(p.steps[0].action == .call && p.steps[0].text == "Rename the item named A to B")
+    #expect(PlanDSL.serialize(p).contains("1 call \"Rename the item named A to B\""))
 }
 
 @Test func aCallRunsTheStoredProcedureWithItsParameters() async throws {
@@ -493,17 +493,17 @@ func dialogProgram() -> Program {
 @Test func skillTemplatesMatchGoalsAsOtherHostsWordThem() {
     let template = "In TextEdit, create a new document with two lines: \"{first}\" and \"{second}\" Make only the first line bold, then save it as rich text (RTF) to {path}."
     let variants = [
-        "In TextEdit, create a new document with two lines: \"Quarterly report\" and \"Revenue grew 12% in Q3.\" Make only the first line bold, then save it as rich text (RTF) to /tmp/g1/report.rtf.",
-        "Create a new document with two lines: \"Quarterly report\" and \"Revenue grew 12% in Q3.\" Make only the first line bold, then save it as rich text (RTF) to /tmp/g1/report.rtf",
-        "In TextEdit, create a new document with two lines:  “Quarterly report” and “Revenue grew 12% in Q3.” Make only the first line bold, then save it as rich text (RTF) to /tmp/g1/report.rtf. ",
+        "In TextEdit, create a new document with two lines: \"Quarterly report\" and \"Revenue grew 12% in Q3.\" Make only the first line bold, then save it as rich text (RTF) to /tmp/report/report.rtf.",
+        "Create a new document with two lines: \"Quarterly report\" and \"Revenue grew 12% in Q3.\" Make only the first line bold, then save it as rich text (RTF) to /tmp/report/report.rtf",
+        "In TextEdit, create a new document with two lines:  “Quarterly report” and “Revenue grew 12% in Q3.” Make only the first line bold, then save it as rich text (RTF) to /tmp/report/report.rtf. ",
     ]
     for v in variants {
         let p = SkillMemory.extract(template: template, goal: v)
         #expect(p?["first"] == "Quarterly report", "\(v)")
         #expect(p?["second"] == "Revenue grew 12% in Q3.", "\(v)")
-        #expect(p?["path"] == "/tmp/g1/report.rtf", "\(v)")
+        #expect(p?["path"] == "/tmp/report/report.rtf", "\(v)")
     }
-    let reworded = "Create a new document with exactly two lines: \"Quarterly report\" and \"Revenue grew 12% in Q3.\" Make only the first line bold, then save it as rich text (RTF) to /tmp/g1/report.rtf."
+    let reworded = "Create a new document with exactly two lines: \"Quarterly report\" and \"Revenue grew 12% in Q3.\" Make only the first line bold, then save it as rich text (RTF) to /tmp/report/report.rtf."
     #expect(SkillMemory.extract(template: template, goal: reworded)?["second"] == "Revenue grew 12% in Q3.")
     #expect(SkillMemory.extract(template: template, goal: "In TextEdit, make the first line italic") == nil)
     let negated = "Create a new document with two lines: \"A\" and \"B\" Make not only the first line bold, then save it as rich text (RTF) to /tmp/x.rtf."
@@ -512,14 +512,14 @@ func dialogProgram() -> Program {
 
 @Test func aQuotedPlaceholderAlsoMatchesTheValueWithoutItsQuotes() {
     // Planners drop the quotes when they restate a goal as a procedure call.
-    let template = "In Excalidraw, draw an ellipse labelled \"{label}\" and export the drawing as {format} to {path}."
-    let call = "In Excalidraw, draw an ellipse labelled Idea and export the drawing as SVG to /tmp/d4/idea.svg."
-    #expect(SkillMemory.extract(template: template, goal: call) == ["label": "Idea", "format": "SVG", "path": "/tmp/d4/idea.svg"])
+    let template = "In Editor, type \"{label}\" and save the document as {format} to {path}."
+    let call = "In Editor, type Idea and save the document as HTML to /tmp/document/idea.html."
+    #expect(SkillMemory.extract(template: template, goal: call) == ["label": "Idea", "format": "HTML", "path": "/tmp/document/idea.html"])
     #expect(SkillMemory.extract(template: template, goal: call.replacingOccurrences(of: "Idea", with: "\"Idea\""))?["label"] == "Idea")
 }
 
 @Test func progressNotesNameTheElementsEarlierStepsActedOn() {
-    let fp = Fingerprint(role: "AXTextField", names: ["Breite"], identifier: nil, windowTitle: "Neues Bild", relativeFrame: nil, item: nil)
+    let fp = Fingerprint(role: "AXTextField", names: ["Breite"], identifier: nil, windowTitle: "Neues Dokument", relativeFrame: nil, item: nil)
     let done = TaskEngine.readable([(Step(id: 1, action: .set, target: Target(ref: "e657"), text: "{w}"), 7, false),
                                     (Step(id: 2, action: .menu, menu: ["Datei", "Neu"]), 8, false)],
                                    fingerprints: [7: fp], params: ["w": "400"])

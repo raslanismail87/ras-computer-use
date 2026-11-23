@@ -4,16 +4,16 @@ import Testing
 
 @Suite struct GoalContractTests {
     @Test func outputPathsAreTheFilesToSave() {
-        #expect(GoalContract.outputPaths(in: "Open /a/photo.png in Preview, rotate it, and export it as JPEG to /a/photo-rotated.jpg.") == ["/a/photo-rotated.jpg"])
-        #expect(GoalContract.outputPaths(in: "In Krita, reproduce the image /a/target.png on a new document, and save it as /a/circle.kra.") == ["/a/circle.kra"])
-        #expect(GoalContract.outputPaths(in: "save the document as /x/out/scene.kra") == ["/x/out/scene.kra"])
-        #expect(GoalContract.outputPaths(in: "Speichere das Bild unter ~/Bilder/heidi.kra") == ["~/Bilder/heidi.kra"])
+        #expect(GoalContract.outputPaths(in: "Open /a/input.txt in Editor, edit it, and save it to /a/output.txt.") == ["/a/output.txt"])
+        #expect(GoalContract.outputPaths(in: "In Editor, copy the content from /a/source.txt into a new document, and save it as /a/output.rtf.") == ["/a/output.rtf"])
+        #expect(GoalContract.outputPaths(in: "save the document as /x/out/scene.rtf") == ["/x/out/scene.rtf"])
+        #expect(GoalContract.outputPaths(in: "Speichere das Bild unter ~/Bilder/example.rtf") == ["~/Bilder/example.rtf"])
         #expect(GoalContract.outputPaths(in: "In Finder, open the folder /a/g2 and rename draft.txt").isEmpty)
     }
 
     @Test func activationGoalsAreRecognisedNarrowly() {
         #expect(GoalContract.activationTarget("Open Calculator") == "Calculator")
-        #expect(GoalContract.activationTarget("switch to Krita.") == "Krita")
+        #expect(GoalContract.activationTarget("switch to Editor.") == "Editor")
         #expect(GoalContract.activationTarget("Open TextEdit and type hello") == nil)
         #expect(GoalContract.activationTarget("Open /a/photo.png in Preview") == nil)
         #expect(GoalContract.activationTarget("Open a new document") == nil)
@@ -84,7 +84,7 @@ import Testing
         let memory = SkillMemory(directory: tempDir())
         let p = Program(steps: [Step(id: 1, action: .press, target: Target(label: "OK"))], doneWhen: .windowGone("Farbe"))
         let r = await TaskEngine(desktop: d, planner: FakePlanner([.success(p)]), memory: memory)
-            .run(GoalRequest(app: "Fake", goal: "set the foreground colour to exactly #3A7BD5"))
+            .run(GoalRequest(app: "Fake", goal: "set the text colour to exactly #3A7BD5"))
         #expect(r.status == .needsHelp && r.verification == .unverified, "\(r.compactText)")
         #expect(memory.list().isEmpty)
     }

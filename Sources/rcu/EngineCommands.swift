@@ -3,16 +3,16 @@ import Foundation
 import RCUCore
 import RCUMac
 import RCUModels
+import RCUServer
 
 enum EngineFactory {
     static func make() -> TaskEngine {
-        let client = try? Models.client()
-        client?.warmUp()
-        let judge = client.map { LunaJudge(client: $0) }
+        let client = Models.warmClient()
+        let judge = client.map { DecisionJudge(client: $0) }
         let session = client?.sessionId ?? "rcu"
-        return TaskEngine(desktop: desktop, planner: client.map { MercuryPlanner(client: $0) },
+        return TaskEngine(desktop: desktop, planner: client.map { ModelPlanner(client: $0) },
                           grounder: judge.map { MarkGrounder(desktop: desktop, judge: $0, sessionId: session) },
-                          checker: judge.map { LunaScreenChecker(desktop: desktop, judge: $0, sessionId: session) },
+                          checker: judge.map { DecisionScreenChecker(desktop: desktop, judge: $0, sessionId: session) },
                           memory: SkillMemory(directory: SkillMemory.defaultDirectory), sessionId: session)
     }
 }
@@ -27,45 +27,71 @@ func parseAllow(_ s: String?) throws -> Set<RiskClass> {
     })
 }
 
-struct Do: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "do", abstract: "Execute a whole goal in an app (planning, acting and verifying internally).")
+/// The options `do` and `act` share.
+struct RunOptions: ParsableArguments {
     @Option(help: "App name, bundle id or pid (default: frontmost).") var app: String?
-    @Argument(help: "The goal, e.g. \"Create a new document and type Hello\".") var goal: String
-    @Option(help: "Natural-language success criterion, checked visually when needed.") var criterion: String?
     @Option(help: "Allowed risk classes, comma separated (delete, overwrite, send, purchase, discard, quit, system, settings).") var allow: String?
     @Flag(help: "Use foreground input instead of background-first delivery.") var foreground = false
-    @Option var budgetMs = 45_000
+    @Option(help: "Time the run may take, in milliseconds.") var budgetMs = GoalArguments.defaultBudgetMs
+    @Option(help: "Most steps the run may execute (default: 40 for do, 200 for act).") var maxSteps: Int?
+    @Option(name: .customLong("input"), help: "A named value used as {name}: name=value, or name=@/path/to/file (repeatable).") var inputs: [String] = []
     @Flag var json = false
 
+    func validate() throws {
+        guard (1000...GoalArguments.maxBudgetMs).contains(budgetMs) else { throw ValidationError("--budget-ms must be between 1000 and \(GoalArguments.maxBudgetMs)") }
+        if let maxSteps, !(1...GoalArguments.maxSteps).contains(maxSteps) { throw ValidationError("--max-steps must be between 1 and \(GoalArguments.maxSteps)") }
+    }
+
+    var delivery: DeliveryPreference { foreground ? .foreground : .backgroundFirst }
+
+    func inputValues() throws -> [String: String] {
+        do { return try GoalArguments.inputs(commandLine: inputs, read: Models.readFile) } catch { throw ValidationError("\(error)") }
+    }
+
+    /// Prints the result; exits with 2 unless the run succeeded or ran a caller's program to its end.
+    func finish(_ result: GoalResult) throws {
+        if json { printJSON(result) } else { print(GoalPresentation.text(result)) }
+        if result.status != .succeeded && result.status != .completed { throw ExitCode(2) }
+    }
+}
+
+let printProgress: @Sendable (String) -> Void = { diagnosticLine("· \($0)") }
+
+struct Do: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "do", abstract: "Execute a whole goal in an app (planning, acting and verifying internally).")
+    @Argument(help: "The goal, e.g. \"Create a new document and type Hello\".") var goal: String
+    @Option(help: "Natural-language success criterion, checked visually when needed.") var criterion: String?
+    @OptionGroup var options: RunOptions
+
     func run() async throws {
+        let request = GoalRequest(app: options.app, goal: goal, successCriterion: criterion, timeBudgetMs: options.budgetMs,
+                                  maxSteps: options.maxSteps ?? GoalArguments.defaultDoSteps, allow: try parseAllow(options.allow),
+                                  delivery: options.delivery, inputs: try options.inputValues())
         let engine = EngineFactory.make()
-        let request = GoalRequest(app: app, goal: goal, successCriterion: criterion, timeBudgetMs: budgetMs, allow: try parseAllow(allow),
-                                  delivery: foreground ? .foreground : .backgroundFirst)
-        let result = await engine.run(request) { FileHandle.standardError.write(Data("· \($0)\n".utf8)) }
-        if json { printJSON(result) } else { print(result.compactText) }
-        if result.status != .succeeded { throw ExitCode(2) }
+        try options.finish(await Lifecycle.operation { await engine.run(request, progress: printProgress) })
     }
 }
 
 struct Act: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Run a guarded batch of steps written in the plan language (no planning).")
-    @Option var app: String?
+    static let configuration = CommandConfiguration(abstract: "Run a program written in the plan language (no planning).")
     @Option(help: "Program text (plan language); use \\n between lines.") var program: String?
     @Option(help: "Read the program from a file.") var file: String?
-    @Option var allow: String?
-    @Flag var foreground = false
-    @Flag var json = false
+    @OptionGroup var options: RunOptions
 
     func run() async throws {
         // A one-line --program may separate steps with a literal "\n"; with real line breaks, "\n" is a text escape.
         let inline = program.map { $0.contains("\n") ? $0 : $0.replacingOccurrences(of: "\\n", with: "\n") }
         let text = try file.map { try String(contentsOfFile: $0, encoding: .utf8) } ?? inline ?? ""
-        let parsed = try PlanDSL.parse(text)
+        let call: GoalArguments.Act
+        do {
+            call = try GoalArguments.act(program: text, app: options.app, timeBudgetMs: options.budgetMs,
+                                         maxSteps: options.maxSteps ?? GoalArguments.defaultActSteps, allow: try parseAllow(options.allow),
+                                         delivery: options.delivery, inputs: try options.inputValues())
+        } catch let problem as GoalArguments.Problem {
+            throw ValidationError(problem.description)
+        }
         let engine = EngineFactory.make()
-        let request = GoalRequest(app: app, goal: parsed.template ?? "act", allow: try parseAllow(allow), delivery: foreground ? .foreground : .backgroundFirst)
-        let result = await engine.run(program: parsed, request: request) { FileHandle.standardError.write(Data("· \($0)\n".utf8)) }
-        if json { printJSON(result) } else { print(result.compactText) }
-        if result.status != .succeeded { throw ExitCode(2) }
+        try options.finish(await Lifecycle.operation { await engine.run(program: call.program, request: call.request, progress: printProgress) })
     }
 }
 
@@ -81,7 +107,7 @@ struct SkillsList: AsyncParsableCommand {
         let skills = SkillMemory(directory: SkillMemory.defaultDirectory).list(app: app)
         if skills.isEmpty { print("no skills yet (\(SkillMemory.defaultDirectory))"); return }
         for s in skills.sorted(by: { $0.lastUsed > $1.lastUsed }) {
-            print("\(s.id.prefix(8))  \(s.app)  \"\(s.template)\"  steps \(s.program.steps.count)  used \(s.uses)× (\(s.successes) ok)")
+            print("\(s.id.prefix(8))  \(s.app)  \"\(s.template)\"  steps \(s.program.steps.count)  used \(s.uses)× (\(s.successes) ok)\(s.demoted ? "  demoted" : "")")
         }
     }
 }

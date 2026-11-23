@@ -10,13 +10,15 @@ build:
 test:
 	swift test
 
-# Universal release binary copied into the plugin (libexec keeps it off the host's PATH).
+# Universal release binary copied into the plugin (libexec keeps it off the host's PATH). It is signed under a temporary
+# name and renamed into place: hosts run it from here, and rewriting a running signed binary gets that process killed.
 plugin:
 	swift build -c release --arch arm64 --arch x86_64
 	mkdir -p $(PLUGIN)/libexec
-	cp .build/apple/Products/Release/rcu $(PLUGIN)/libexec/rcu
-	codesign --force --sign - --identifier $(SIGN_ID) $(PLUGIN)/libexec/rcu
+	cp .build/apple/Products/Release/rcu $(PLUGIN)/libexec/rcu.new
+	codesign --force --sign - --identifier $(SIGN_ID) $(PLUGIN)/libexec/rcu.new
+	mv -f $(PLUGIN)/libexec/rcu.new $(PLUGIN)/libexec/rcu
 	@lipo -info $(PLUGIN)/libexec/rcu
 
 clean-plugin:
-	rm -f $(PLUGIN)/libexec/rcu
+	rm -f $(PLUGIN)/libexec/rcu $(PLUGIN)/libexec/rcu.new

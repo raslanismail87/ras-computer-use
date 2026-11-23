@@ -13,9 +13,17 @@ public struct GoalRequest: Sendable {
     public var allow: Set<RiskClass>
     public var delivery: DeliveryPreference
     public var restoreFocus: Bool
+    /// Values supplied by name (a table, a long text, path data). A plan refers to them as `{name}`.
+    public var inputs: [String: String]
+    /// The caller wrote the program itself (`act`): its steps are done as written, without the guards that
+    /// second-guess a planner's choice of field or key.
+    public var explicit: Bool
 
     public init(app: String?, goal: String, successCriterion: String? = nil, timeBudgetMs: Int = 45_000, maxSteps: Int = 40,
-                allow: Set<RiskClass> = [], delivery: DeliveryPreference = .backgroundFirst, restoreFocus: Bool = true) {
+                allow: Set<RiskClass> = [], delivery: DeliveryPreference = .backgroundFirst, restoreFocus: Bool = true,
+                inputs: [String: String] = [:], explicit: Bool = false) {
+        self.inputs = inputs
+        self.explicit = explicit
         self.app = app
         self.goal = goal
         self.successCriterion = successCriterion
@@ -29,6 +37,8 @@ public struct GoalRequest: Sendable {
 
 public enum GoalStatus: String, Codable, Sendable {
     case succeeded
+    /// Every step of a caller-written program ran and its own checks held; the program named no outcome to verify.
+    case completed
     case failed
     case needsConfirmation = "needs_confirmation"
     case needsHelp = "needs_help"
@@ -183,4 +193,25 @@ extension VisualGrounder {
 /// Answers yes/no questions about the app's current screen (used for `check` expectations).
 public protocol ScreenChecker: Sendable {
     func check(_ question: String, app: AppRef, detail: Bool) async throws -> (pYes: Double, usage: ModelUsage)
+    /// Several yes/no questions about the same window, answered in question order from one look at it.
+    func check(_ questions: [String], app: AppRef, detail: Bool) async throws -> (pYes: [Double], usage: ModelUsage)
+}
+
+public extension ScreenChecker {
+    func check(_ questions: [String], app: AppRef, detail: Bool) async throws -> (pYes: [Double], usage: ModelUsage) {
+        var answers: [Double] = []
+        var total: ModelUsage?
+        for q in questions {
+            let r = try await check(q, app: app, detail: detail)
+            answers.append(r.pYes)
+            guard var sum = total else { total = r.usage; continue }
+            sum.latencyMs += r.usage.latencyMs
+            sum.inputTokens += r.usage.inputTokens
+            sum.outputTokens += r.usage.outputTokens
+            sum.cost += r.usage.cost
+            sum.costReported = sum.costReported && r.usage.costReported
+            total = sum
+        }
+        return (answers, total ?? ModelUsage(model: "", latencyMs: 0))
+    }
 }

@@ -22,7 +22,7 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ]
         ),
-        .testTarget(name: "RCUCoreTests", dependencies: ["RCUCore"], exclude: ["Fixtures"]),
+        .testTarget(name: "RCUCoreTests", dependencies: ["RCUCore"]),
         .testTarget(name: "RCUMacTests", dependencies: ["RCUMac", "RCUCore"]),
         .testTarget(name: "RCUModelsTests", dependencies: ["RCUModels", "RCUCore"]),
         .testTarget(name: "RCUServerTests", dependencies: ["RCUServer", "RCUCore"]),

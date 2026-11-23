@@ -1,80 +1,32 @@
 # Contributing
 
-Thanks for your interest. Bug reports, app-specific failures and pull requests are welcome.
+Bug reports and focused pull requests are welcome. Development requires macOS 15.2 or later and Xcode 26 / Swift 6.2.
 
-## Setup
-
-- macOS 15.2 or later.
-- Xcode 26 (Swift 6.2).
-- An OpenRouter key, only if you want to run goals live. The unit tests need no key and no permissions.
+## Build and check
 
 ```bash
 swift build -c release
-```
-
-```bash
 swift test
-```
-
-`make plugin` builds the universal binary into `plugin/ras-computer-use/libexec/rcu`, which the hosts launch. Validate
-the plugin manifests with:
-
-```bash
+make plugin
 claude plugin validate plugin/ras-computer-use
-```
-
-```bash
 claude plugin validate .
 ```
 
-### Trying goals live
+Unit tests use synthetic data and require no API keys or macOS automation permissions. To try the CLI with a live app,
+configure permissions and a key as described in [README.md](README.md).
 
-Grant Accessibility and Screen Recording to your terminal (`rcu doctor` shows what is missing), then run:
+## Guidelines
 
-```bash
-.build/release/rcu do --app TextEdit "Create a new document, type Hello and save it to ~/Desktop/hello.rtf" --json
-```
+- Keep the engine general-purpose. Do not add app-specific routines or workflows.
+- Preserve the module boundaries and execution contracts in [AGENTS.md](AGENTS.md) and
+  [docs/architecture.md](docs/architecture.md).
+- Use Swift 6 concurrency and Swift Testing. Prefer small regression cases with synthetic data.
+- Use bounded, event-driven waits in the engine. Keep MCP stdout exclusively for JSON-RPC.
+- Resolve credentials through `RCUModels.Secrets`; never print or log them.
+- Keep changes focused and update documentation when behavior changes.
+- Do not commit build products, captured app content, logs, credentials, or personal paths.
 
-Progress goes to stderr, and `--json` prints the full result. The diagnostic variables in
-[docs/configuration.md](docs/configuration.md#diagnostics) show more detail. `rcu dev plan --app <App> --runs 5 "<goal>"`
-samples plans without acting.
+## Reporting problems
 
-## Rules
-
-[AGENTS.md](AGENTS.md) holds the full rules and the macOS behaviours the engine relies on. Read it before you change
-input, resolution or verification code. The short version:
-
-- **Module boundaries:**
-  - `RCUCore` is platform-free (Foundation only) and talks to the world through `DesktopIO`, `Planner` and `Judge`.
-  - Only `Sources/rcu` combines the concrete implementations.
-- **App-agnostic engine:** no app-specific code paths or scripted routines in `RCUCore`. Every task is planned from what
-  the app shows. Fix the general behaviour (a toolkit quirk, a localisation rule) instead of special-casing an app.
-- **No fixed sleeps** in engine code. Waits are event-driven (`WaitHub`) and always bounded.
-- **Verification over hope:** a change that adds a way to act needs a way to verify its effect. "Something changed"
-  never proves an outcome.
-- **Swift 6 strict concurrency:** keep C-callback state in dedicated `@unchecked Sendable` thread classes.
-- **Tests:** Swift Testing (`import Testing`). A fix comes with a regression test, using the fakes in
-  `Tests/RCUCoreTests/Fakes.swift` where possible.
-- **Comments only where necessary.** Explain *why*, not *what*.
-- **Stdout of `rcu mcp` carries only MCP JSON-RPC.** Log to stderr.
-- **Secrets:** never read, print or log key files or API keys. Keys are resolved at runtime by `RCUModels.Secrets`.
-
-## Pull requests
-
-1. Keep a change focused, and describe the behaviour it fixes or adds.
-2. Make sure `swift build -c release` has no warnings and `swift test` passes.
-3. Update `README.md`, `docs/` or `AGENTS.md` when user-visible behaviour or an engine contract changes.
-4. Do not commit build products (`libexec/rcu`), run outputs, logs, sandboxes, pictures you do not own, or personal
-   paths. `.gitignore` covers the usual ones.
-
-## Reporting a failing goal
-
-Include these details:
-
-- the macOS version;
-- the app and its version;
-- the exact goal;
-- the `rcu do … --json` result.
-
-Results and logs can contain text from your apps, so remove anything private before you post them. For security
-problems, see [SECURITY.md](SECURITY.md) instead of opening an issue.
+Include the macOS version, app and version, goal, host, and relevant result. Remove private app content from reports.
+For vulnerabilities, follow [SECURITY.md](SECURITY.md).

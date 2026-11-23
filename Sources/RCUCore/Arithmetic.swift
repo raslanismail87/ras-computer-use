@@ -82,11 +82,44 @@ public enum Arithmetic {
                 return v
             }
             var digits = ""
-            while i < chars.count, chars[i].isNumber || chars[i] == "." || chars[i] == "," {
-                digits.append(chars[i] == "," ? "." : chars[i]); i += 1
+            while i < chars.count, chars[i].isNumber || chars[i] == "." || chars[i] == "," { digits.append(chars[i]); i += 1 }
+            return Arithmetic.number(digits)
+        }
+    }
+
+    /// A number as written, with either convention for the decimal mark. A comma or point separates thousands only
+    /// where it can mean nothing else ("1,234,567", "1,234.5", "1.234,5"); one comma is a decimal comma ("1,5",
+    /// "0,125"), unless three digits follow a group of one to three: "1,234" may be 1234 or 1.234, so it is no number.
+    static func number(_ text: String) -> Decimal? {
+        func decimal(_ whole: String, _ fraction: Substring? = nil) -> Decimal? {
+            guard !whole.isEmpty, fraction?.isEmpty != true else { return nil }
+            return Decimal(string: whole + (fraction.map { "." + $0 } ?? ""), locale: Locale(identifier: "en_US_POSIX"))
+        }
+        /// "1,234,567" without its separators; nil unless groups of three follow a first group of one to three digits.
+        func grouped(_ s: Substring, by separator: Character) -> String? {
+            let groups = s.split(separator: separator, omittingEmptySubsequences: false)
+            guard groups.count > 1, (1...3).contains(groups[0].count), groups.dropFirst().allSatisfy({ $0.count == 3 }) else { return nil }
+            return groups.joined()
+        }
+        let commas = text.filter { $0 == "," }.count, points = text.filter { $0 == "." }.count
+        switch (commas, points) {
+        case (0, 0...1):
+            return text.isEmpty ? nil : Decimal(string: text, locale: Locale(identifier: "en_US_POSIX"))
+        case (1, 0):
+            let parts = text.split(separator: ",", omittingEmptySubsequences: false)
+            if parts[1].count == 3, (1...3).contains(parts[0].count), parts[0] != "0" { return nil }
+            return decimal(String(parts[0]), parts[1])
+        case (_, 0):
+            return grouped(text[...], by: ",").flatMap { decimal($0) }
+        case (0, _):
+            return grouped(text[...], by: ".").flatMap { decimal($0) }
+        default:
+            // The mark written once and last is the decimal mark; the other one groups thousands.
+            for (group, mark) in [(Character(","), Character(".")), (".", ",")] {
+                guard let at = text.lastIndex(of: mark), text.filter({ $0 == mark }).count == 1, !text[at...].contains(group) else { continue }
+                return grouped(text[..<at], by: group).flatMap { decimal($0, text[text.index(after: at)...]) }
             }
-            guard !digits.isEmpty, digits.filter({ $0 == "." }).count <= 1 else { return nil }
-            return Decimal(string: digits, locale: Locale(identifier: "en_US_POSIX"))
+            return nil
         }
     }
 }

@@ -33,9 +33,10 @@ Keep the following in mind:
     `OPENROUTER_API_KEY`, that key is used unless an earlier source has one (see
     [docs/configuration.md](docs/configuration.md#api-keys)).
 - **Data sent off the machine:**
-  - Accessibility text goes to OpenRouter (Inception Mercury) for planning.
-  - Screenshots go to OpenRouter (OpenAI Luna) only for visual questions; `RCU_NO_REMOTE_IMAGES=1` disables that.
-  - With the optional fallback, planning requests also go to Inception directly.
+  - Accessibility text goes to OpenRouter for planning (Claude Haiku 5.5 by default). A Mercury planner sends it to
+    Inception directly.
+  - Screenshots go to OpenRouter (Nace Drex Max, or OpenAI Luna for larger requests) only for visual questions;
+    `RCU_NO_REMOTE_IMAGES=1` disables that.
 - **Local data:**
   - Learned skills (step sequences, labels, goal templates) are kept in
     `~/Library/Application Support/ras-computer-use/skills`.

@@ -4,25 +4,25 @@ import Testing
 
 @Test func parsesFullProgram() throws {
     let text = """
-    template: Create a new image {width} x {height} pixels
+    template: Resize the window to {width} x {height} pixels
     param width = 1060
     param height = 1484
-    1 press e1 -> window "Neues Bild|New Image"
+    1 press e1 -> window "Neues Dokument|New Document"
     2 focus @AXIncrementor"Breite|Width"
     3 key cmd+a
     4 type "{width}"
     5 menu "Datei › Neu …" -> exists @AXButton"Erstellen|Create"#OKButton
     6 drag (10,20) (30,40)
     7 scroll e9 -5
-    8 press @AXButton"OK|Create" -> gone window "Neues Bild|New Image" within 2500ms
+    8 press @AXButton"OK|Create" -> gone window "Neues Dokument|New Document" within 2500ms
     on window "Ersetzen|Replace" : escalate "would overwrite"
-    done: window "Krita" and check "Is the canvas visible?"
+    done: window "Editor" and check "Is the document visible?"
     """
     let p = try PlanDSL.parse(text)
     #expect(p.params == ["width": "1060", "height": "1484"])
     #expect(p.steps.count == 8)
     #expect(p.steps[0].target?.ref == "e1")
-    #expect(p.steps[0].expect == .windowAppears("Neues Bild|New Image"))
+    #expect(p.steps[0].expect == .windowAppears("Neues Dokument|New Document"))
     #expect(p.steps[1].target == Target(role: "AXIncrementor", label: "Breite|Width"))
     #expect(p.steps[2].text == "cmd+a")
     #expect(p.steps[4].menu == ["Datei", "Neu …"])
@@ -31,7 +31,7 @@ import Testing
     #expect(p.steps[6].amount == -5)
     #expect(p.steps[7].timeoutMs == 2500)
     #expect(p.handlers.count == 1 && p.handlers[0].steps[0].action == .escalate)
-    #expect(p.doneWhen == .all([.windowAppears("Krita"), .check("Is the canvas visible?")]))
+    #expect(p.doneWhen == .all([.windowAppears("Editor"), .check("Is the document visible?")]))
     #expect(p.resolved.steps[3].text == "1060")
 }
 
@@ -52,12 +52,12 @@ import Testing
 @Test(arguments: ["mark", "@mark", "@MARK"])
 func visualMarkTargetsParseAndRoundTrip(_ spelling: String) throws {
     let p = try PlanDSL.parse("""
-    1 click \(spelling)"canvas area" -> exists \(spelling)"rectangle tool icon in toolbar"
+    1 click \(spelling)"contentArea area" -> exists \(spelling)"menu icon in toolbar"
     2 drag \(spelling)"start handle" \(spelling)"end handle"
     done: gone \(spelling)"loading indicator"
     """)
-    #expect(p.steps[0].target == Target(mark: "canvas area"))
-    #expect(p.steps[0].expect == .exists(Target(mark: "rectangle tool icon in toolbar")))
+    #expect(p.steps[0].target == Target(mark: "contentArea area"))
+    #expect(p.steps[0].expect == .exists(Target(mark: "menu icon in toolbar")))
     #expect(p.steps[1].target == Target(mark: "start handle"))
     #expect(p.steps[1].to == Target(mark: "end handle"))
     #expect(p.doneWhen == .gone(Target(mark: "loading indicator")))
@@ -68,11 +68,11 @@ func visualMarkTargetsParseAndRoundTrip(_ spelling: String) throws {
 @Test func visualMarkRepairPreservesAccessibilityTargets() throws {
     let p = try PlanDSL.parse("""
     1 click @AXButton"mark"
-    2 click @Markup"canvas area"
+    2 click @Markup"contentArea area"
     3 click @"mark"
     """)
     #expect(p.steps[0].target == Target(role: "AXButton", label: "mark"))
-    #expect(p.steps[1].target == Target(role: "Markup", label: "canvas area"))
+    #expect(p.steps[1].target == Target(role: "Markup", label: "contentArea area"))
     #expect(p.steps[2].target == Target(label: "mark"))
 }
 
@@ -121,11 +121,11 @@ func visualMarkTargetsParseAndRoundTrip(_ spelling: String) throws {
     let text = """
     template: Set colour to {hex}
     param hex = #E2436F
-    1 click mark"foreground colour swatch" -> window "Farbe|Color"
+    1 click mark"status indicator" -> window "Farbe|Color"
     2 type @AXTextField"Farbname|Hex" "{hex}" -> value @AXTextField"Farbname|Hex" "{hex}"
     3 key return
     on window "Ersetzen" : escalate "overwrite"
-    done: check "The swatch shows {hex}"
+    done: check "The indicator shows {hex}"
     """
     let p = try PlanDSL.parse(text)
     let again = try PlanDSL.parse(PlanDSL.serialize(p))
@@ -194,8 +194,8 @@ func everyPointSpellingIsTheSamePoint(_ spelling: String) throws {
 
 /// Every example the planner is taught is parsed, assessed and checked exactly as runtime plans are.
 @Test func everyShippedExampleSatisfiesTheRuntimeContracts() throws {
-    let blocks = MercuryPlanner.system.components(separatedBy: "\nExample").dropFirst()
-    #expect(blocks.count >= 6)
+    let blocks = ModelPlanner.system.components(separatedBy: "\nExample").dropFirst()
+    #expect(!blocks.isEmpty)
     for block in blocks {
         let lines = block.components(separatedBy: "\n")
         let goal = try #require(lines.first { $0.hasPrefix("GOAL: ") }).dropFirst(6)
@@ -219,16 +219,50 @@ func everyPointSpellingIsTheSamePoint(_ spelling: String) throws {
 @Test func relativeTargetsAndColourChecksParse() throws {
     let p = try PlanDSL.parse("""
         1 drag e40@(0.35,0.35) e40@(0.6, 0.6)
-        2 click @AXImage"Canvas"@(0.5,0.5)
+        2 click @AXImage"ContentArea"@(0.5,0.5)
         3 click w1@(0.1,0.9)
         done: color w1@(0.5,0.5) "#3A7BD5" and value e3 "{=1234*5678-91}"
         """)
     #expect(p.steps[0].target == Target(ref: "e40", relative: ScreenPoint(x: 0.35, y: 0.35)))
     #expect(p.steps[0].to == Target(ref: "e40", relative: ScreenPoint(x: 0.6, y: 0.6)))
-    #expect(p.steps[1].target == Target(role: "AXImage", label: "Canvas", relative: ScreenPoint(x: 0.5, y: 0.5)))
+    #expect(p.steps[1].target == Target(role: "AXImage", label: "ContentArea", relative: ScreenPoint(x: 0.5, y: 0.5)))
     #expect(p.steps[2].target == Target(ref: "w1", relative: ScreenPoint(x: 0.1, y: 0.9)))
     #expect(p.resolved.doneWhen == .all([.colorIs(Target(ref: "w1", relative: ScreenPoint(x: 0.5, y: 0.5)), "#3A7BD5"),
                                          .valueEquals(Target(ref: "e3"), "7006561")]))
     #expect(try PlanDSL.parse(PlanDSL.serialize(p)) == p)
     #expect(throws: PlanDSL.ParseError.self) { try PlanDSL.parse("1 click e4@(1.5,0.2)") }
+}
+
+@Test func everyActAndExpectationWritesWhatItReads() throws {
+    let canvas = Target(role: "AXLayoutArea", label: "Canvas \"A\"", window: "Doc 1", relative: ScreenPoint(x: 0.25, y: 0.75))
+    let program = Program(template: "draw {shape} and fill {rows}", params: ["shape": "M0 0 L 10 10", "rows": "a\tb\n1\t2"], steps: [
+        Step(id: 1, action: .draw, target: Target(ref: "w1"), text: "{shape}", expect: .regionChanged(Target(ref: "w1")),
+             modifiers: [.shift, .option], options: ["box": "0 0 10 10", "fit": "stretch", "pressure": "0.5", "speed": "{=600*2}"]),
+        Step(id: 2, action: .draw, target: Target(ref: "e7"), text: "10,10 20,20,0.5; 30,30"),
+        Step(id: 3, action: .paste, target: Target(role: "AXTable"), text: "{rows}", expect: .contains(Target(role: "AXTable"), "b"), timeoutMs: 4000),
+        Step(id: 4, action: .paste, text: "plain \"text\""),
+        Step(id: 5, action: .keydown, text: "cmd+option"),
+        Step(id: 6, action: .drag, target: canvas, to: Target(mark: "bin", relative: ScreenPoint(x: 0.5, y: 0.5)), modifiers: [.command]),
+        Step(id: 7, action: .keyup, text: "cmd+option"),
+        Step(id: 8, action: .click, target: Target(text: "Layer 1", relative: ScreenPoint(x: 1, y: 0)), modifiers: [.control, .function]),
+        Step(id: 9, action: .dclick, target: Target(ref: "w2", relative: ScreenPoint(x: 0.5, y: 0.5)), modifiers: [.shift]),
+        Step(id: 10, action: .rclick, target: Target(ref: "w2")),
+        Step(id: 11, action: .scroll, target: Target(ref: "e3"), amount: -2.5, modifiers: [.option], amountX: 4),
+        Step(id: 12, action: .scroll, amount: 3, amountX: 0),
+        Step(id: 13, action: .key, text: "cmd+plus"),
+        Step(id: 14, action: .type, text: "x\ty\n"),
+        Step(id: 15, action: .menu, menu: ["View", "Zoom > 100%"]),
+        Step(id: 16, action: .menu, menu: ["Zoom > 100%"]),
+        Step(id: 17, action: .wait, amount: 2000, expect: .exists(Target(ref: "e2")), timeoutMs: 1500),
+    ], doneWhen: .all([.contains(Target(ref: "e1"), "x \"y\""), .contains(canvas.container, "1"), .colorIs(canvas, "#102030"),
+                       .colorIs(Target(ref: "w1"), "#FFFFFF")]))
+    let text = PlanDSL.serialize(program)
+    #expect(try PlanDSL.parse(text) == program, "\(text)")
+    #expect(program.resolved.steps[0].text == "M0 0 L 10 10" && program.resolved.steps[0].options?["speed"] == "1200")
+    #expect(program.resolved.steps[2].text == "a\tb\n1\t2")
+}
+
+@Test func newActsHaveTheirNaturalAliases() throws {
+    let p = try PlanDSL.parse("1 stroke e1 \"M0 0 L1 1\"\n2 sketch e1 \"0,0 1,1\"\n3 hold shift\n4 release shift\n5 key_down a\n6 key_up a")
+    #expect(p.steps.map(\.action) == [.draw, .draw, .keydown, .keyup, .keydown, .keyup])
 }

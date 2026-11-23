@@ -36,12 +36,21 @@ public enum VerifiedOps {
         for attempt in 0..<2 {
             let check = await RowHighlight.confirm(index, rows: frames, window: window, app: app, desktop: desktop, timeoutMs: timeoutMs)
             if ProcessInfo.processInfo.environment["RCU_DEBUG_ROWS"] != nil {
-                FileHandle.standardError.write(Data("row \(row.title ?? row.ref) (\(index + 1) of \(frames.count)): \(check)\n".utf8))
+                Diagnostics.write("row \(row.title ?? row.ref) (\(index + 1) of \(frames.count)): \(check)\n")
             }
             switch check {
             case .confirmed: return .confirmed
             case .unreadable: return .unreadable
-            case .notMoved: if attempt == 0 { try await reclick() }
+            case .notMoved:
+                guard attempt == 0 else { break }
+                // The click may have changed the list (rows renamed, removed, moved): a second click goes only to a row
+                // that is still there.
+                let fingerprint = Resolver.fingerprint(of: row, in: snap)
+                guard let now = try? await desktop.snapshot(app, options: SnapshotOptions()), let center = row.frame?.center,
+                      Resolver.find(fingerprint, in: now)?.frame?.contains(center) == true else {
+                    return .unreadable
+                }
+                try await reclick()
             }
         }
         return .notSelected

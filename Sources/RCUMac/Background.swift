@@ -11,6 +11,7 @@ enum Background {
     private typealias PostEventRecordTo = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>) -> CGError
     private typealias EventPostToPid = @convention(c) (pid_t, CGEvent) -> Void
     private typealias GetProcessForPIDFn = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
+    private typealias GetEventRecord = @convention(c) (CGEvent, UnsafeMutableRawPointer, Int) -> CGError
 
     nonisolated(unsafe) private static let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
     nonisolated(unsafe) private static let appServices = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_NOW)
@@ -18,10 +19,52 @@ enum Background {
     private static let slPost: EventPostToPid? = dlsym(skyLight, "SLEventPostToPid").map { unsafeBitCast($0, to: EventPostToPid.self) }
     private static let getPSN: GetProcessForPIDFn? = dlsym(appServices, "GetProcessForPID").map { unsafeBitCast($0, to: GetProcessForPIDFn.self) }
 
+    private static let getRecord: GetEventRecord? = (dlsym(skyLight, "SLEventGetEventRecord") ?? dlsym(appServices, "CGEventGetEventRecord"))
+        .map { unsafeBitCast($0, to: GetEventRecord.self) }
+
     static var isAvailable: Bool { postRecord != nil && slPost != nil && getPSN != nil }
+
+    /// Whether pointer events can be addressed to one window of a process (see `post(_:to:window:)`).
+    static var canAddressWindows: Bool { postRecord != nil && getPSN != nil && getRecord != nil }
 
     static func post(_ event: CGEvent, to pid: pid_t) {
         if let slPost { slPost(pid, event) } else { event.postToPid(pid) }
+    }
+
+    private static let recordSize = 0xf8
+    private static let originLock = NSLock()
+    nonisolated(unsafe) private static var origins: [CGWindowID: (origin: CGPoint, read: UInt64)] = [:]
+
+    /// The window's top-left corner on screen, read at most every 100 ms (a stroke posts an event every few ms).
+    private static func origin(of id: CGWindowID) -> CGPoint? {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let hit = originLock.withLock({ origins[id] }), now - hit.read < 100_000_000 { return hit.origin }
+        guard let o = window(id)?.bounds.origin else {
+            originLock.withLock { origins[id] = nil }
+            return nil
+        }
+        originLock.withLock {
+            if origins.count > 64 { origins.removeAll() }
+            origins[id] = (o, now)
+        }
+        return o
+    }
+
+    /// Delivers a pointer event to one window of a process, wherever that window is on screen and without moving the
+    /// cursor. An event posted to a process alone arrives without a window, so the app drops its button presses; the
+    /// event's window-server record is therefore addressed to the window, with the point in the window's own
+    /// coordinates, and posted as that record. False when the record cannot be built (the caller then falls back).
+    @discardableResult
+    static func post(_ event: CGEvent, to pid: pid_t, window: CGWindowID) -> Bool {
+        guard let getRecord, let postRecord, var p = psn(pid), let origin = origin(of: window) else { return false }
+        var b = [UInt8](repeating: 0, count: recordSize + 8)
+        guard b.withUnsafeMutableBytes({ getRecord(event, $0.baseAddress!, recordSize) }) == .success,
+              Int(b[0x04]) == recordSize, UInt32(b[0x08]) == event.type.rawValue else { return false }
+        let at = event.location
+        withUnsafeBytes(of: Double(at.x - origin.x)) { for (i, v) in $0.enumerated() { b[0x20 + i] = v } }
+        withUnsafeBytes(of: Double(at.y - origin.y)) { for (i, v) in $0.enumerated() { b[0x28 + i] = v } }
+        withUnsafeBytes(of: window.littleEndian) { for (i, v) in $0.enumerated() { b[0x3c + i] = v } }
+        return postRecord(&p, &b) == .success
     }
 
     private static func psn(_ pid: pid_t) -> ProcessSerialNumber? {
@@ -49,31 +92,25 @@ enum Background {
         _ = postRecord(&p, &copy)
     }
 
-    /// Makes `target` AppKit-active with `targetWindow` key, deactivating `front` at the AppKit level only.
-    static func activate(target: pid_t, targetWindow: CGWindowID, front: pid_t?, frontWindow: CGWindowID?) {
-        if let front, let frontWindow {
-            send(front, record(0x0d, windowId: frontWindow, byte8a: 0x02))
-            usleep(40_000)
-        }
-        send(target, record(0x0d, windowId: targetWindow, byte8a: 0x01))
-        send(target, record(0x01, windowId: targetWindow, makeKey: true))
-        send(target, record(0x02, windowId: targetWindow, makeKey: true))
+    /// Tells the app alone that it became active with `window` key; the window server's front app does not change.
+    static func makeActive(pid: pid_t, window: CGWindowID) {
+        send(pid, record(0x0d, windowId: window, byte8a: 0x01))
+        makeKey(pid: pid, window: window)
     }
 
-    /// Restores the AppKit-active state of the user's frontmost app after background delivery.
-    static func restore(target: pid_t, targetWindow: CGWindowID, front: pid_t?, frontWindow: CGWindowID?) {
-        send(target, record(0x0d, windowId: targetWindow, byte8a: 0x02))
-        if let front, let frontWindow {
-            send(front, record(0x0d, windowId: frontWindow, byte8a: 0x01))
-            send(front, record(0x01, windowId: frontWindow, makeKey: true))
-            send(front, record(0x02, windowId: frontWindow, makeKey: true))
-        }
+    static func makeKey(pid: pid_t, window: CGWindowID) {
+        send(pid, record(0x01, windowId: window, makeKey: true))
+        send(pid, record(0x02, windowId: window, makeKey: true))
     }
 
-    /// Restores the user's app only if it is still frontmost: a newer choice of theirs is never overridden.
-    static func restoreIfUnchanged(target: pid_t, targetWindow: CGWindowID, front: pid_t?, frontWindow: CGWindowID?) {
-        let stillFront = front == nil || NSWorkspaceFront.pid() == front
-        restore(target: target, targetWindow: targetWindow, front: stillFront ? front : nil, frontWindow: stillFront ? frontWindow : nil)
+    static func makeInactive(pid: pid_t, window: CGWindowID) {
+        send(pid, record(0x0d, windowId: window, byte8a: 0x02))
+    }
+
+    /// The process's windows that are on screen now.
+    static func onScreenWindows(pid: pid_t) -> [WindowRecord] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return list.compactMap(record).filter { $0.pid == pid }
     }
 
     /// The window the app reports as focused (what its own keyboard input would reach), not a guess by size.
@@ -94,6 +131,12 @@ enum Background {
     /// while a dialog's control has focus), else the app's focused window (an open panel, which leaves the focused
     /// element in the main window behind it).
     static func keyboardWindow(_ app: AXUIElement, among windows: [AXUIElement]) -> AXUIElement? {
+        // An app-modal window (a save panel, an alert) takes every key while it is open, whatever the app names as
+        // focused: Qt keeps reporting its document window and a control in it while a native panel runs, and keys sent
+        // there would be commands to the document.
+        if let modal = windows.first(where: { w in
+            AX.boolValue(AX.attribute(w, kAXModalAttribute)) == true && AX.windowId(w).flatMap { window($0)?.onScreen } == true
+        }) { return modal }
         if let el = AX.element(app, kAXFocusedUIElementAttribute) {
             // Qt gives its controls no window attribute: the first window among the parents is theirs.
             var window = AX.element(el, kAXWindowAttribute)
@@ -159,18 +202,6 @@ enum Background {
         return nil
     }
 
-    /// The largest on-screen layer-0 window of a process (diagnostics only: size is not identity).
-    static func largestWindowId(pid: pid_t) -> CGWindowID? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return nil }
-        var best: (CGWindowID, Double)?
-        for w in list where (w[kCGWindowOwnerPID as String] as? pid_t) == pid && (w[kCGWindowLayer as String] as? Int) == 0 {
-            guard let id = w[kCGWindowNumber as String] as? CGWindowID,
-                  let b = w[kCGWindowBounds as String] as? [String: Double] else { continue }
-            let area = (b["Width"] ?? 0) * (b["Height"] ?? 0)
-            if best == nil || area > best!.1 { best = (id, area) }
-        }
-        return best?.0
-    }
 }
 
 enum NSWorkspaceFront {

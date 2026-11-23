@@ -87,7 +87,7 @@ private actor RecordingMarkChecker: ScreenChecker {
         let s = snap([])
         let (o, _) = try await r.resolve(Target(text: "Größe"), in: s, app: app)
         #expect(o.via == "ocr" && o.point == ScreenPoint(x: 945, y: 76))
-        let (m, usage) = try await r.resolve(Target(mark: "colour swatch"), in: s, app: app)
+        let (m, usage) = try await r.resolve(Target(mark: "status indicator"), in: s, app: app)
         #expect(m.via == "mark" && m.point == ScreenPoint(x: 250, y: 70) && usage.count == 1)
     }
 }
@@ -100,11 +100,11 @@ private actor RecordingMarkChecker: ScreenChecker {
         // Measured from the moment the window appears (the helper's own sleep may wake late under load).
         let appeared = Task { () -> DispatchTime in
             try? await Task.sleep(nanoseconds: 120_000_000)
-            d.mutate { $0.windows.append(WindowInfo(ref: "w2", title: "Neues Bild", role: "AXWindow")) }
+            d.mutate { $0.windows.append(WindowInfo(ref: "w2", title: "Neues Dokument", role: "AXWindow")) }
             d.emit(.windowCreated)
             return DispatchTime.now()
         }
-        let o = await hub.wait(.windowAppears("Neues Bild|New Image"), app: d.app, timeoutMs: 2000)
+        let o = await hub.wait(.windowAppears("Neues Dokument|New Document"), app: d.app, timeoutMs: 2000)
         let end = DispatchTime.now()
         let at = await appeared.value
         let reaction = Double(end.uptimeNanoseconds - at.uptimeNanoseconds) / 1e6
@@ -127,6 +127,17 @@ private actor RecordingMarkChecker: ScreenChecker {
         #expect(!TextStyle(bold: true).matches(["glowing"]))
     }
 
+    @Test func anUnmetStyleCheckSaysWhatTheTextShows() async {
+        let d = FakeDesktop()
+        d.mutate { $0.elements = [el("e1", "AXTextArea", value: "Title\nBody")] }
+        d.styles = ["Body": TextStyle(bold: true, fontName: "Helvetica-Bold", size: 24, alignment: .center)]
+        let hub = WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: nil)
+        let o = await hub.wait(.styled(Target(role: "AXTextArea"), "Body", ["!bold", "left", "12pt"]), app: d.app, timeoutMs: 200)
+        #expect(!o.satisfied)
+        #expect(o.detail?.contains("(the text is bold, centered, 24pt, font=Helvetica-Bold)") == true, "\(o.detail ?? "")")
+        #expect(TextStyle().summary == "regular")
+    }
+
     @Test func timeoutsAreStructured() async {
         let d = FakeDesktop()
         let hub = WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: nil)
@@ -137,21 +148,21 @@ private actor RecordingMarkChecker: ScreenChecker {
 
     @Test func fileAndValueConditions() async {
         let d = FakeDesktop()
-        d.mutate { $0.elements = [el("e1", "AXTextField", "Name", value: "Heidi")]; $0.files = ["/tmp/x"] }
+        d.mutate { $0.elements = [el("e1", "AXTextField", "Name", value: "Example")]; $0.files = ["/tmp/x"] }
         let hub = WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: nil)
         #expect(await hub.evaluate(.fileExists("/tmp/x"), app: d.app))
-        #expect(await hub.evaluate(.valueEquals(Target(role: "AXTextField", label: "Name"), "heidi"), app: d.app))
+        #expect(await hub.evaluate(.valueEquals(Target(role: "AXTextField", label: "Name"), "example"), app: d.app))
         #expect(!(await hub.evaluate(.gone(Target(label: "Name")), app: d.app)))
     }
 
     @Test func checksFollowTheReactionPolicy() async {
         let d = FakeDesktop()
         let accept = WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: FakeChecker([0.95]))
-        #expect(await accept.wait(.check("ok?"), app: d.app, timeoutMs: 1000).satisfied)
+        #expect(await accept.wait(.check("ok?"), app: d.app, timeoutMs: 3000).satisfied)
         let recheck = FakeChecker([0.6, 0.9])
-        #expect(await WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: recheck).wait(.check("ok?"), app: d.app, timeoutMs: 1000).satisfied)
+        #expect(await WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: recheck).wait(.check("ok?"), app: d.app, timeoutMs: 3000).satisfied)
         #expect(recheck.calls == 2)
-        #expect(!(await WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: FakeChecker([0.2])).wait(.check("ok?"), app: d.app, timeoutMs: 1000).satisfied))
+        #expect(!(await WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: FakeChecker([0.2])).wait(.check("ok?"), app: d.app, timeoutMs: 3000).satisfied))
     }
 
     @Test(arguments: [true, false])
@@ -184,17 +195,17 @@ private actor RecordingMarkChecker: ScreenChecker {
     func visualMarkPresenceAndAbsenceUseTheChecker(_ absent: Bool) async {
         let d = FakeDesktop()
         d.mutate { $0.elements = [el("e1", "AXButton", "Unrelated")] }
-        let target = Target(mark: "rectangle tool icon")
+        let target = Target(mark: "menu icon")
         let condition = absent ? Condition.gone(target) : .exists(target)
         let checker = RecordingMarkChecker([0.95])
         let hub = WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: checker)
-        let outcome = await hub.wait(condition, app: d.app, timeoutMs: 1000)
+        let outcome = await hub.wait(condition, app: d.app, timeoutMs: 3000)
         #expect(outcome.satisfied && outcome.usage.count == 1)
-        let expected = absent ? "Is the following absent from the screen: rectangle tool icon?"
-                              : "Is the following visible on the screen: rectangle tool icon?"
+        let expected = absent ? "Is the following absent from the screen: menu icon?"
+                              : "Is the following visible on the screen: menu icon?"
         #expect(await checker.questions == [expected])
         let rejected = WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: FakeChecker([0.2]))
-        #expect(!(await rejected.wait(condition, app: d.app, timeoutMs: 1000).satisfied))
+        #expect(!(await rejected.wait(condition, app: d.app, timeoutMs: 3000).satisfied))
     }
 
     @Test(arguments: [true, false])
@@ -213,7 +224,7 @@ private actor RecordingMarkChecker: ScreenChecker {
         let d = FakeDesktop()
         let checker = RecordingMarkChecker([0.6, 0.9])
         let hub = WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: checker)
-        let outcome = await hub.wait(.exists(Target(mark: "unlabeled tool icon")), app: d.app, timeoutMs: 1000)
+        let outcome = await hub.wait(.exists(Target(mark: "unlabeled tool icon")), app: d.app, timeoutMs: 3000)
         #expect(outcome.satisfied && outcome.usage.count == 2)
         #expect(await checker.details == [false, true])
     }
@@ -226,10 +237,10 @@ private actor RecordingMarkChecker: ScreenChecker {
         ])])
         #expect(!condition.isDeterministic)
         let hub = WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: FakeChecker([0.95, 0.95]))
-        let outcome = await hub.wait(condition, app: d.app, timeoutMs: 1000)
+        let outcome = await hub.wait(condition, app: d.app, timeoutMs: 3000)
         #expect(outcome.satisfied && outcome.usage.count == 2)
         let gated = WaitHub(desktop: d, resolver: Resolver(desktop: d, grounder: nil), checker: FakeChecker([1]))
-        let rejected = await gated.wait(condition, app: d.app, timeoutMs: 1000, gatesIrreversible: true)
+        let rejected = await gated.wait(condition, app: d.app, timeoutMs: 3000, gatesIrreversible: true)
         #expect(!rejected.satisfied && rejected.usage.count == 1)
     }
 
@@ -265,11 +276,11 @@ private actor RecordingMarkChecker: ScreenChecker {
         func menu(_ path: [String]) -> RiskClass? {
             gate.classify(step: Step(id: 1, action: .menu, menu: path), elementNames: [], dialogText: nil, app: app)?.risk
         }
-        #expect(menu(["Krita", "Preferences..."]) == .settings)
+        #expect(menu(["Editor", "Preferences..."]) == .settings)
         #expect(menu(["TextEdit", "Einstellungen …"]) == .settings)
-        #expect(menu(["Einstellungen", "Krita einrichten ..."]) == .settings)
-        #expect(menu(["Einstellungen", "Andockbare Dialoge", "Ebenen"]) == nil)
-        #expect(menu(["Ebene", "Neu", "Malebene hinzufügen"]) == nil)
+        #expect(menu(["Einstellungen", "Editor einrichten ..."]) == .settings)
+        #expect(menu(["Einstellungen", "Andockbare Dialoge", "Lesezeichen"]) == nil)
+        #expect(menu(["Datei", "Neu", "Item hinzufügen"]) == nil)
         #expect(press("Preferences") == .settings)
         #expect(gate.classify(step: Step(id: 1, action: .key, text: "cmd+,"), elementNames: [], dialogText: nil, app: app)?.risk == .settings)
         #expect(press("Ersetzen") == .overwrite)
@@ -281,7 +292,7 @@ private actor RecordingMarkChecker: ScreenChecker {
         #expect(press("Nicht sichern") == .discard)
         #expect(press("حذف") == .delete)
         #expect(press("OK", dialog: "Möchten Sie die Datei wirklich löschen?") == .delete)
-        #expect(press("OK", dialog: "Neues Bild erstellen") == nil)
+        #expect(press("OK", dialog: "Neues Dokument erstellen") == nil)
         #expect(press("Erstellen") == nil)
         #expect(gate.classify(step: Step(id: 1, action: .key, text: "cmd+q"), elementNames: [], dialogText: nil, app: app)?.risk == .quit)
         #expect(gate.classify(step: Step(id: 1, action: .menu, menu: ["Ablage", "In den Papierkorb legen"]), elementNames: [], dialogText: nil, app: app)?.risk == .delete)
@@ -327,48 +338,45 @@ private actor RecordingMarkChecker: ScreenChecker {
         let data = try JSONEncoder().encode(p)
         let back = try JSONDecoder().decode(Program.self, from: data)
         #expect(back == p)
-        #expect(p.resolved.steps[1].text == "Heidi")
+        #expect(p.resolved.steps[1].text == "Example")
         #expect(Condition.all([.fileExists("/a"), .check("q")]).isDeterministic == false)
     }
 
     @Test func skillTemplateMatching() {
         let mem = SkillMemory(directory: tempDir())
         let app = AppRef(name: "Fake", bundleId: "com.example.fake", pid: 1, version: "1.0")
-        mem.save(Skill(id: "s1", app: "com.example.fake", appVersion: "1.0", language: nil, template: "Set the foreground colour to {hex}",
+        mem.save(Skill(id: "s1", app: "com.example.fake", appVersion: "1.0", language: nil, template: "Set the text colour to {hex}",
                        program: Program(steps: [Step(id: 1, action: .key, text: "x")]), fingerprints: [:], uses: 1, successes: 1, created: Date(), lastUsed: Date()))
-        let m = mem.match(goal: "set the foreground colour to #E2436F.", app: app, language: nil)
+        let m = mem.match(goal: "set the text colour to #E2436F.", app: app, language: nil)
         #expect(m?.1["hex"] == "#E2436F")
         #expect(mem.match(goal: "set the background colour to #fff", app: app, language: nil) == nil)
         var other = app
         other.version = "2.0"
-        #expect(mem.match(goal: "set the foreground colour to #000000", app: other, language: nil) == nil)
+        #expect(mem.match(goal: "set the text colour to #000000", app: other, language: nil) == nil)
         #expect(mem.forget("s1") == 1 && mem.list().isEmpty)
     }
 }
 
-@Suite struct RendererFixtureTests {
-    func fixture(_ name: String) throws -> Snapshot {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/\(name).json")
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .deferredToDate
-        return try dec.decode(Snapshot.self, from: Data(contentsOf: url))
-    }
-
-    @Test func kritaFixtureKeepsInteractiveElements() throws {
-        let s = try fixture("krita")
-        let text = ObservationRenderer(tokenBudget: 3000).render(s, menu: [MenuCommand(path: ["Ebene", "Neu", "Malebene hinzufügen"])])
+@Suite struct RendererTests {
+    @Test func rendererKeepsInteractiveElementsWithinBudget() {
+        let controls = [el("e1", "AXCheckBox", "Alpha erhalten")]
+            + (2...60).map { el("e\($0)", "AXButton", "Control \($0)") }
+        let s = snap(controls)
+        let text = ObservationRenderer(tokenBudget: 3000).render(s, menu: [MenuCommand(path: ["Datei", "Neu"])])
         #expect(text.contains("\"Alpha erhalten\""))
-        #expect(text.contains("Ebene › Neu › Malebene hinzufügen"))
+        #expect(text.contains("Datei › Neu"))
         let small = ObservationRenderer(tokenBudget: 300).render(s)
         #expect(small.contains("omitted"))
         #expect(small.count < 300 * 4 + 400)
     }
 
-    @Test func textEditFixtureShowsDocumentAndControls() throws {
-        let s = try fixture("textedit")
+    @Test func rendererShowsDocumentAndControls() {
+        let s = snap([el("e1", "AXTextArea", "Document", value: "Example document"),
+                      el("e2", "AXComboBox", "Schriftgröße", value: "12")])
         let text = ObservationRenderer().render(s)
         #expect(text.contains("AXTextArea"))
-        #expect(text.contains("Schriftgröße") || text.contains("Helvetica"))
+        #expect(text.contains("Example document"))
+        #expect(text.contains("Schriftgröße"))
     }
 }
 

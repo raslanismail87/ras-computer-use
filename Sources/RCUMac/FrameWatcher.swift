@@ -110,7 +110,8 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
             case .changed: if changed { return true }
             case .stable: if quietFor >= UInt64(quietMs) { return true }
             }
-            try? await Task.sleep(nanoseconds: 2_000_000)
+            // A cancelled task ends the wait: its sleep would return at once and the loop would spin to the deadline.
+            do { try await Task.sleep(nanoseconds: 2_000_000) } catch { return false }
         }
         return false
     }

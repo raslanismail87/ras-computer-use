@@ -35,16 +35,12 @@ enum ColourPanel {
     static func set(well: UIElement, to rgb: (r: Int, g: Int, b: Int), engine: TaskEngine, run: TaskEngine.Run) async throws -> DeliveryMode {
         let desktop = engine.desktop, app = run.app
         let fingerprint = run.snapshot.map { Resolver.fingerprint(of: well, in: $0) }
+        let waits = engine.waits
         func snap() async throws -> Snapshot { try await desktop.snapshot(app, options: SnapshotOptions()) }
+        // The panel is a window of its own beside the well's, so every window is read: at once, then whenever the app
+        // reports a change.
         func until<T>(_ ms: Double, _ find: (Snapshot) -> T?) async throws -> (T, Snapshot)? {
-            let deadline = Date().addingTimeInterval(ms / 1000)
-            repeat {
-                let s = try await snap()
-                if let v = find(s) { return (v, s) }
-                await WaitHub.tick()
-                try OperationContext.checkLive()
-            } while Date() < deadline
-            return nil
+            try await waits.until(app, timeoutMs: ms, find)
         }
         func act(_ a: PrimitiveAction, _ s: Snapshot, in window: String?, _ pref: DeliveryPreference = .backgroundFirst) async throws {
             _ = try await desktop.perform(a, on: app, preference: pref, window: window.flatMap { s.window($0)?.windowId })
@@ -113,9 +109,10 @@ enum ColourPanel {
         // operation needs the app in front; the run restores the previous front app when it ends.
         if await desktop.frontmostApp()?.pid != app.pid {
             try await desktop.activate(app)
-            let deadline = Date().addingTimeInterval(1.5)
-            while await desktop.frontmostApp()?.pid != app.pid, Date() < deadline {
-                await WaitHub.tick()
+            await waits.listen(app)
+            let start = DispatchTime.now()
+            while await desktop.frontmostApp()?.pid != app.pid, WaitHub.ms(since: start) < 1500 {
+                await waits.wake(app, after: waits.events(app), withinMs: 20)
                 try OperationContext.checkLive()
             }
         }

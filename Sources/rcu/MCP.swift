@@ -9,105 +9,137 @@ struct MCP: AsyncParsableCommand {
     static let configuration = CommandConfiguration(commandName: "mcp", abstract: "Run as an MCP stdio server (used by Claude Code and Codex).")
 
     func run() async throws {
+        PrivateCopy.relaunch()
+        Lifecycle.install()
+        let env = ProcessInfo.processInfo.environment
         serverLog("ready (pid \(ProcessInfo.processInfo.processIdentifier))")
-        await MCPServer(backend: RCUBackend(), transport: StdioTransport()).run()
+        await MCPServer(backend: RCUBackend(), transport: StdioTransport(),
+                        policy: HandOffPolicy(ceilingMs: HandOffPolicy.ceilingMs(environment: env), graceMs: TaskEngine.budgetGraceMs),
+                        structured: env["RCU_STRUCTURED"] != "0", shutdownMs: Lifecycle.quiesceMs).run()
     }
 }
 
 final class RCUBackend: ToolBackend, @unchecked Sendable {
-    private let lock = NSLock()
-    private var _engine: TaskEngine?
+    private let engines = CompletableCache<TaskEngine>()
     /// The tools that drive the UI hold the desktop one at a time; a cancelled call never starts and a finished one cannot act.
     private let ui = DesktopLease()
 
-    private func exclusive<T: Sendable>(_ work: @Sendable () async throws -> T) async throws -> T {
-        try await ui.run(OperationContext(), work)
+    /// Runs UI-driving work as the one operation that holds the desktop. The operation is registered, so a shutdown
+    /// revokes it; the call's time budget counts from the moment it has the desktop.
+    private func exclusive<T: Sendable>(_ context: ToolCallContext, _ work: @Sendable () async throws -> T) async throws -> T {
+        if await ui.currentHolder != nil { context.progress("waiting for another call to finish with the desktop") }
+        let operation = OperationContext()
+        return try await OperationRegistry.shared.track(operation) {
+            try await ui.run(operation) {
+                context.markStarted()
+                return try await work()
+            }
+        }
     }
 
-    /// Created on first use so the server answers the handshake immediately.
+    /// Created on first use so the server answers the handshake immediately, and once more on the first call after a
+    /// model key became available to an engine made without one.
     private var engine: TaskEngine {
-        lock.withLock {
-            if let e = _engine { return e }
-            let e = EngineFactory.make()
-            _engine = e
-            return e
-        }
+        engines.value(isComplete: { $0.planner != nil }, canComplete: { (try? Models.client()) != nil }, make: EngineFactory.make)
+    }
+
+    /// Does ahead of the first call what that call would otherwise wait for: the keys are resolved (through Secrets;
+    /// warnings go to stderr), the model client exists with its connection opening, and the system services the
+    /// first observation uses are loaded.
+    func warmUp() async {
+        let start = DispatchTime.now()
+        _ = engine
+        _ = Permissions.report()
+        _ = await desktop.frontmostApp()
+        await desktop.prepare()
+        serverLog(String(format: "warm in %.0f ms", ms(since: start)))
+        // Only a launch by a localized name needs the installed apps' names: they are read last, at low priority.
+        await Task.detached(priority: .utility) { AppIndex.prepare() }.value
+    }
+
+    func stop(reason: String, timeoutMs: Int) async -> Bool {
+        await Lifecycle.quiesce(reason: reason, timeoutMs: timeoutMs)
     }
 
     func call(_ tool: String, arguments a: [String: JSONValue], context: ToolCallContext) async throws -> ToolResult {
         switch tool {
-        case "do": return try await doGoal(a, context)
+        case "do": return await doGoal(a, context)
         case "look": return try await look(a)
         case "ask": return try await ask(a)
-        case "act": return try await act(a, context)
+        case "act": return await act(a, context)
         default: throw DesktopError.unsupported("unknown tool \(tool)")
         }
     }
 
-    private func allow(_ a: [String: JSONValue]) throws -> Set<RiskClass> {
-        try Set((a["allow"]?.array ?? []).compactMap(\.string).map { s in
-            guard let r = RiskClass(rawValue: s) else { throw DesktopError.failed("unknown risk class \(s)") }
-            return r
-        })
+    private func doGoal(_ a: [String: JSONValue], _ context: ToolCallContext) async -> ToolResult {
+        let request: GoalRequest
+        do { request = try GoalArguments.goal(a) } catch { return .text("error: invalid arguments: \(error)", isError: true) }
+        let engine = self.engine
+        Models.keepWarm()
+        let result: GoalResult
+        do {
+            result = try await exclusive(context) { await engine.run(request) { context.progress($0) } }
+        } catch {
+            return GoalPresentation.notStarted(error)
+        }
+        return await present(result, app: request.app, image: false, context)
     }
 
-    private func doGoal(_ a: [String: JSONValue], _ context: ToolCallContext) async throws -> ToolResult {
-        guard let goal = a["goal"]?.string, !goal.isEmpty else { return .text("`goal` is required", isError: true) }
-        let request = GoalRequest(app: a["app"]?.string, goal: goal, successCriterion: a["success_criterion"]?.string,
-                                  timeBudgetMs: a["time_budget_ms"]?.int ?? 45_000, allow: try allow(a),
-                                  delivery: a["foreground"]?.bool == true ? .foreground : .backgroundFirst)
+    private func act(_ a: [String: JSONValue], _ context: ToolCallContext) async -> ToolResult {
+        let call: GoalArguments.Act
+        do { call = try GoalArguments.act(a, read: Models.readFile) } catch { return .text("error: invalid arguments: \(error)", isError: true) }
         let engine = self.engine
         let result: GoalResult
         do {
-            result = try await exclusive { await engine.run(request) { context.progress($0) } }
+            result = try await exclusive(context) { await engine.run(program: call.program, request: call.request) { context.progress($0) } }
         } catch {
-            return .text("status: failed\nsummary: not started: \(error)", isError: true)
+            return GoalPresentation.notStarted(error)
         }
-        return await goalResult(result, app: a["app"]?.string)
+        return await present(result, app: call.request.app, image: call.image, context)
     }
 
-    private func act(_ a: [String: JSONValue], _ context: ToolCallContext) async throws -> ToolResult {
-        guard let text = a["program"]?.string else { return .text("`program` is required", isError: true) }
-        let program: Program
-        do { program = try PlanDSL.parse(text) } catch { return .text("the program does not parse: \(error)", isError: true) }
-        let request = GoalRequest(app: a["app"]?.string, goal: program.template ?? "act", allow: try allow(a),
-                                  delivery: a["foreground"]?.bool == true ? .foreground : .backgroundFirst)
-        let engine = self.engine
-        let result: GoalResult
-        do {
-            result = try await exclusive { await engine.run(program: program, request: request) { context.progress($0) } }
-        } catch {
-            return .text("status: failed\nsummary: not started: \(error)", isError: true)
-        }
-        return await goalResult(result, app: a["app"]?.string)
-    }
+    /// The longest a result waits for its picture.
+    static let pictureMs = 4_000
 
-    /// Compact text; a failed or stuck goal also gets a picture of the app so the host can see why.
-    private func goalResult(_ result: GoalResult, app: String?) async -> ToolResult {
-        var blocks: [ContentBlock] = [.text(result.compactText)]
-        if result.status == .failed || result.status == .needsHelp,
-           let target = try? await desktop.resolveApp(app ?? result.app), let jpeg = try? await windowJPEG(target) {
-            blocks.append(.image(jpeg, mimeType: "image/jpeg"))
+    /// The result as text and data. A run that stopped short gets a picture of the app's focused window so the host can
+    /// see why; a caller may ask for that picture after any run. The picture is taken in the time the call has left
+    /// before its hand-off: a run that ended at its hard stop is answered without one rather than turned into a job.
+    private func present(_ result: GoalResult, app: String?, image: Bool, _ context: ToolCallContext) async -> ToolResult {
+        guard image || GoalPresentation.wantsScreenshot(result) else { return GoalPresentation.toolResult(result) }
+        let name = GoalPresentation.pictureApp(requested: app, result: result)
+        let allowance = context.allowanceMs(cap: Self.pictureMs)
+        guard allowance > 0 else { return GoalPresentation.toolResult(result) }
+        let safety = engine.safety
+        let jpeg: Data?? = await bounded(ms: allowance) {
+            guard let target = try? await desktop.resolveApp(name), AppAccess.refusal(target, safety: safety) == nil else { return nil }
+            return try? await self.windowJPEG(target)
         }
-        return ToolResult(blocks, isError: result.status == .failed,
-                          outcome: result.cancellation != nil ? JobManager.State.cancelled.rawValue : result.status.rawValue)
+        return GoalPresentation.toolResult(result, image: jpeg ?? nil)
     }
 
     private func look(_ a: [String: JSONValue]) async throws -> ToolResult {
         let target = try await desktop.resolveApp(a["app"]?.string)
-        let snap = try await desktop.snapshot(target, options: SnapshotOptions(allWindows: a["focused_only"]?.bool != true))
-        let menu = a["menu"]?.bool == true ? try await desktop.menuIndex(target) : []
-        let text = ObservationRenderer(tokenBudget: a["budget"]?.int ?? 3000).render(snap, menu: menu, language: TaskEngine.language)
+        if let refusal = AppAccess.refusal(target, safety: engine.safety) { return refusal }
+        let everyWindow = a["focused_only"]?.bool != true
+        let options = SnapshotOptions(allWindows: everyWindow, walkAllWindows: everyWindow)
+        var snap = try await desktop.snapshot(target, options: options)
+        // An app busy with what it was just asked (a dialog opening) may not answer at once: it is asked once more.
+        if snap.unanswered, snap.windows.isEmpty, let again = try? await desktop.snapshot(target, options: options) { snap = again }
         var blocks: [ContentBlock] = []
         if let query = a["query"]?.string, !query.isEmpty {
             let client = try Models.client()
+            Models.keepWarm()
             let full = ObservationRenderer(tokenBudget: 6000).render(snap, menu: try await desktop.menuIndex(target), language: TaskEngine.language)
-            let (answer, _) = try await MercuryPlanner(client: client).answer(question: query, observation: full, sessionId: client.sessionId)
+            let (answer, _) = try await ModelPlanner(client: client).answer(question: query, observation: full, sessionId: client.sessionId)
             blocks.append(.text("app: \(target.name)\nanswer: \(answer)"))
         } else {
-            blocks.append(.text(text))
+            let menu = a["menu"]?.bool == true ? try await desktop.menuIndex(target) : []
+            blocks.append(.text(ObservationRenderer(tokenBudget: a["budget"]?.int ?? 3000).render(snap, menu: menu, language: TaskEngine.language)))
         }
-        if a["image"]?.bool == true { blocks.append(.image(try await windowJPEG(target, windowId: snap.windows.first?.windowId), mimeType: "image/jpeg")) }
+        if a["image"]?.bool == true {
+            let focused = (snap.windows.first(where: \.isFocused) ?? snap.windows.first)?.windowId
+            blocks.append(.image(try await windowJPEG(target, windowId: focused), mimeType: "image/jpeg"))
+        }
         return ToolResult(blocks)
     }
 
@@ -129,10 +161,15 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                 questions.append(.yesNo("q\(i + 1)", q))
             }
         }
+        if DecisionScreenChecker.remoteImagesDisabled {
+            return .text("error: remote images are disabled by RCU_NO_REMOTE_IMAGES; use `look` to read the app as text", isError: true)
+        }
         let target = try await desktop.resolveApp(a["app"]?.string)
-        let jpeg = try await windowJPEG(target, maxSide: 1024)
+        if let refusal = AppAccess.refusal(target, safety: engine.safety) { return refusal }
         let client = try Models.client()
-        let verdict = try await LunaJudge(client: client).decide(state: [.text("Screenshot of the \(target.name) window."), .jpeg(jpeg)],
+        Models.keepWarm()
+        let jpeg = try await windowJPEG(target, maxSide: 1024)
+        let verdict = try await DecisionJudge(client: client).decide(state: [.text("Screenshot of the \(target.name) window."), .jpeg(jpeg)],
                                                                  questions: questions, sessionId: client.sessionId)
         var lines: [String] = []
         for q in questions {
@@ -147,9 +184,11 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
         return .text(lines.joined(separator: "\n"))
     }
 
-    /// A JPEG of the app window, at most about 1.2 megapixels.
+    /// A JPEG of the app's window (the focused one unless `windowId` names another), at most about 1.2 megapixels.
     private func windowJPEG(_ app: AppRef, windowId: UInt32? = nil, maxSide: Int? = nil) async throws -> Data {
-        let cap = try await desktop.capture(.window(app, windowId: windowId))
+        let id: UInt32?
+        if let windowId { id = windowId } else { id = await focusedWindowId(app) }
+        let cap = try await desktop.capture(.window(app, windowId: id))
         let scale = min(1, (1_200_000 / Double(max(1, cap.width * cap.height))).squareRoot())
         let side = maxSide ?? Int(Double(max(cap.width, cap.height)) * scale)
         return try desktop.encodeJPEG(cap, maxSide: side, quality: 0.8)

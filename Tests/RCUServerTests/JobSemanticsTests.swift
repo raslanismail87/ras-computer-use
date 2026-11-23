@@ -27,7 +27,7 @@ struct OutcomeBackend: ToolBackend {
 
 func startOutcomes(delayMs: Int, deadlineMs: Int) -> MemoryTransport {
     let t = MemoryTransport()
-    let server = MCPServer(backend: OutcomeBackend(delayMs: delayMs), transport: t, softDeadlineMs: deadlineMs)
+    let server = MCPServer(backend: OutcomeBackend(delayMs: delayMs), transport: t, policy: HandOffPolicy(ceilingMs: deadlineMs))
     Task { await server.run() }
     return t
 }

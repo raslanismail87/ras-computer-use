@@ -18,7 +18,7 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
     /// Absolute screen point (escape hatch).
     public var point: ScreenPoint?
     /// A point inside the element (or window) the rest of the target names, as fractions of its width and height (0–1):
-    /// a place on a blank canvas or drawing area, which is no control a mark could name.
+    /// useful when a location has no separate accessibility element.
     public var relative: ScreenPoint?
     /// What a bare ref named in the snapshot its plan was made from. Set by the executor, never written in plans and
     /// ignored by equality: later snapshots number elements and windows afresh, so checks find the element again by it.
@@ -62,15 +62,22 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
 
     /// The plan-language spelling, which the parser reads back to the same target.
     public var description: String {
-        if let r = relative { return container.description + "@(\(PlanDSL.number(r.x)),\(PlanDSL.number(r.y)))" }
-        if let ref { return ref }
         if let point { return "(\(PlanDSL.number(point.x)),\(PlanDSL.number(point.y)))" }
-        if let mark { return "mark" + PlanDSL.quote(mark) }
-        if let text { return "text" + PlanDSL.quote(text) }
-        var s = "@" + (role ?? "")
-        if let label { s += PlanDSL.quote(label) }
-        if let identifier { s += "#\(identifier)" }
-        if let window { s += " in " + PlanDSL.quote(window) }
+        var s: String
+        if let ref {
+            s = ref
+        } else if let mark {
+            s = "mark" + PlanDSL.quote(mark)
+        } else if let text {
+            s = "text" + PlanDSL.quote(text)
+        } else {
+            s = "@" + (role ?? "")
+            if let label { s += PlanDSL.quote(label) }
+            if let identifier { s += "#\(identifier)" }
+        }
+        // The point comes before the window: `@AXImage"Canvas"@(0.5,0.5) in "Doc"`.
+        if let r = relative { s += "@(\(PlanDSL.number(r.x)),\(PlanDSL.number(r.y)))" }
+        if let window, ref == nil { s += " in " + PlanDSL.quote(window) }
         return s
     }
 }
@@ -82,6 +89,8 @@ public indirect enum Condition: Codable, Hashable, Sendable, CustomStringConvert
     case exists(Target)
     case gone(Target)
     case valueEquals(Target, String)
+    /// The target, or anything inside it (a table's cells, a list's rows), shows the text.
+    case contains(Target, String)
     case focused(Target)
     case frontmost(String)
     case regionChanged(Target?)
@@ -90,7 +99,7 @@ public indirect enum Condition: Codable, Hashable, Sendable, CustomStringConvert
     case fileContains(String, String)
     /// Text formatting read through accessibility: traits such as "bold", "!italic", "underline", "strikethrough".
     case styled(Target?, String, [String])
-    /// The colour a control, canvas point or region shows, read from the window's pixels ("#RRGGBB").
+    /// The colour a control or region shows, read from the window's pixels ("#RRGGBB").
     case colorIs(Target, String)
     /// A yes/no question about the screen, answered by the visual judge.
     case check(String)
@@ -104,6 +113,7 @@ public indirect enum Condition: Codable, Hashable, Sendable, CustomStringConvert
         case .exists(let t): return "exists \(t)"
         case .gone(let t): return "gone \(t)"
         case .valueEquals(let t, let v): return "value \(t) " + q(v)
+        case .contains(let t, let v): return "contains \(t) " + q(v)
         case .focused(let t): return "focused \(t)"
         case .frontmost(let a): return "front " + q(a)
         case .regionChanged(let t): return "changed \(t.map(\.description) ?? "window")"
@@ -121,7 +131,7 @@ public indirect enum Condition: Codable, Hashable, Sendable, CustomStringConvert
     public var isDeterministic: Bool {
         switch self {
         case .check: return false
-        case .exists(let target), .gone(let target), .colorIs(let target, _): return target.mark == nil
+        case .exists(let target), .gone(let target), .colorIs(let target, _), .contains(let target, _): return target.mark == nil
         case .all(let cs): return cs.allSatisfy(\.isDeterministic)
         default: return true
         }
@@ -132,6 +142,12 @@ public enum StepAction: String, Codable, Sendable, CaseIterable {
     case press, click, dclick, rclick, type, set, select, key, menu, focus, drag, scroll, hover, wait, launch, activate, escalate
     /// Runs a verified procedure from skill memory, named by its template with the placeholders filled in.
     case call
+    /// Strokes inside the target: SVG path data or a point list, mapped into the target's frame.
+    case draw
+    /// Inserts text with one paste (bulk text, or tab-separated rows into a table).
+    case paste
+    /// Holds a key down until `keyup` (a modifier during clicks and drags, a shuttle key).
+    case keydown, keyup
 }
 
 public struct Step: Codable, Hashable, Sendable {
@@ -146,9 +162,19 @@ public struct Step: Codable, Hashable, Sendable {
     public var amount: Double?
     public var expect: Condition?
     public var timeoutMs: Int?
+    /// Modifier keys held during a click, drag, scroll or draw (`with shift+cmd`).
+    public var modifiers: [Modifier]?
+    /// Horizontal amount of a scroll.
+    public var amountX: Double?
+    /// Named settings of an act (`key=value` words), such as a draw's `box`, `fit`, `pressure` and `speed`.
+    public var options: [String: String]?
 
     public init(id: Int, action: StepAction, target: Target? = nil, to: Target? = nil, text: String? = nil, menu: [String]? = nil,
-                amount: Double? = nil, expect: Condition? = nil, timeoutMs: Int? = nil) {
+                amount: Double? = nil, expect: Condition? = nil, timeoutMs: Int? = nil, modifiers: [Modifier]? = nil,
+                amountX: Double? = nil, options: [String: String]? = nil) {
+        self.modifiers = modifiers
+        self.amountX = amountX
+        self.options = options
         self.id = id
         self.action = action
         self.target = target
@@ -160,9 +186,10 @@ public struct Step: Codable, Hashable, Sendable {
         self.timeoutMs = timeoutMs
     }
 
-    /// Replaces `{name}` placeholders with parameter values.
-    public func substituting(_ params: [String: String]) -> Step {
-        func sub(_ s: String?) -> String? { s.map { Program.substitute($0, params) } }
+    /// Replaces `{name}` placeholders with parameter values, and with `data`: final values that are put in as they
+    /// are (see `Program.substitute`).
+    public func substituting(_ params: [String: String], data: [String: String] = [:]) -> Step {
+        func sub(_ s: String?) -> String? { s.map { Program.substitute($0, params, data: data) } }
         func subT(_ t: Target?) -> Target? {
             guard var t else { return nil }
             t.label = sub(t.label); t.text = sub(t.text); t.mark = sub(t.mark); t.window = sub(t.window); t.identifier = sub(t.identifier)
@@ -172,8 +199,13 @@ public struct Step: Codable, Hashable, Sendable {
         s.target = subT(target)
         s.to = subT(to)
         s.text = sub(text)
-        s.menu = menu?.map { Program.substitute($0, params) }
-        s.expect = expect.map { $0.substituting(params) }
+        s.menu = menu?.map { sub($0)! }
+        s.options = options?.mapValues { sub($0)! }
+        s.expect = expect.map { $0.substituting(params, data: data) }
+        // A key that a parameter named is spelled as the parser spells keys: modifiers in one order, keys by one name.
+        if [.key, .keydown, .keyup].contains(action), let combo = s.text.flatMap({ PlanDSL.keyCombo($0, holding: action != .key) }) {
+            s.text = combo.text
+        }
         return s
     }
 }
@@ -185,6 +217,7 @@ extension Condition {
         case .exists(let x): return .exists(f(x))
         case .gone(let x): return .gone(f(x))
         case .valueEquals(let x, let v): return .valueEquals(f(x), v)
+        case .contains(let x, let v): return .contains(f(x), v)
         case .focused(let x): return .focused(f(x))
         case .regionChanged(let x): return .regionChanged(x.map(f))
         case .styled(let x, let text, let traits): return .styled(x.map(f), text, traits)
@@ -194,23 +227,36 @@ extension Condition {
         }
     }
 
-    public func substituting(_ p: [String: String]) -> Condition {
-        func t(_ x: Target) -> Target { Step(id: 0, action: .wait, target: x).substituting(p).target! }
+    /// The condition with `f` applied to every value it compares a target with (not to targets, paths or questions).
+    public func mapValues(_ f: (String) -> String) -> Condition {
         switch self {
-        case .windowAppears(let s): return .windowAppears(Program.substitute(s, p))
-        case .windowGone(let s): return .windowGone(Program.substitute(s, p))
+        case .valueEquals(let x, let v): return .valueEquals(x, f(v))
+        case .contains(let x, let v): return .contains(x, f(v))
+        case .styled(let x, let text, let traits): return .styled(x, f(text), traits)
+        case .all(let cs): return .all(cs.map { $0.mapValues(f) })
+        default: return self
+        }
+    }
+
+    public func substituting(_ p: [String: String], data: [String: String] = [:]) -> Condition {
+        func t(_ x: Target) -> Target { Step(id: 0, action: .wait, target: x).substituting(p, data: data).target! }
+        func sub(_ s: String) -> String { Program.substitute(s, p, data: data) }
+        switch self {
+        case .windowAppears(let s): return .windowAppears(sub(s))
+        case .windowGone(let s): return .windowGone(sub(s))
         case .exists(let x): return .exists(t(x))
         case .gone(let x): return .gone(t(x))
-        case .valueEquals(let x, let v): return .valueEquals(t(x), Program.substitute(v, p))
+        case .valueEquals(let x, let v): return .valueEquals(t(x), sub(v))
+        case .contains(let x, let v): return .contains(t(x), sub(v))
         case .focused(let x): return .focused(t(x))
-        case .frontmost(let s): return .frontmost(Program.substitute(s, p))
+        case .frontmost(let s): return .frontmost(sub(s))
         case .regionChanged(let x): return .regionChanged(x.map(t))
-        case .fileExists(let s): return .fileExists(Program.substitute(s, p))
-        case .fileContains(let s, let t): return .fileContains(Program.substitute(s, p), Program.substitute(t, p))
-        case .styled(let x, let text, let traits): return .styled(x.map(t), Program.substitute(text, p), traits)
-        case .colorIs(let x, let hex): return .colorIs(t(x), Program.substitute(hex, p))
-        case .check(let s): return .check(Program.substitute(s, p))
-        case .all(let cs): return .all(cs.map { $0.substituting(p) })
+        case .fileExists(let s): return .fileExists(sub(s))
+        case .fileContains(let s, let t): return .fileContains(sub(s), sub(t))
+        case .styled(let x, let text, let traits): return .styled(x.map(t), sub(text), traits)
+        case .colorIs(let x, let hex): return .colorIs(t(x), sub(hex))
+        case .check(let s): return .check(sub(s))
+        case .all(let cs): return .all(cs.map { $0.substituting(p, data: data) })
         }
     }
 }
@@ -249,33 +295,98 @@ public struct Program: Codable, Hashable, Sendable {
     /// Fills in `{name}` placeholders, then works out every `{=expression}` exactly.
     /// `{name}` is the parameter's value, `{name:name}` the last component of a path value (the file's name).
     public static func substitute(_ s: String, _ params: [String: String]) -> String {
-        var out = s
-        for (k, v) in params {
-            out = out.replacingOccurrences(of: "{\(k):name}", with: (v as NSString).lastPathComponent)
-            out = out.replacingOccurrences(of: "{\(k)}", with: v)
-        }
-        // A numeric parameter named inside an expression ("{=width}", "{=width*2}") stands for its value.
-        let numbers = params.filter { $0.value.range(of: #"^-?\d+(\.\d+)?$"#, options: .regularExpression) != nil }
-        if !numbers.isEmpty, out.contains("{="), let re = try? NSRegularExpression(pattern: #"\{=([^{}]*)\}"#) {
-            for m in re.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed() {
-                guard let r = Range(m.range(at: 1), in: out) else { continue }
-                var expr = String(out[r])
-                for (k, v) in numbers {
-                    expr = expr.replacingOccurrences(of: "\\b" + NSRegularExpression.escapedPattern(for: k) + "\\b", with: v, options: .regularExpression)
+        substitute(s, params, data: [:])
+    }
+
+    /// `substitute` with `data`: values that are final and not the plan's own text (a caller's table or note, a
+    /// parameter that is worked out already). One that holds braces is put in as it is and nothing in it is read
+    /// again, neither as a placeholder nor as an expression; one without braces may be part of an expression of the
+    /// text (`{={n}*2}`). A name in `data` takes the place of the parameter of that name.
+    static func substitute(_ s: String, _ params: [String: String], data: [String: String]) -> String {
+        // One pass over the text, so a value is never read for placeholders and the outcome does not depend on the
+        // order of the parameters. The text is kept in pieces around the data that holds braces.
+        var pieces: [String] = []
+        var sealed: [String] = []
+        var open = s
+        if !(params.isEmpty && data.isEmpty), s.contains("{") {
+            let ns = s as NSString
+            open = ""
+            var at = 0
+            for m in placeholder.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+                let name = ns.substring(with: m.range(at: 1))
+                let key = data[name] != nil || params[name] != nil ? name : name.hasSuffix(":name") ? String(name.dropLast(5)) : name
+                guard var value = data[key] ?? params[key] else { continue }
+                if key != name { value = (value as NSString).lastPathComponent }
+                open += ns.substring(with: NSRange(location: at, length: m.range.location - at))
+                at = m.range.location + m.range.length
+                if data[key] != nil, value.contains("{") || value.contains("}") {
+                    pieces.append(open)
+                    sealed.append(value)
+                    open = ""
+                } else {
+                    open += value
                 }
-                out.replaceSubrange(r, with: expr)
             }
+            open += ns.substring(from: at)
         }
-        return Arithmetic.substitute(out)
+        pieces.append(open)
+        // A numeric parameter named inside an expression ("{=width}", "{=width*2}") stands for its value.
+        let numbers = params.merging(data) { _, final in final }.filter { $0.value.range(of: #"^-?\d+(\.\d+)?$"#, options: .regularExpression) != nil }
+        var out = ""
+        for (i, piece) in pieces.enumerated() {
+            var text = piece
+            if !numbers.isEmpty, text.contains("{=") {
+                for m in Arithmetic.innermost.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+                    guard let r = Range(m.range(at: 1), in: text) else { continue }
+                    var expr = String(text[r])
+                    for (k, v) in numbers {
+                        expr = expr.replacingOccurrences(of: "\\b" + NSRegularExpression.escapedPattern(for: k) + "\\b", with: v, options: .regularExpression)
+                    }
+                    text.replaceSubrange(r, with: expr)
+                }
+            }
+            out += Arithmetic.substitute(text) + (i < sealed.count ? sealed[i] : "")
+        }
+        return out
+    }
+
+    /// A `{name}` with nothing else in braces inside it.
+    static let placeholder = try! NSRegularExpression(pattern: #"\{([^{}]+)\}"#)
+
+    /// Whether the text still names a value to fill in (`{name}`; a lone brace is a character).
+    static func hasPlaceholder(_ s: String) -> Bool {
+        s.contains("{") && placeholder.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) != nil
     }
 
     /// The program with all placeholders filled in.
-    public var resolved: Program {
+    public var resolved: Program { resolved(with: [:]) }
+
+    /// The program with all placeholders filled in, from its own parameters and from `inputs`, the values the caller
+    /// supplied by name. An input takes the place of a parameter of the same name; neither is copied into `params`, so
+    /// a program written out again (for a replan, as a skill) still only refers to them.
+    public func resolved(with inputs: [String: String]) -> Program {
+        // The program's own parameters are templates: they may refer to each other and to inputs
+        // (`param path = {folder}/a.txt`) and hold expressions. An input is data: it is put in once, as it is.
+        var own = params.filter { inputs[$0.key] == nil }
+        for _ in 0..<4 {
+            var changed = false
+            for (name, value) in own where value.contains("{") {
+                let filled = Program.substitute(value, own.filter { $0.key != name })
+                if filled != value {
+                    own[name] = filled
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
+        if !inputs.isEmpty { own = own.mapValues { Program.substitute($0, [:], data: inputs) } }
+        // Worked out, a parameter is final too: one that took in an input's braces is not read again either.
+        let values = own.merging(inputs) { _, input in input }
         var p = self
-        p.steps = steps.map { $0.substituting(params) }
-        p.handlers = handlers.map { Handler(when: $0.when.substituting(params), steps: $0.steps.map { $0.substituting(params) }) }
-        p.doneWhen = doneWhen?.substituting(params)
-        p.next = next.map { Program.substitute($0, params) }
+        p.steps = steps.map { $0.substituting([:], data: values) }
+        p.handlers = handlers.map { Handler(when: $0.when.substituting([:], data: values), steps: $0.steps.map { $0.substituting([:], data: values) }) }
+        p.doneWhen = doneWhen?.substituting([:], data: values)
+        p.next = next.map { Program.substitute($0, [:], data: values) }
         return p
     }
 }
@@ -300,10 +411,17 @@ public struct PlanRequest: Sendable {
     /// Where the run stands when the last program stopped at a new screen (its `next:`, or a reaction it did not foresee):
     /// the plan continues from the current observation. Not a failure.
     public var continuation: String?
+    /// Time the run has left for this planning call and everything after it (nil = unbounded).
+    public var remainingMs: Int?
+    /// Values the caller supplied by name (a table, a long text, path data): a plan uses them as `{name}` and never
+    /// copies them out. Each entry is the name with a short preview of its value.
+    public var inputs: [String]
 
     public init(goal: String, observation: String, failure: String? = nil, previous: Program? = nil, sessionId: String,
                 procedures: [String] = [], contract: GoalContract? = nil, visualUnavailable: Bool = false, done: [String] = [],
-                continuation: String? = nil) {
+                continuation: String? = nil, remainingMs: Int? = nil, inputs: [String] = []) {
+        self.remainingMs = remainingMs
+        self.inputs = inputs
         self.visualUnavailable = visualUnavailable
         self.done = done
         self.continuation = continuation

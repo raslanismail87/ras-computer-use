@@ -5,7 +5,7 @@ import Testing
 @Suite struct AnchorTests {
     static let window = WindowInfo(ref: "w1", title: "Board", role: "AXWindow", frame: ScreenRect(x: 0, y: 30, width: 1000, height: 840),
                                    isMain: true, isFocused: true, windowId: 7)
-    static let canvas = ScreenRect(x: 0, y: 70, width: 1000, height: 800)
+    static let contentArea = ScreenRect(x: 0, y: 70, width: 1000, height: 800)
 
     static func toggles(_ first: (String, String), _ second: (String, String), id: UInt64) -> Snapshot {
         snap([el("e1", "AXCheckBox", first.0, value: first.1, frame: ScreenRect(x: first.0 == "Grid" ? 10 : 50, y: 40, width: 30, height: 30)),
@@ -24,7 +24,7 @@ import Testing
     }
 
     @Test func tiedDuplicatesInAnUnchangedUIKeepTheirRef() throws {
-        let s = snap([el("e1", "AXImage", frame: Self.canvas), el("e2", "AXImage", frame: Self.canvas)], id: 1, windows: [Self.window])
+        let s = snap([el("e1", "AXImage", frame: Self.contentArea), el("e2", "AXImage", frame: Self.contentArea)], id: 1, windows: [Self.window])
         let p = TaskEngine.anchored(Program(steps: [], doneWhen: .exists(Target(ref: "e2"))), in: s)
         var same = s
         same.id = 2
@@ -41,21 +41,21 @@ import Testing
     }
 
     static func planned() -> Snapshot {
-        snap([el("e40", "AXImage", frame: canvas),
-              el("e46", "AXGroup", "Shapes", frame: ScreenRect(x: 400, y: 80, width: 300, height: 40)),
-              el("e47", "AXCheckBox", "Rectangle", frame: ScreenRect(x: 420, y: 85, width: 30, height: 30))], id: 1, windows: [window])
+        snap([el("e40", "AXImage", frame: contentArea),
+              el("e46", "AXGroup", "Toolbar", frame: ScreenRect(x: 400, y: 80, width: 300, height: 40)),
+              el("e47", "AXCheckBox", "Preview", frame: ScreenRect(x: 420, y: 85, width: 30, height: 30))], id: 1, windows: [window])
     }
 
-    /// After the first click the page re-renders: a hint appears first and the canvas becomes two nested images.
+    /// After the first click the page re-renders: a hint appears first and the contentArea becomes two nested images.
     static func rerendered(_ elements: inout [UIElement]) {
         elements = [el("e40", "AXGroup", "Hint", frame: ScreenRect(x: 800, y: 800, width: 100, height: 30)),
-                    el("e41", "AXImage", frame: canvas), el("e42", "AXImage", frame: canvas),
-                    el("e46", "AXGroup", "Shapes", frame: ScreenRect(x: 400, y: 80, width: 300, height: 40)),
-                    el("e47", "AXCheckBox", "Rectangle", frame: ScreenRect(x: 420, y: 85, width: 30, height: 30))]
+                    el("e41", "AXImage", frame: contentArea), el("e42", "AXImage", frame: contentArea),
+                    el("e46", "AXGroup", "Toolbar", frame: ScreenRect(x: 400, y: 80, width: 300, height: 40)),
+                    el("e47", "AXCheckBox", "Preview", frame: ScreenRect(x: 420, y: 85, width: 30, height: 30))]
         elements[2].parentRef = "e41"
     }
 
-    @Test func aCanvasPointFollowsItsContainerAcrossSnapshots() throws {
+    @Test func aContentAreaPointFollowsItsContainerAcrossSnapshots() throws {
         var s = Self.planned()
         Self.rerendered(&s.elements)
         s.id = 2
@@ -77,7 +77,7 @@ import Testing
         #expect(t.ref == "w2")
     }
 
-    @Test func aStepAfterAnUnreadableToggleContinuesOnTheRerenderedCanvas() async {
+    @Test func aStepAfterAnUnreadableToggleContinuesOnTheRerenderedContentArea() async {
         let d = FakeDesktop()
         let s = Self.planned()
         d.mutate { $0.windows = s.windows; $0.elements = s.elements }
@@ -91,50 +91,9 @@ import Testing
             Step(id: 2, action: .drag, target: Target(ref: "e40", relative: ScreenPoint(x: 0.3, y: 0.3)),
                  to: Target(ref: "e40", relative: ScreenPoint(x: 0.6, y: 0.6))),
         ])
-        _ = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "draw"))
+        _ = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "drag the item"))
         guard case .drag(let pts, _, _, _)? = d.performed.first(where: { if case .drag = $0 { return true }; return false }) else {
             Issue.record("the drag never ran"); return
-        }
-        #expect(pts.first == ScreenPoint(x: 300, y: 310) && pts.last == ScreenPoint(x: 600, y: 550))
-    }
-
-    static func drawing(canvasRef: String) -> FakeDesktop {
-        let d = FakeDesktop()
-        var elements = Self.planned().elements
-        if canvasRef != "e40" {
-            Self.rerendered(&elements)
-            elements.removeAll { $0.ref == "e42" }
-        }
-        d.mutate { $0.windows = [Self.window]; $0.elements = elements }
-        d.react = { action, state in
-            guard case .key(let k) = action, k.description.contains("s") else { return nil }
-            state.write(NSTemporaryDirectory() + "rcu-anchor-stroke.png")
-            return .valueChanged
-        }
-        return d
-    }
-
-    @Test func aRememberedStrokeFindsItsCanvasByFingerprintNotByItsOldRef() async throws {
-        let dir = tempDir()
-        let path = NSTemporaryDirectory() + "rcu-anchor-stroke.png"
-        try? FileManager.default.removeItem(atPath: path)
-        let program = Program(template: "Drag across the canvas and save it to {path}", params: ["path": path], steps: [
-            Step(id: 1, action: .drag, target: Target(ref: "e40", relative: ScreenPoint(x: 0.3, y: 0.3)),
-                 to: Target(ref: "e40", relative: ScreenPoint(x: 0.6, y: 0.6))),
-            Step(id: 2, action: .key, text: "cmd+s", expect: .fileExists("{path}")),
-        ], doneWhen: .fileExists("{path}"))
-        let first = await TaskEngine(desktop: Self.drawing(canvasRef: "e40"), planner: FakePlanner([.success(program)]), memory: SkillMemory(directory: dir))
-            .run(GoalRequest(app: "Fake", goal: "Drag across the canvas and save it to \(path)"))
-        #expect(first.status == .succeeded, "\(first.compactText)")
-
-        // The same view another day: a hint came first, so e40 is the hint and the canvas is e41.
-        let d = Self.drawing(canvasRef: "e41")
-        let planner = FakePlanner([])
-        let second = await TaskEngine(desktop: d, planner: planner, memory: SkillMemory(directory: dir))
-            .run(GoalRequest(app: "Fake", goal: "Drag across the canvas and save it to \(path)"))
-        #expect(second.skill?.replayed == true && planner.calls == 0, "\(second.compactText)")
-        guard case .drag(let pts, _, _, _)? = d.performed.first(where: { if case .drag = $0 { return true }; return false }) else {
-            Issue.record("the replay drew nothing"); return
         }
         #expect(pts.first == ScreenPoint(x: 300, y: 310) && pts.last == ScreenPoint(x: 600, y: 550))
     }

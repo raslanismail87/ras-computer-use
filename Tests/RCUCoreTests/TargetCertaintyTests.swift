@@ -56,21 +56,21 @@ import Testing
         g.probability = 0.2
         let resolver = Resolver(desktop: d, grounder: g)
         let s = snap([el("e1", "AXGroup", frame: ScreenRect(x: 0, y: 0, width: 800, height: 600))])
-        await #expect(throws: ResolveError.self) { try await resolver.resolve(Target(mark: "the blue swatch"), in: s, app: d.app) }
+        await #expect(throws: ResolveError.self) { try await resolver.resolve(Target(mark: "the blue indicator"), in: s, app: d.app) }
         g.probability = 0.9
-        _ = try await resolver.resolve(Target(mark: "the blue swatch"), in: s, app: d.app)
-        let cached = try await resolver.resolve(Target(mark: "the blue swatch"), in: s, app: d.app)
+        _ = try await resolver.resolve(Target(mark: "the blue indicator"), in: s, app: d.app)
+        let cached = try await resolver.resolve(Target(mark: "the blue indicator"), in: s, app: d.app)
         #expect(cached.0.via == "mark-cache" && g.groundCalls == 2)
         // A resized window is a different view: the cached answer is not reused.
         var resized = s
         resized.windows[0].frame = ScreenRect(x: 0, y: 0, width: 1200, height: 900)
-        let fresh = try await resolver.resolve(Target(mark: "the blue swatch"), in: resized, app: d.app)
+        let fresh = try await resolver.resolve(Target(mark: "the blue indicator"), in: resized, app: d.app)
         #expect(fresh.0.via == "mark" && g.groundCalls == 3)
     }
 
     @Test func aFingerprintTieIdentifiesNothing() {
-        let a = el("e1", "AXButton", "Layer", frame: ScreenRect(x: 10, y: 10, width: 60, height: 20))
-        let b = el("e2", "AXButton", "Layer", frame: ScreenRect(x: 10, y: 10, width: 60, height: 20), window: "w1")
+        let a = el("e1", "AXButton", "Item", frame: ScreenRect(x: 10, y: 10, width: 60, height: 20))
+        let b = el("e2", "AXButton", "Item", frame: ScreenRect(x: 10, y: 10, width: 60, height: 20), window: "w1")
         var s = snap([a, b])
         let fp = Resolver.fingerprint(of: a, in: s)
         #expect(Resolver.find(fp, in: s) == nil)
@@ -81,29 +81,29 @@ import Testing
 
 @Suite struct RowAndEditorTests {
     /// A Qt-like list: rows never report selection or focus; double-clicking a row opens an in-place editor.
-    static func layers() -> FakeDesktop {
+    static func items() -> FakeDesktop {
         let d = FakeDesktop()
         d.toolkit = "qt"
         d.mutate { s in
-            s.elements = [el("e1", "AXGroup", "Malebene 2", frame: ScreenRect(x: 0, y: 100, width: 200, height: 24)),
-                          el("e2", "AXGroup", "Malebene 1", frame: ScreenRect(x: 0, y: 124, width: 200, height: 24))]
+            s.elements = [el("e1", "AXGroup", "Notes", frame: ScreenRect(x: 0, y: 100, width: 200, height: 24)),
+                          el("e2", "AXGroup", "Item 1", frame: ScreenRect(x: 0, y: 124, width: 200, height: 24))]
         }
         return d
     }
 
     @Test func clickByRefAndExpectByLabelAreTheSameRow() async {
-        let d = Self.layers()
+        let d = Self.items()
         // The highlight cannot be read from a fake capture, so the row is confirmed through the alias rule directly.
         let s = snap(d.state.elements)
-        #expect(TaskEngine.sameRow(s.elements[0], Resolver.candidates(for: Target(role: "AXGroup", label: "Malebene 2"), in: s).first!.element))
-        #expect(!TaskEngine.sameRow(s.elements[0], Resolver.candidates(for: Target(role: "AXGroup", label: "Malebene 1"), in: s).first!.element))
+        #expect(TaskEngine.sameRow(s.elements[0], Resolver.candidates(for: Target(role: "AXGroup", label: "Notes"), in: s).first!.element))
+        #expect(!TaskEngine.sameRow(s.elements[0], Resolver.candidates(for: Target(role: "AXGroup", label: "Item 1"), in: s).first!.element))
     }
 
     @Test func renameTypingIsRefusedOnceTheEditorLostFocus() async {
-        let d = Self.layers()
+        let d = Self.items()
         d.react = { action, s in
             if case .click(_, _, 2, _) = action {
-                s.elements.append(el("e3", "AXTextField", value: "Malebene 2", frame: ScreenRect(x: 40, y: 100, width: 150, height: 24)))
+                s.elements.append(el("e3", "AXTextField", value: "Notes", frame: ScreenRect(x: 40, y: 100, width: 150, height: 24)))
                 s.elements[s.elements.count - 1].focused = true
                 return .focusedElementChanged
             }
@@ -117,19 +117,19 @@ import Testing
         let program = Program(steps: [
             Step(id: 1, action: .dclick, target: Target(ref: "e1"), expect: .exists(Target(role: "AXTextField"))),
             Step(id: 2, action: .key, text: "cmd+a"),
-            Step(id: 3, action: .type, text: "Sky"),
+            Step(id: 3, action: .type, text: "Archive"),
             Step(id: 4, action: .key, text: "return"),
-        ], doneWhen: .exists(Target(label: "Sky")))
-        let r = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "Rename the layer to Sky"))
+        ], doneWhen: .exists(Target(label: "Archive")))
+        let r = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "Rename the item to Archive"))
         #expect(r.status != .succeeded)
         #expect(!d.performed.contains { if case .type = $0 { return true }; return false }, "\(r.compactText)")
     }
 
     @Test func aRenameThatDoesNotShowTheExactNameIsNotCommitted() async {
-        let d = Self.layers()
+        let d = Self.items()
         d.react = { action, s in
             if case .click(_, _, 2, _) = action {
-                s.elements.append(el("e3", "AXTextField", value: "Malebene 2", frame: ScreenRect(x: 40, y: 100, width: 150, height: 24)))
+                s.elements.append(el("e3", "AXTextField", value: "Notes", frame: ScreenRect(x: 40, y: 100, width: 150, height: 24)))
                 s.elements[s.elements.count - 1].focused = true
                 return .focusedElementChanged
             }
@@ -143,10 +143,10 @@ import Testing
         let program = Program(steps: [
             Step(id: 1, action: .dclick, target: Target(ref: "e1"), expect: .exists(Target(role: "AXTextField"))),
             Step(id: 2, action: .key, text: "cmd+a"),
-            Step(id: 3, action: .type, text: "Sky"),
+            Step(id: 3, action: .type, text: "Archive"),
             Step(id: 4, action: .key, text: "return"),
-        ], doneWhen: .exists(Target(label: "Sky")))
-        let r = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "Rename the layer to Sky"))
+        ], doneWhen: .exists(Target(label: "Archive")))
+        let r = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "Rename the item to Archive"))
         #expect(r.status != .succeeded)
         #expect(!d.performed.contains { if case .key(let k) = $0 { return k.key == "return" }; return false }, "\(r.compactText)")
     }
@@ -157,9 +157,9 @@ import Testing
         let d = FakeDesktop()
         d.toolkit = "qt"
         d.mutate { s in
-            s.elements = [el("e1", "AXGroup", "Malebene 3", frame: ScreenRect(x: 0, y: 100, width: 200, height: 24)),
-                          el("e2", "AXGroup", "Malebene 2", frame: ScreenRect(x: 0, y: 124, width: 200, height: 24)),
-                          el("e3", "AXGroup", "Malebene 1", frame: ScreenRect(x: 0, y: 148, width: 200, height: 24))]
+            s.elements = [el("e1", "AXGroup", "Item 3", frame: ScreenRect(x: 0, y: 100, width: 200, height: 24)),
+                          el("e2", "AXGroup", "Notes", frame: ScreenRect(x: 0, y: 124, width: 200, height: 24)),
+                          el("e3", "AXGroup", "Item 1", frame: ScreenRect(x: 0, y: 148, width: 200, height: 24))]
         }
         // Row e2 (y 124–148) is highlighted after the click.
         var px = [UInt8](repeating: 240, count: 300 * 300 * 4)
@@ -170,16 +170,16 @@ import Testing
 
     @Test func aRowClickedByRefSatisfiesAnExpectationNamingItByLabel() async {
         let d = Self.desktop()
-        let program = Program(steps: [Step(id: 1, action: .click, target: Target(ref: "e2"), expect: .focused(Target(role: "AXGroup", label: "Malebene 2")))])
-        let r = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "select the layer"))
+        let program = Program(steps: [Step(id: 1, action: .click, target: Target(ref: "e2"), expect: .focused(Target(role: "AXGroup", label: "Notes")))])
+        let r = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "select the item"))
         #expect(r.steps.first?.outcome == "ok", "\(r.compactText)")
     }
 
     @Test func anExpectationNamingAnotherRowIsNotSatisfiedByTheHighlight() async {
         let d = Self.desktop()
-        let program = Program(steps: [Step(id: 1, action: .click, target: Target(ref: "e2"), expect: .focused(Target(role: "AXGroup", label: "Malebene 1")),
+        let program = Program(steps: [Step(id: 1, action: .click, target: Target(ref: "e2"), expect: .focused(Target(role: "AXGroup", label: "Item 1")),
                                            timeoutMs: 300)])
-        let r = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "select the layer"))
+        let r = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "select the item"))
         #expect(r.steps.first?.outcome != "ok", "\(r.compactText)")
     }
 }

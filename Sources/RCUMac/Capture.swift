@@ -150,6 +150,27 @@ enum NSScreenScale {
     }
 }
 
+/// `bounded`, for work that starts something that runs on (a capture stream): a value the work produces after the
+/// bound has passed is handed to `release`, since nobody else will ever stop it.
+func bounded<T: Sendable>(ms: Int, _ what: String, orRelease release: @escaping @Sendable (T) async -> Void,
+                          _ work: @escaping @Sendable () async throws -> T) async throws -> T {
+    let once = FirstOnly()
+    return try await withCheckedThrowingContinuation { (c: CheckedContinuation<T, Error>) in
+        Task {
+            do {
+                let value = try await work()
+                if once.take() { c.resume(returning: value) } else { await release(value) }
+            } catch {
+                if once.take() { c.resume(throwing: error) }
+            }
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64(max(1, ms)) * 1_000_000)
+            if once.take() { c.resume(throwing: DesktopError.timeout("\(what) did not answer within \(ms) ms")) }
+        }
+    }
+}
+
 /// Caches SCShareableContent briefly; looking it up costs ~20 ms.
 final class ShareableContentCache: @unchecked Sendable {
     private let lock = NSLock()
@@ -157,15 +178,63 @@ final class ShareableContentCache: @unchecked Sendable {
     private var fetchedAt = Date.distantPast
 
     func window(pid: pid_t, windowId: UInt32?) async throws -> SCWindow {
+        let wanted = windowId == nil ? Self.inputWindows(pid: pid) : []
         for attempt in 0..<2 {
             let content = try await current(forceRefresh: attempt == 1)
-            if let id = windowId, let w = content.windows.first(where: { $0.windowID == id }) { return w }
+            if let id = windowId, let w = content.windows.first(where: { $0.windowID == id }) {
+                if attempt == 0, Self.outdated(w) { continue }
+                return w
+            }
             if windowId == nil {
-                let candidates = content.windows.filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width > 40 }
-                if let w = candidates.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) { return w }
+                let own = content.windows.filter { $0.owningApplication?.processID == pid }
+                let regular = own.filter { $0.windowLayer == 0 && $0.frame.width > 40 }
+                let id = Self.choice(wanted: wanted, listed: own.map(\.windowID),
+                                     regular: regular.map { ($0.windowID, Double($0.frame.width * $0.frame.height)) }, fresh: attempt == 1)
+                if let id, let w = own.first(where: { $0.windowID == id }) {
+                    if attempt == 0, Self.outdated(w) { continue }
+                    return w
+                }
             }
         }
         throw DesktopError.failed("window not found for capture")
+    }
+
+    /// An SCWindow's frame is the one it had when the content was fetched: a window moved or resized since then is
+    /// looked up again, or captures and watches would map screen points onto the old place.
+    static func outdated(_ w: SCWindow) -> Bool { moved(w.frame, now: Background.window(w.windowID)?.bounds) }
+
+    /// Whether a listed frame differs from the window server's current one by a point or more on any edge. A window
+    /// the window server does not report says nothing either way.
+    static func moved(_ listed: CGRect, now: CGRect?) -> Bool {
+        guard let now else { return false }
+        return abs(listed.minX - now.minX) >= 1 || abs(listed.minY - now.minY) >= 1
+            || abs(listed.maxX - now.maxX) >= 1 || abs(listed.maxY - now.maxY) >= 1
+    }
+
+    /// The windows a capture without an id may mean, best first: the one the app's keyboard input reaches, then its
+    /// main window.
+    static func inputWindows(pid: pid_t) -> [UInt32] {
+        let app = AX.app(pid)
+        let focused = Background.focusedWindowId(pid: pid)
+        let subrole = focused.flatMap { id in AX.elements(app, kAXWindowsAttribute).first { AX.windowId($0) == id } }
+            .flatMap { AX.string($0, kAXSubroleAttribute) }
+        return wanted(focused: focused, subrole: subrole, main: AX.element(app, kAXMainWindowAttribute).flatMap { AX.windowId($0) })
+    }
+
+    /// A floating panel (Colors, Fonts, an inspector, a tool palette) keeps the keyboard after a value was typed into
+    /// it, but it is not what the app shows: a capture then means the main window. A dialog in front is.
+    static func wanted(focused: UInt32?, subrole: String?, main: UInt32?) -> [UInt32] {
+        let panel = subrole == "AXFloatingWindow" || subrole == "AXSystemFloatingWindow"
+        return [panel ? nil : focused, main].compactMap { $0 }
+    }
+
+    /// Which window a capture without an id shows: the first wanted one the window server lists (a dialog in front of a
+    /// larger main window, not that main window), else the largest regular window. A wanted window missing from a
+    /// cached list is looked for again in a fresh one (nil) before the size decides.
+    static func choice(wanted: [UInt32], listed: [UInt32], regular: [(id: UInt32, area: Double)], fresh: Bool) -> UInt32? {
+        if let id = wanted.first(where: listed.contains) { return id }
+        guard wanted.isEmpty || fresh else { return nil }
+        return regular.max { $0.area < $1.area }?.id
     }
 
     func displays() async throws -> [SCDisplay] { try await current(forceRefresh: false).displays }
@@ -175,7 +244,10 @@ final class ShareableContentCache: @unchecked Sendable {
         for attempt in 0..<2 {
             let content = try await current(forceRefresh: attempt == 1)
             let hits = content.windows.filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.contains(point) }
-            if let w = hits.min(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) { return w }
+            if let w = hits.min(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) {
+                if attempt == 0, Self.outdated(w) { continue }
+                return w
+            }
         }
         return nil
     }

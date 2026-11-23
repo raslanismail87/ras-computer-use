@@ -125,6 +125,8 @@ final class EventLog: @unchecked Sendable {
         f.focusedWindow = { _ in focused }
         f.owner = { owners[$0] }
         f.topWindow = { _ in top.map { (id: $0.0, pid: $0.1) } }
+        f.onScreen = { _ in true }
+        f.focusedElement = { _ in nil }
         return f
     }
 
@@ -169,13 +171,32 @@ final class FakeMenus: MenuDriver, @unchecked Sendable {
     let bar = Item("bar", [Item("File", [Item("Export", [Item("PNG")])])])
     var actions: [String] = []
     var onPress: ((String) -> Void)?
+    /// Whether the accessibility cancel closes a menu (some apps ignore it).
+    var cancelCloses = true
+    /// Whether an Escape can reach the app (it is frontmost).
+    var escapeReaches = true
+    /// Whether one Escape ends the whole menu tracking session, as on macOS, or closes only the innermost menu.
+    var escapeClosesAll = true
+    private var opened: [Item] = []
     func menuBar() -> Item? { bar }
     func children(_ container: Item) -> [Item] { container.children }
     func title(_ item: Item) -> String? { item.title }
     func isEnabled(_ item: Item) -> Bool { item.enabled }
-    func press(_ item: Item) { actions.append("press \(item.title)"); item.open = !item.children.isEmpty; onPress?(item.title) }
+    func press(_ item: Item) {
+        actions.append("press \(item.title)")
+        item.open = !item.children.isEmpty
+        if item.open { opened.append(item) }
+        onPress?(item.title)
+    }
     func openedMenu(of item: Item) -> Item? { item.open ? item : nil }
-    func close(_ menus: [Item]) { actions.append("close \(menus.count)") }
+    func cancel(_ menu: Item) { actions.append("cancel \(menu.title)"); if cancelCloses { menu.open = false } }
+    func isOpen(_ menu: Item) -> Bool { menu.open }
+    func escape() -> Bool {
+        guard escapeReaches else { return false }
+        actions.append("escape")
+        if escapeClosesAll { opened.forEach { $0.open = false } } else { opened.last(where: \.open)?.open = false }
+        return true
+    }
 }
 
 @Suite struct MenuCleanupTests {
@@ -198,7 +219,35 @@ final class FakeMenus: MenuDriver, @unchecked Sendable {
         menus.bar.children[0].children[0].children[0].enabled = false
         let pressed = try await MacDesktop.pressThroughOpenMenu(["File", "Export", "PNG"], driver: menus)
         #expect(!pressed)
-        #expect(menus.actions == ["press File", "press Export", "close 2"])
+        #expect(menus.actions == ["press File", "press Export", "cancel Export", "cancel File"], "no Escape after a cancel that worked")
+    }
+
+    @Test func nestedMenusTheCancelLeftOpenGetOneEscapeWhenItClosesThemAll() async throws {
+        let menus = FakeMenus()
+        menus.cancelCloses = false
+        menus.bar.children[0].children[0].children[0].enabled = false
+        let pressed = try await MacDesktop.pressThroughOpenMenu(["File", "Export", "PNG"], driver: menus)
+        #expect(!pressed)
+        #expect(menus.actions == ["press File", "press Export", "cancel Export", "cancel File", "escape"],
+                "a second Escape would reach the key window")
+    }
+
+    @Test func eachEscapeIsSentOnlyWhileAMenuIsStillOpen() async throws {
+        let menus = FakeMenus()
+        menus.cancelCloses = false
+        menus.escapeClosesAll = false
+        menus.bar.children[0].children[0].children[0].enabled = false
+        _ = try await MacDesktop.pressThroughOpenMenu(["File", "Export", "PNG"], driver: menus)
+        #expect(menus.actions == ["press File", "press Export", "cancel Export", "cancel File", "escape", "escape"])
+    }
+
+    @Test func noEscapeIsSentToAnAppThatIsNotInFront() async throws {
+        let menus = FakeMenus()
+        menus.cancelCloses = false
+        menus.escapeReaches = false
+        menus.bar.children[0].children[0].children[0].enabled = false
+        _ = try await MacDesktop.pressThroughOpenMenu(["File", "Export", "PNG"], driver: menus)
+        #expect(!menus.actions.contains("escape"))
     }
 
     @Test func anUnsupportedKeySendsNothingAndHoldsNothing() async {

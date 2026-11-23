@@ -5,11 +5,27 @@ import RCUCore
 
 /// Thin, allocation-light helpers over the AXUIElement C API.
 enum AX {
-    static let batchAttributes: [String] = [
+    /// What one batched read fetches of any element. A missing attribute costs nothing extra, so attributes only some
+    /// roles have (placeholder, range, cell indexes) ride along instead of being read one by one.
+    static let elementAttributes: [String] = [
         kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute,
-        "AXIdentifier", kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXChildrenAttribute,
-        kAXSelectedAttribute,
+        "AXIdentifier", kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXSelectedAttribute,
+        "AXPlaceholderValue", kAXHelpAttribute, kAXMinValueAttribute, kAXMaxValueAttribute, kAXOrientationAttribute,
+        "AXRowIndexRange", "AXColumnIndexRange", kAXIndexAttribute,
     ]
+    /// The walk also needs the children and a table's selected cells.
+    static let batchAttributes: [String] = elementAttributes + [kAXChildrenAttribute, "AXSelectedCells"]
+    /// A single re-read asks the element itself whether it has focus and what it is in, and leaves its children alone.
+    static let singleAttributes: [String] = elementAttributes + [kAXFocusedAttribute, kAXParentAttribute, "AXSelectedCells"]
+
+    /// Positions in `elementAttributes`, then of what `batchAttributes` and `singleAttributes` append.
+    enum Slot {
+        static let role = 0, subrole = 1, title = 2, value = 3, description = 4, identifier = 5, position = 6, size = 7
+        static let enabled = 8, selected = 9, placeholder = 10, help = 11, minValue = 12, maxValue = 13, orientation = 14
+        static let rowRange = 15, columnRange = 16, index = 17
+        static let children = 18, selectedCells = 19
+        static let focused = 18, parent = 19, singleSelectedCells = 20
+    }
 
     static func attribute(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
@@ -27,41 +43,118 @@ enum AX {
         return (v as! AXUIElement)
     }
 
-    /// Fetches many attributes in one IPC round trip; missing attributes come back as nil.
     static let debugCounters = ProcessInfo.processInfo.environment["RCU_DEBUG_SNAPSHOT"] == "1"
     static let counterLock = NSLock()
     nonisolated(unsafe) static var batchFallbacks = 0
-    nonisolated(unsafe) static var actionReads = 0
+
+    /// What an element said to a batched read.
+    enum Answer {
+        /// One value per attribute asked; nil for an attribute the element lacks.
+        case values([CFTypeRef?])
+        /// The element is gone, or its app refused at once (it has quit).
+        case gone
+        /// The app did not answer in time: what the element is and holds stays unknown.
+        case stalled
+    }
+
+    static let messagingTimeout: Float = 0.5
+    /// The shortest a failed call lasts when it waited for an app that never answered: the messaging timeout or longer.
+    /// A refusal (the element is gone, the app has quit) comes back far sooner.
+    static let stallSeconds = Double(messagingTimeout) * 0.8
+
+    static func stalled(_ err: AXError, after seconds: Double) -> Bool { err == .cannotComplete && seconds >= stallSeconds }
+
+    private static func seconds(since start: DispatchTime) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
+    }
+
+    /// Fetches many attributes in one IPC round trip, waiting at most `timeout` for the app. A messaging timeout holds
+    /// only for the element it is set on: one an app element hands out waits the system default (about 6 s) otherwise.
+    static func answer(_ el: AXUIElement, _ names: [String], timeout: Float = messagingTimeout) -> Answer {
+        AXUIElementSetMessagingTimeout(el, timeout)
+        var values: CFArray?
+        let start = DispatchTime.now()
+        let err = AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+        if err == .success, let array = values as? [CFTypeRef], array.count == names.count {
+            return .values(array.map { v in
+                if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { return nil }
+                return v
+            })
+        }
+        // An element that is gone, or an app that did not answer in time, will not answer attribute by attribute either:
+        // asking again would wait out the timeout once per attribute.
+        if err == .cannotComplete { return stalled(err, after: seconds(since: start)) ? .stalled : .gone }
+        if err == .invalidUIElement { return .gone }
+        if debugCounters { counterLock.withLock { batchFallbacks += 1 } }
+        return .values(names.map { attribute(el, $0) })
+    }
+
+    /// Fetches many attributes in one IPC round trip; missing attributes come back as nil. The whole result is nil
+    /// when the element did not answer at all.
+    static func read(_ el: AXUIElement, _ names: [String]) -> [CFTypeRef?]? {
+        if case .values(let values) = answer(el, names) { return values }
+        return nil
+    }
 
     static func batch(_ el: AXUIElement, _ names: [String]) -> [CFTypeRef?] {
-        var values: CFArray?
-        let err = AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
-        guard err == .success, let array = values as? [CFTypeRef], array.count == names.count else {
-            if debugCounters { counterLock.withLock { batchFallbacks += 1 } }
-            return names.map { attribute(el, $0) }
-        }
-        return array.map { v in
-            if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { return nil }
-            return v
-        }
+        read(el, names) ?? Array(repeating: nil, count: names.count)
     }
 
-    /// Batched reads of many elements on `workers` threads, results in input order.
-    static func batch(_ els: [AXUIElement], _ names: [String], workers: Int) -> [[CFTypeRef?]] {
-        guard workers > 1, els.count >= 8 else { return els.map { batch($0, names) } }
-        let box = BatchResults(count: els.count)
-        let chunk = (els.count + workers - 1) / workers
+    /// Batched reads of many elements on `workers` threads, answers in input order. Once one read stalls, the elements
+    /// not yet asked are answered `.stalled` without a request.
+    static func answers(_ els: [AXUIElement], _ names: [String], workers: Int) -> [Answer] {
+        spread(els, workers: workers, halted: .stalled, halts: { if case .stalled = $0 { true } else { false } }) { answer($0, names) }
+    }
+
+    /// The elements an array attribute lists (none when the element lacks it); nil when the app did not answer in time.
+    static func listed(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> [AXUIElement]? {
+        AXUIElementSetMessagingTimeout(el, timeout)
+        var value: CFTypeRef?
+        let start = DispatchTime.now()
+        let err = AXUIElementCopyAttributeValue(el, name as CFString, &value)
+        if stalled(err, after: seconds(since: start)) { return nil }
+        return (err == .success ? value as? [AXUIElement] : nil) ?? []
+    }
+
+    /// The action names of many elements, read on `workers` threads, in input order. Once one read stalls, the elements
+    /// not yet asked get none without a request.
+    static func actions(_ els: [AXUIElement], workers: Int) -> [[String]] {
+        spread(els, workers: workers, halted: nil, halts: { $0 == nil }) { actionNames($0) }.map { $0 ?? [] }
+    }
+
+    /// Runs `body` over `items` on `workers` threads, results in input order. Once a result `halts`, the items not yet
+    /// started get `halted` without running `body`: an app that did not answer one request in time would make every
+    /// further request wait out the timeout too.
+    static func spread<E, T>(_ items: [E], workers: Int, halted: T, halts: @Sendable (T) -> Bool,
+                             _ body: @Sendable (E) -> T) -> [T] {
+        let stop = Latch()
+        func run(_ item: E) -> T {
+            if stop.isSet { return halted }
+            let result = body(item)
+            if halts(result) { stop.set() }
+            return result
+        }
+        guard workers > 1, items.count >= 8 else { return items.map(run) }
+        let box = Results<T>(count: items.count)
+        let chunk = (items.count + workers - 1) / workers
         DispatchQueue.concurrentPerform(iterations: workers) { w in
-            for i in stride(from: w * chunk, to: min(els.count, (w + 1) * chunk), by: 1) { box.set(i, batch(els[i], names)) }
+            for i in stride(from: w * chunk, to: min(items.count, (w + 1) * chunk), by: 1) { box.set(i, run(items[i])) }
         }
-        return box.values
+        return box.values.map { $0! }
     }
 
-    private final class BatchResults: @unchecked Sendable {
+    private final class Results<T>: @unchecked Sendable {
         private let lock = NSLock()
-        private(set) var values: [[CFTypeRef?]]
-        init(count: Int) { values = Array(repeating: [], count: count) }
-        func set(_ i: Int, _ v: [CFTypeRef?]) { lock.withLock { values[i] = v } }
+        private(set) var values: [T?]
+        init(count: Int) { values = Array(repeating: nil, count: count) }
+        func set(_ i: Int, _ v: T) { lock.withLock { values[i] = v } }
+    }
+
+    private final class Latch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var isSet: Bool { lock.withLock { value } }
+        func set() { lock.withLock { value = true } }
     }
 
     static func stringValue(_ v: CFTypeRef?) -> String? {
@@ -82,28 +175,68 @@ enum AX {
         return nil
     }
 
+    /// No screen coordinate comes near this. Apps report NaN, infinite or absurd geometry for parts they have not laid
+    /// out (iWork table cells out of view), and such a number must not reach an integer conversion.
+    static let geometryLimit = 1e7
+
     static func point(_ v: CFTypeRef?) -> CGPoint? {
         guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
         var p = CGPoint.zero
-        // Apps report NaN or infinite geometry for parts they have not laid out (iWork table cells out of view).
-        return AXValueGetValue(v as! AXValue, .cgPoint, &p) && p.x.isFinite && p.y.isFinite ? p : nil
+        return AXValueGetValue(v as! AXValue, .cgPoint, &p) && abs(p.x) < geometryLimit && abs(p.y) < geometryLimit ? p : nil
     }
 
     static func size(_ v: CFTypeRef?) -> CGSize? {
         guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
         var s = CGSize.zero
-        return AXValueGetValue(v as! AXValue, .cgSize, &s) && s.width.isFinite && s.height.isFinite ? s : nil
+        return AXValueGetValue(v as! AXValue, .cgSize, &s) && abs(s.width) < geometryLimit && abs(s.height) < geometryLimit ? s : nil
     }
 
     static func frame(_ el: AXUIElement) -> ScreenRect? {
         let v = batch(el, [kAXPositionAttribute, kAXSizeAttribute])
-        guard let p = point(v[0]), let s = size(v[1]) else { return nil }
+        return frame(position: v[0], size: v[1])
+    }
+
+    static func frame(position: CFTypeRef?, size s: CFTypeRef?) -> ScreenRect? {
+        guard let p = point(position), let s = size(s) else { return nil }
         return ScreenRect(x: p.x, y: p.y, width: s.width, height: s.height)
     }
 
-    static func actions(_ el: AXUIElement) -> [String] {
+    static func number(_ v: CFTypeRef?) -> Double? {
+        guard let v, CFGetTypeID(v) == CFNumberGetTypeID() else { return nil }
+        let d = (v as! NSNumber).doubleValue
+        return d.isFinite ? d : nil
+    }
+
+    /// A row or column number an app states. Anything that cannot be one counts as not stated: a fraction, a negative
+    /// number, or NSNotFound (what a row no longer in its table answers), which no integer conversion may see.
+    static func index(_ v: CFTypeRef?) -> Int? {
+        guard let d = number(v), d == d.rounded(), d >= 0, d < Double(UIElement.indexLimit) else { return nil }
+        return Int(d)
+    }
+
+    /// Where a cell's row or column range starts.
+    static func rangeStart(_ v: CFTypeRef?) -> Int? {
+        guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+        var r = CFRange()
+        return AXValueGetValue(v as! AXValue, .cfRange, &r) && r.location >= 0 && r.location < UIElement.indexLimit ? r.location : nil
+    }
+
+    /// How many values an array attribute holds, without transferring them.
+    static func count(_ el: AXUIElement, _ name: String) -> Int? {
+        var n: CFIndex = 0
+        return AXUIElementGetAttributeValueCount(el, name as CFString, &n) == .success ? n : nil
+    }
+
+    static func actions(_ el: AXUIElement) -> [String] { actionNames(el) ?? [] }
+
+    /// The element's action names; nil when the app did not answer in time.
+    static func actionNames(_ el: AXUIElement, timeout: Float = messagingTimeout) -> [String]? {
+        AXUIElementSetMessagingTimeout(el, timeout)
         var names: CFArray?
-        guard AXUIElementCopyActionNames(el, &names) == .success, let list = names as? [String] else { return [] }
+        let start = DispatchTime.now()
+        let err = AXUIElementCopyActionNames(el, &names)
+        if stalled(err, after: seconds(since: start)) { return nil }
+        guard err == .success, let list = names as? [String] else { return [] }
         return list
     }
 
@@ -122,7 +255,7 @@ enum AX {
         return AXUIElementIsAttributeSettable(el, name as CFString, &settable) == .success && settable.boolValue
     }
 
-    static func app(_ pid: pid_t, timeout: Float = 0.5) -> AXUIElement {
+    static func app(_ pid: pid_t, timeout: Float = messagingTimeout) -> AXUIElement {
         let el = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(el, timeout)
         return el

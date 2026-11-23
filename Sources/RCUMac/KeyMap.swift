@@ -37,57 +37,147 @@ final class KeyMap: @unchecked Sendable {
     }
 
     private var characters: [Character: Stroke] = [:]
+    /// Characters the layout gives only with Command held (the Latin letters of a Cyrillic, Greek, Arabic or Hebrew
+    /// layout), then those of the ASCII-capable layout still missing: keys for shortcuts, never for typing.
+    private var shortcuts: [Character: Stroke] = [:]
+    /// Keys a Command combo takes instead of the typing key, where the layout reads Command combos by another key.
+    private var commandKeys: [Character: Stroke] = [:]
     private var layoutId: String = ""
     private let lock = NSLock()
+    /// Text Input Sources abort the process when two threads call them at once; every call here holds this lock.
+    private static let inputSources = NSLock()
 
     static let shared = KeyMap()
 
+    /// The modifier a key name stands for when it is used as the key itself (`keydown shift`).
+    static func modifier(named key: String) -> Modifier? {
+        switch key.lowercased() {
+        case "cmd", "command": return .command
+        case "shift": return .shift
+        case "option", "alt", "opt": return .option
+        case "ctrl", "control": return .control
+        case "fn", "function": return .function
+        default: return nil
+        }
+    }
+
     /// The stroke that produces `combo`, or nil when the key cannot be found on this layout.
     func stroke(for combo: KeyCombo) -> Stroke? {
-        var mods = Set(combo.modifiers)
-        if let code = Self.named[combo.key] { return Stroke(keyCode: code, modifiers: mods) }
-        guard combo.key.count == 1, let ch = combo.key.first else { return nil }
+        if let code = Self.named[combo.key] { return Stroke(keyCode: code, modifiers: Set(combo.modifiers)) }
+        guard combo.key.count == 1 else { return nil }
         refreshIfNeeded()
-        lock.lock()
-        defer { lock.unlock() }
+        let (plain, cuts, remapped) = lock.withLock { (characters, shortcuts, commandKeys) }
+        return Self.stroke(for: combo, characters: plain, shortcuts: cuts, commandKeys: remapped)
+    }
+
+    /// The stroke for a one-character combo. A combo holding Command takes the key the layout reads that character from
+    /// under Command, where that differs from the typing key. A shortcut table entry serves only a combo holding Command or
+    /// Control: without them that key types the layout's own character, and a plain character is typed as Unicode instead.
+    static func stroke(for combo: KeyCombo, characters: [Character: Stroke], shortcuts: [Character: Stroke],
+                       commandKeys: [Character: Stroke] = [:]) -> Stroke? {
+        guard combo.key.count == 1, let ch = combo.key.first else { return nil }
+        var mods = Set(combo.modifiers)
         let lower = Character(String(ch).lowercased())
-        if let s = characters[lower] ?? characters[ch] {
-            mods.formUnion(s.modifiers)
-            return Stroke(keyCode: s.keyCode, modifiers: mods)
+        let isShortcut = mods.contains(.command) || mods.contains(.control)
+        let remapped = mods.contains(.command) ? commandKeys[lower] ?? commandKeys[ch] : nil
+        guard let s = remapped ?? characters[lower] ?? characters[ch] ?? (isShortcut ? shortcuts[lower] ?? shortcuts[ch] : nil) else { return nil }
+        mods.formUnion(s.modifiers)
+        return Stroke(keyCode: s.keyCode, modifiers: mods)
+    }
+
+    /// Modifier states (as `UCKeyTranslate` takes them) with the modifiers a stroke must add to reach them.
+    static let typingStates: [(UInt32, Set<Modifier>)] = [(0, []), (UInt32(shiftKey >> 8), [.shift]), (UInt32(optionKey >> 8), [.option]),
+                                                           (UInt32((shiftKey | optionKey) >> 8), [.shift, .option])]
+    /// The Command states: the stroke adds no Command of its own, the combo holds it.
+    static let commandStates: [(UInt32, Set<Modifier>)] = [(UInt32(cmdKey >> 8), []), (UInt32((cmdKey | shiftKey) >> 8), [.shift])]
+
+    /// Every character `translate` yields for the 128 key codes in `states`, each with its first key and state.
+    static func table(states: [(UInt32, Set<Modifier>)], translate: (UInt16, UInt32) -> Character?) -> [Character: Stroke] {
+        var map: [Character: Stroke] = [:]
+        for (modState, mods) in states {
+            for code in 0..<128 {
+                guard let c = translate(UInt16(code), modState), map[c] == nil else { continue }
+                map[c] = Stroke(keyCode: CGKeyCode(code), modifiers: mods)
+            }
         }
-        return nil
+        return map
+    }
+
+    /// The shortcut table: the layout's Command states first, then the ASCII-capable layout's characters, each only where
+    /// the tables before have no entry.
+    static func shortcutTable(characters: [Character: Stroke], command: [Character: Stroke], ascii: [Character: Stroke]) -> [Character: Stroke] {
+        var out: [Character: Stroke] = [:]
+        for (c, s) in command where characters[c] == nil { out[c] = s }
+        for (c, s) in ascii where characters[c] == nil && out[c] == nil { out[c] = s }
+        return out
+    }
+
+    /// Keys for Command combos where the layout's Command state turns the key that types a character into another one (a
+    /// layout like "Dvorak - QWERTY ⌘" types Dvorak letters but reads Command combos by their QWERTY keys): for each such
+    /// character, the first key whose Command state gives it. Keys whose Command state agrees, as on ordinary layouts, keep
+    /// their typing key.
+    static func commandKeys(characters: [Character: Stroke], translate: (UInt16, UInt32) -> Character?) -> [Character: Stroke] {
+        let command = commandStates[0].0
+        func same(_ a: Character?, _ b: Character) -> Bool { a.map { $0.lowercased() == b.lowercased() } ?? false }
+        var out: [Character: Stroke] = [:]
+        for (c, s) in characters where s.modifiers.isEmpty {
+            guard let under = translate(UInt16(s.keyCode), command), !same(under, c),
+                  let code = (0..<128).first(where: { same(translate(UInt16($0), command), c) }) else { continue }
+            out[c] = Stroke(keyCode: CGKeyCode(code), modifiers: [])
+        }
+        return out
     }
 
     func refreshIfNeeded() {
+        Self.inputSources.withLock { refreshHoldingInputSources() }
+    }
+
+    private func refreshHoldingInputSources() {
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return }
-        let id = (TISGetInputSourceProperty(source, kTISPropertyInputSourceID)).map {
-            Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String
-        } ?? ""
+        let id = Self.id(of: source)
         lock.lock()
         let current = layoutId
         lock.unlock()
         if id == current { return }
-        guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return }
-        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
-        guard let bytes = CFDataGetBytePtr(data) else { return }
-        var map: [Character: Stroke] = [:]
-        let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
-        let states: [(UInt32, Set<Modifier>)] = [(0, []), (UInt32(shiftKey >> 8), [.shift]), (UInt32(optionKey >> 8), [.option]),
-                                                 (UInt32((shiftKey | optionKey) >> 8), [.shift, .option])]
-        for (modState, mods) in states {
-            for code in 0..<128 {
-                var dead: UInt32 = 0, length = 0
-                var chars = [UniChar](repeating: 0, count: 4)
-                let err = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), modState, UInt32(LMGetKbdType()),
-                                         OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &length, &chars)
-                guard err == noErr, length == 1, let scalar = UnicodeScalar(chars[0]), scalar.value >= 0x20 else { continue }
-                let c = Character(scalar)
-                if map[c] == nil { map[c] = Stroke(keyCode: CGKeyCode(code), modifiers: mods) }
-            }
+        guard let (map, remapped) = Self.withTranslator(source, { translate in
+            let typing = Self.table(states: Self.typingStates, translate: translate)
+            return (typing, Self.commandKeys(characters: typing, translate: translate))
+        }) else { return }
+        let command = Self.withTranslator(source, { Self.table(states: Self.commandStates, translate: $0) }) ?? [:]
+        var ascii: [Character: Stroke] = [:]
+        if let latin = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(), Self.id(of: latin) != id {
+            ascii = Self.withTranslator(latin, { Self.table(states: Array(Self.typingStates.prefix(2)), translate: $0) }) ?? [:]
         }
+        let cuts = Self.shortcutTable(characters: map, command: command, ascii: ascii)
         lock.lock()
         characters = map
+        shortcuts = cuts
+        commandKeys = remapped
         layoutId = id
         lock.unlock()
+    }
+
+    private static func id(of source: TISInputSource) -> String {
+        TISGetInputSourceProperty(source, kTISPropertyInputSourceID).map {
+            Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String
+        } ?? ""
+    }
+
+    /// Runs `body` with a translation of key code and modifier state into the character the layout of `source` gives.
+    private static func withTranslator<T>(_ source: TISInputSource, _ body: ((UInt16, UInt32) -> Character?) -> T) -> T? {
+        guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(data) else { return nil }
+        let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+        return withExtendedLifetime(data) {
+            body { code, modState in
+                var dead: UInt32 = 0, length = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                let err = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown), modState, UInt32(LMGetKbdType()),
+                                         OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &length, &chars)
+                guard err == noErr, length == 1, let scalar = UnicodeScalar(chars[0]), scalar.value >= 0x20 else { return nil }
+                return Character(scalar)
+            }
+        }
     }
 }

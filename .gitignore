@@ -1,6 +1,8 @@
-# Credentials: never committed (keys are resolved at runtime by RCUModels.Secrets)
+# Credentials
 .env
 .env.*
+*.pem
+*.key
 
 # Build products
 .build/
@@ -9,31 +11,27 @@ plugin/ras-computer-use/libexec/
 DerivedData/
 *.xcuserstate
 
-# Editors, Python caches and macOS
+# Editors and system files
 .DS_Store
 __pycache__/
 *.pyc
 .vscode/
 .idea/
 
-# Local agent tooling and development history (kept by maintainers, not part of the published project)
+# Local workspace files
 .claude/
+.codex/
 .agents/
-openspec/
-research_notes/
+.local/
 reports/
-spikes/
-docs/spikes/
-docs/reviews/
-CODEX_HANDOFF.md
 
-# Dogfood and evaluation output: logs, results and sandboxes
-bench/dogfood/logs/
-bench/dogfood/sandbox/
-bench/dogfood/scratch/
-bench/dogfood/results.jsonl
-bench/eval/*.jsonl
-bench/eval/*.json
-bench/eval/evaluation-set.md
-bench/eval/routing-comparison.md
-bench/eval/observation-profile.md
+# Private runs and generated output
+/bench/
+/logs/
+/output/
+/artifacts/
+/screenshots/
+/recordings/
+/transcripts/
+/chat_history/
+*.log

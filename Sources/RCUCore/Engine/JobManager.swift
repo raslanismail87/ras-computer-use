@@ -18,6 +18,8 @@ public struct JobOutcome: Sendable {
 public actor JobManager {
     public enum State: String, Codable, Sendable {
         case running, succeeded, failed, cancelled
+        /// A caller-written program ran to its end and its own checks held; it named no outcome to verify.
+        case completed
         case needsConfirmation = "needs_confirmation"
         case needsHelp = "needs_help"
     }
@@ -28,6 +30,7 @@ public actor JobManager {
         public var state: State
         public var progress: String
         public var fraction: Double?
+        /// Time the job has run, or ran until it ended.
         public var elapsedMs: Double
         public var result: String?
         /// The finished work's own presentation (for the server: its complete tool result).
@@ -36,8 +39,13 @@ public actor JobManager {
 
     public final class Context: @unchecked Sendable {
         private let lock = NSLock()
-        private var _progress = "started"
+        private var _progress: String
         private var _fraction: Double?
+
+        init(progress: String = "started", fraction: Double? = nil) {
+            _progress = progress
+            _fraction = fraction
+        }
 
         public func report(_ message: String, fraction: Double? = nil) {
             lock.withLock {
@@ -55,25 +63,37 @@ public actor JobManager {
         var task: Task<JobOutcome, Error>
         var context: Context
         var started: Date
+        var ended: Date?
         var state: State = .running
         var result: String?
         var payload: (any Sendable)?
         var cancelRequested = false
+        var delivered = false
     }
 
     private var jobs: [String: Job] = [:]
     private var counter = 0
+    private var waiters: [String: [UUID: CheckedContinuation<Void, Never>]] = [:]
+    /// Finished jobs whose result a caller already received are kept for late readers, up to this many.
+    public let keepDelivered: Int
+    /// Finished jobs nobody read are kept up to this many (their results hold text and pictures).
+    public let keepUnread: Int
 
-    public init() {}
+    public init(keepDelivered: Int = 4, keepUnread: Int = 32) {
+        self.keepDelivered = max(0, keepDelivered)
+        self.keepUnread = max(1, keepUnread)
+    }
 
     public func start(_ name: String, work: @escaping @Sendable (Context) async throws -> String) -> String {
         start(name, outcome: { ctx in JobOutcome(state: .succeeded, summary: try await work(ctx)) })
     }
 
-    public func start(_ name: String, outcome work: @escaping @Sendable (Context) async throws -> JobOutcome) -> String {
+    /// `progress` is where the work stands when it becomes a job (it may have been running for a while).
+    public func start(_ name: String, progress: String = "started", fraction: Double? = nil,
+                      outcome work: @escaping @Sendable (Context) async throws -> JobOutcome) -> String {
         counter += 1
         let id = "job-\(counter)-\(UUID().uuidString.prefix(6).lowercased())"
-        let context = Context()
+        let context = Context(progress: progress, fraction: fraction)
         let task = Task { try await work(context) }
         jobs[id] = Job(name: name, task: task, context: context, started: Date())
         Task { await self.finish(id) }
@@ -96,26 +116,47 @@ public actor JobManager {
             jobs[id]?.state = cancelled ? .cancelled : .failed
             jobs[id]?.result = "\(error)"
         }
+        jobs[id]?.ended = Date()
+        for waiter in (waiters.removeValue(forKey: id) ?? [:]).values { waiter.resume() }
+        evict()
     }
 
     public func status(_ id: String) -> Status? {
         guard let j = jobs[id] else { return nil }
         let (p, f) = j.context.snapshot
         return Status(id: id, name: j.name, state: j.state, progress: p, fraction: f,
-                      elapsedMs: Date().timeIntervalSince(j.started) * 1000, result: j.result, payload: j.payload)
+                      elapsedMs: (j.ended ?? Date()).timeIntervalSince(j.started) * 1000, result: j.result, payload: j.payload)
     }
 
-    public func list() -> [Status] { jobs.keys.sorted().compactMap { status($0) } }
+    /// Running jobs and the finished ones still kept, oldest first.
+    public func list() -> [Status] {
+        jobs.sorted { $0.value.started < $1.value.started }.compactMap { status($0.key) }
+    }
 
     /// Waits until the job ends or `timeoutMs` passes, then returns its status.
     public func wait(_ id: String, timeoutMs: Int) async -> Status? {
-        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
-        while Date() < deadline {
-            guard let s = status(id) else { return nil }
-            if s.state != .running { return s }
-            try? await Task.sleep(nanoseconds: 20_000_000)
+        guard let job = jobs[id] else { return nil }
+        if job.state == .running, timeoutMs > 0 {
+            let key = UUID()
+            let timer = Task {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutMs) * 1_000_000)
+                self.wake(id, key)
+            }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    // The job may have ended, or this wait been cancelled, while the timer task was being set up.
+                    if jobs[id]?.state == .running, !Task.isCancelled { waiters[id, default: [:]][key] = c } else { c.resume() }
+                }
+            } onCancel: {
+                Task { await self.wake(id, key) }
+            }
+            timer.cancel()
         }
         return status(id)
+    }
+
+    private func wake(_ id: String, _ key: UUID) {
+        waiters[id]?.removeValue(forKey: key)?.resume()
     }
 
     /// Cancels a running job; a job that already ended keeps its terminal state.
@@ -125,6 +166,29 @@ public actor JobManager {
             jobs[id]?.task.cancel()
         }
         return status(id)
+    }
+
+    /// Cancels every running job (the server is shutting down); returns how many there were.
+    @discardableResult
+    public func cancelAll() -> Int {
+        let running = jobs.filter { $0.value.state == .running }.map(\.key)
+        for id in running { _ = cancel(id) }
+        return running.count
+    }
+
+    /// Records that a caller received the finished job's result. Its entry stays for late readers until newer
+    /// deliveries push it out.
+    public func delivered(_ id: String) {
+        guard let job = jobs[id], job.state != .running, !job.delivered else { return }
+        jobs[id]?.delivered = true
+        evict()
+    }
+
+    private func evict() {
+        let finished = jobs.filter { $0.value.state != .running }.sorted { ($0.value.ended ?? $0.value.started) < ($1.value.ended ?? $1.value.started) }
+        let read = finished.filter(\.value.delivered).map(\.key)
+        let unread = finished.filter { !$0.value.delivered }.map(\.key)
+        for id in read.dropLast(keepDelivered) + unread.dropLast(keepUnread) { jobs[id] = nil }
     }
 
     /// Runs `work`; if it is still running at the soft deadline it continues as a job and the handle is returned instead.

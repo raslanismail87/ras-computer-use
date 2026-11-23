@@ -1,7 +1,6 @@
 import AppKit
 import ApplicationServices
 import Foundation
-import ImageIO
 import RCUCore
 
 enum Toolkit {
@@ -32,14 +31,18 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     private var snapshotCounter: UInt64 = 0
     private var registries: [UInt64: [String: AXUIElement]] = [:]
     private var registryOrder: [UInt64] = []
-    private var menus: [pid_t: MenuIndexer.Index] = [:]
-    /// Per-process memory of whether background delivery had an effect (nil = untested).
-    private var backgroundTraits: [pid_t: [String: Bool]] = [:]
+    /// Per process and kind of input: how many background deliveries in a row showed no effect.
+    private var backgroundMisses: [pid_t: [String: Int]] = [:]
     /// Per app: whether its focused window changed since keystrokes were last made to reach it (see `ensureKeyWindow`).
     private var focusWatch: [pid_t: (task: Task<Void, Never>, changed: Bool)] = [:]
 
-    private func trait(_ pid: pid_t, _ kind: String) -> Bool? { lock.withLock { backgroundTraits[pid]?[kind] } }
-    private func setTrait(_ pid: pid_t, _ kind: String, _ value: Bool) { lock.withLock { backgroundTraits[pid, default: [:]][kind] = value } }
+    /// Background delivery of this kind is given up for a process after three deliveries in a row without any effect:
+    /// input that changes nothing visible (a shortcut with nothing to do, Escape with nothing to dismiss) proves
+    /// nothing about the app, and giving up brings the app to the front.
+    private func backgroundWorks(_ pid: pid_t, _ kind: String) -> Bool { lock.withLock { (backgroundMisses[pid]?[kind] ?? 0) < 3 } }
+    private func noteBackground(_ pid: pid_t, _ kind: String, seen: Bool) {
+        lock.withLock { backgroundMisses[pid, default: [:]][kind] = seen ? 0 : (backgroundMisses[pid]?[kind] ?? 0) + 1 }
+    }
     private let shareable = ShareableContentCache()
 
     public init() {}
@@ -70,13 +73,23 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         let id: UInt64 = lock.withLock { snapshotCounter += 1; return snapshotCounter }
         var result = AXSnapshotter.snapshot(app: app, id: id, options: options)
         // Some apps build their document's accessibility tree only for assistive technology that announces itself (iWork
-        // canvases show a scroll area holding nothing but its scroll bars): announce once per process, then read again.
+        // document views show a scroll area holding nothing but its scroll bars): announce once per process, then read again.
         if Self.hollowContent(result.snapshot), announceAssistiveClient(app.pid) {
             let deadline = Date().addingTimeInterval(1.5)
             repeat {
                 try await Task.sleep(nanoseconds: 50_000_000)
                 result = AXSnapshotter.snapshot(app: app, id: id, options: options)
             } while Self.hollowContent(result.snapshot) && Date() < deadline
+        }
+        // Accessibility lists no window on another Space, and some apps list none at all: windows the app shows are still
+        // listed, without elements, so that "no window" is never said of an app that has some.
+        if !result.snapshot.unanswered {
+            let shown = WindowServer.windows(pid: app.pid)
+            if result.snapshot.windows.isEmpty {
+                result.snapshot.windows = WindowServer.unlisted(shown, firstRef: 1)
+            } else {
+                WindowServer.mark(&result.snapshot.windows, shown: shown)
+            }
         }
         lock.withLock {
             registries[id] = result.registry
@@ -113,19 +126,43 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         return menuIndex(pid: app.pid, refresh: ProcessInfo.processInfo.environment["RCU_DEBUG_SELECTION"] == "1").commands
     }
 
-    private func menuIndex(pid: pid_t, refresh: Bool) -> MenuIndexer.Index {
-        if !refresh, let cached = lock.withLock({ menus[pid] }), Date().timeIntervalSince(cached.builtAt) < 30 { return cached }
-        let index = MenuIndexer.build(pid: pid)
-        lock.withLock { menus[pid] = index }
-        return index
+    private let menuCache = MenuCache()
+
+    private func menuIndex(pid: pid_t, refresh: Bool) -> MenuIndexer.Index { menuCache.index(pid: pid, refresh: refresh) }
+
+    public func refresh(_ handle: ElementHandle, app: AppRef) async -> UIElement? {
+        guard let el = lock.withLock({ registries[handle.snapshotId]?[handle.ref] }) else { return nil }
+        return AXSnapshotter.read(el, ref: handle.ref)
+    }
+
+    public func focusedElement(_ app: AppRef) async -> UIElement? {
+        guard let (node, read) = AXSnapshotter.focused(pid: app.pid) else { return nil }
+        var element = read
+        // Named by the app's newest snapshot alone (an older one numbers its elements differently); it has no ref
+        // when that snapshot does not hold it (an editor opened since).
+        element.ref = lock.withLock {
+            AXSnapshotter.ref(of: node, pid: app.pid, newestFirst: registryOrder.reversed().compactMap { registries[$0] })
+        } ?? ""
+        return element
+    }
+
+    /// Loads what the first observation and the first input would otherwise wait for: the accessibility notification
+    /// centre and the keyboard layout. Nothing of any app is read. ScreenCaptureKit is left alone until a capture: a
+    /// connection to its daemon that it drops is retried nonstop for as long as the process lives (see `PrivateCopy`),
+    /// and a server that never captures holds none.
+    public func prepare() async {
+        _ = AXEventCenter.shared
+        KeyMap.shared.refreshIfNeeded()
     }
 
     public func capture(_ target: CaptureTarget) async throws -> CapturedImage {
         try ensureScreenRecording()
-        switch target {
-        case .display: return try await Capture.display()
-        case .rect(let r): return try await Capture.rect(r)
-        case .window(let app, let windowId): return try await Capture.window(pid: app.pid, windowId: windowId)
+        return try await bounded(ms: 4000, "the screen capture") {
+            switch target {
+            case .display: return try await Capture.display()
+            case .rect(let r): return try await Capture.rect(r)
+            case .window(let app, let windowId): return try await Capture.window(pid: app.pid, windowId: windowId)
+            }
         }
     }
 
@@ -135,9 +172,27 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
 
     public func ocr(_ region: ScreenRect, in app: AppRef?) async throws -> [TextBox] {
         guard let app else { return try OCR.recognize(try await capture(.rect(region))) }
-        let window = try await capture(.window(app, windowId: nil))
+        // The region's own window: a dialog is a window of its own, which a capture of the app's input window (often the
+        // main window behind it) does not show.
+        let holder = Self.window(holding: region, among: WindowServer.windows(pid: app.pid))
+        let window = try await capture(.window(app, windowId: holder))
         guard let cropped = Self.crop(window, to: region) else { return [] }
         return try OCR.recognize(cropped)
+    }
+
+    /// The shown window whose frame matches `region` best (it is usually one window's frame), else the front-most one
+    /// holding most of it; nil when no shown window holds half of it. `windows` are front to back.
+    static func window(holding region: ScreenRect, among windows: [WindowServer.Window]) -> CGWindowID? {
+        let r = CGRect(x: region.x, y: region.y, width: region.width, height: region.height)
+        guard r.width > 0, r.height > 0 else { return nil }
+        func area(_ c: CGRect) -> Double { c.isNull ? 0 : Double(c.width * c.height) }
+        let shown = windows.filter { $0.placement != .notShown }
+        let overlap = shown.map { w -> (id: CGWindowID, held: Double, iou: Double) in
+            let common = area(w.bounds.intersection(r))
+            return (w.id, common / area(r), common / max(1, area(w.bounds) + area(r) - common))
+        }
+        if let best = overlap.max(by: { $0.iou < $1.iou }), best.iou >= 0.8 { return best.id }
+        return overlap.first { $0.held >= 0.5 }?.id
     }
 
     static func crop(_ image: CapturedImage, to region: ScreenRect) -> CapturedImage? {
@@ -163,15 +218,19 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
 
     public func watchRegion(_ rect: ScreenRect) async throws -> any RegionWatch {
         try ensureScreenRecording()
-        return try await FrameWatch.start(rect, displays: try await shareable.displays())
+        let shareable = self.shareable
+        return try await bounded(ms: 3000, "the screen capture", orRelease: { await $0.stop() }) { try await FrameWatch.start(rect, displays: try await shareable.displays()) }
     }
 
     public func watchRegion(_ rect: ScreenRect, app: AppRef?) async throws -> any RegionWatch {
         try ensureScreenRecording()
-        if let app, let window = try? await shareable.window(pid: app.pid, containing: CGPoint(x: rect.center.x, y: rect.center.y)) {
-            return try await FrameWatch.start(rect, window: window)
+        let shareable = self.shareable
+        return try await bounded(ms: 3000, "the screen capture", orRelease: { await $0.stop() }) {
+            if let app, let window = try? await shareable.window(pid: app.pid, containing: CGPoint(x: rect.center.x, y: rect.center.y)) {
+                return try await FrameWatch.start(rect, window: window)
+            }
+            return try await FrameWatch.start(rect, displays: try await shareable.displays())
         }
-        return try await FrameWatch.start(rect, displays: try await shareable.displays())
     }
 
     public func fileExists(_ path: String) -> Bool {
@@ -201,6 +260,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         try live()
         try signal?.begin()
         defer { signal?.end() }
+        menuCache.noteUse(app.pid)
         return try await act(action, on: app, preference: preference, window: window)
     }
 
@@ -213,13 +273,18 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         return out == rgb ? nil : out
     }
 
-    public func imageSize(_ path: String) -> (width: Int, height: Int)? {
-        let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else { return nil }
-        return (w, h)
+    /// An accessibility action on an AppKit app in the background runs while that app takes its window for key (see
+    /// `BackgroundFocus`); `settle` ends it.
+    private func holdFocus(for el: AXUIElement, app: AppRef, preference: DeliveryPreference, window: UInt32?) async throws {
+        guard preference == .backgroundFirst, app.toolkit == "appkit", !Apps.isFrontmost(app.pid),
+              let key = AX.element(el, kAXWindowAttribute).flatMap({ AX.windowId($0) }) ?? window ?? Background.focusedWindowId(pid: app.pid),
+              Background.window(key)?.onScreen == true else { return }
+        await BackgroundFocus.shared.engage(pid: app.pid, window: key)
+        try live()
+    }
+
+    public func settle(_ app: AppRef) async {
+        BackgroundFocus.shared.settle(pid: app.pid)
     }
 
     private func act(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference, window: UInt32?) async throws -> ActionOutcome {
@@ -231,6 +296,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         case .press(let h):
             let el = try element(h)
             try live()
+            try await holdFocus(for: el, app: app, preference: preference, window: window)
             if AX.actions(el).contains(kAXPressAction as String) {
                 let result = AX.perform(el, kAXPressAction)
                 if result == .success { return done(.accessibility) }
@@ -248,6 +314,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             // A pop-up button is set by choosing its menu item: open it, press the matching item, read the title back.
             let el = try element(h)
             try live()
+            try await holdFocus(for: el, app: app, preference: preference, window: window)
             guard AX.perform(el, kAXPressAction) == .success else { return done(.accessibility, honored: false, note: "the pop-up did not open") }
             let want = value.lowercased().folding(options: [.diacriticInsensitive], locale: nil)
             var item: AXUIElement?
@@ -255,8 +322,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 let items = AX.elements(el, kAXChildrenAttribute).flatMap { AX.elements($0, kAXChildrenAttribute) }
                 item = items.first { (AX.string($0, kAXTitleAttribute) ?? "").lowercased().folding(options: [.diacriticInsensitive], locale: nil) == want }
                     ?? items.first { (AX.string($0, kAXTitleAttribute) ?? "").lowercased().folding(options: [.diacriticInsensitive], locale: nil).hasPrefix(want) }
-                // A file pattern ("*.kra") picks the most specific format item listing it ("Krita-Dokument ( *.kra )", not
-                // "All supported formats ( *.kra *.png … )").
+                // A file pattern selects the most specific format item instead of an aggregate format list.
                 if item == nil, want.hasPrefix("*.") {
                     func title(_ e: AXUIElement) -> String { (AX.string(e, kAXTitleAttribute) ?? "").lowercased() }
                     item = items.filter { title($0).contains(want) }.min { title($0).components(separatedBy: "*.").count < title($1).components(separatedBy: "*.").count }
@@ -275,19 +341,19 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             let chosen = (AX.string(item, kAXTitleAttribute) ?? "").lowercased().folding(options: [.diacriticInsensitive], locale: nil)
             // The pop-up shows the item once the app handled the press (Qt updates it a little later).
             var folded = ""
-            for _ in 0..<20 {
-                try? await Task.sleep(nanoseconds: 30_000_000)
+            for attempt in 0..<20 {
+                if attempt > 0 { try? await Task.sleep(nanoseconds: 30_000_000) }
                 folded = (AX.string(el, kAXValueAttribute) ?? AX.string(el, kAXTitleAttribute) ?? "").lowercased().folding(options: [.diacriticInsensitive], locale: nil)
                 if folded.hasPrefix(want) || folded == chosen { break }
             }
             return done(.accessibility, honored: folded.hasPrefix(want) || want.hasPrefix("*.") && folded == chosen)
         case .setValue(let h, let value):
             let el = try element(h)
-            guard AX.isSettable(el, kAXValueAttribute) else { return done(.accessibility, honored: false, note: "value not settable") }
-            try live()
-            AX.set(el, kAXValueAttribute, value as CFString)
-            let back = AX.string(el, kAXValueAttribute) ?? ""
-            return done(.accessibility, honored: back == value)
+            guard let honored = try await Self.writeValue(value, into: el, prepare: {
+                try live()
+                try await holdFocus(for: el, app: app, preference: preference, window: window)
+            }) else { return done(.accessibility, honored: false, note: "value not settable") }
+            return done(.accessibility, honored: honored)
         case .focus(let h):
             let el = try element(h)
             try live()
@@ -304,6 +370,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             return done(.accessibility, honored: honored)
         case .selectText(let h, let text):
             let (el, ns, range) = try textRange(h, app: app, text: text)
+            try Self.refuseSecure(el, "select text in")
             guard AX.isSettable(el, kAXSelectedTextRangeAttribute) else {
                 throw DesktopError.unsupported("the element's selection cannot be set through accessibility; select with keys")
             }
@@ -362,20 +429,19 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             }
             let note = cmd.displayPath
             if !frontmost {
-                // Without a shortcut: make the window key through activation records (a background app has no key window,
-                // so responder-chain commands would go nowhere), press, and report whether something happened. A press
+                // Without a shortcut: the app takes its window for key (a background app has no key window, so
+                // responder-chain commands would go nowhere), then the press, and a report whether something happened. A press
                 // without a visible effect may still be on its way, so it is never repeated here.
                 if preference == .backgroundFirst, Background.isAvailable, enabledNow(), let target = window ?? Background.focusedWindowId(pid: pid) {
-                    let probe = await EffectProbe.start(pid: pid, window: target)
+                    guard DeliveryHints.effectEvidence else {
+                        // The caller judges the effect itself: the app only has to have taken the window for key first.
+                        await BackgroundFocus.shared.engage(pid: pid, window: target)
+                        try press()
+                        return done(.accessibility, note: note)
+                    }
+                    let probe = await Self.keyedProbe(pid: pid, window: target)
                     defer { probe.cancel() }
-                    let front = Apps.frontmost()
-                    let frontWindow = front.flatMap { Background.focusedWindowId(pid: $0.pid) }
-                    Background.activate(target: pid, targetWindow: target, front: front?.pid, frontWindow: frontWindow)
-                    // The activation records are queued events; an accessibility press would overtake them.
-                    _ = await Self.waitFocusedWindow(pid: pid, window: target, timeoutMs: 150)
-                    let pressed = Result { try press() }
-                    Background.restoreIfUnchanged(target: pid, targetWindow: target, front: front?.pid, frontWindow: frontWindow)
-                    try pressed.get()
+                    try press()
                     let seen = await probe.observed(withinMs: 350)
                     var outcome = done(.accessibility, note: note + (seen ? "" : ": no effect seen yet in the background"))
                     outcome.receipt = seen ? .applied : .uncertain
@@ -405,11 +471,61 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 throw DesktopError.failed("menu command is disabled: \(cmd.displayPath) (its precondition is not met, e.g. nothing is selected)")
             }
             return done(frontmost ? .accessibility : .foreground, note: note + " (revalidated by opening the menu)")
-        case .click, .drag, .hover, .scroll:
+        case .click, .drag, .draw, .hover, .scroll:
             return try await pointer(action, app: app, preference: preference, window: window, start: start)
+        case .paste(let text):
+            if let focused = focusedSecureField(app), focused { throw DesktopError.refused("will not paste into a secure (password) field") }
+            if let window { try Self.requireFocus(in: window, app: app) }
+            try Self.refuseHiddenFocus(app: app, preference: preference)
+            try live()
+            let pid = app.pid
+            let saved = Pasteboard.save()
+            let loan = PasteLoan<Pasteboard.Loan>(lend: { try Pasteboard.lend($0, over: saved) }, settle: { Pasteboard.settle($0) },
+                                                  mark: { Self.pasteFocus(pid: pid) })
+            let outcome: ActionOutcome
+            do {
+                outcome = try await keyboardBatch(app: app, preference: preference, window: window, start: start, text: true,
+                                                  Self.pasteBatch(text, loan: loan))
+            } catch {
+                loan.settle()
+                throw error
+            }
+            // The app reads the pasteboard when it handles the key: the earlier content goes back only after that.
+            var taken = false
+            if let mark = loan.mark {
+                if mark.before != nil {
+                    taken = await Self.pasteTaken(after: mark.before, inserted: text.utf16.count, read: { Self.pasteFocus(pid: pid) },
+                                                  timeoutMs: Self.pasteReceiptCeilingMs)
+                } else {
+                    // Nothing readable has the keyboard (a table cell, a canvas): the app's own reaction to the key is
+                    // the sign that it read the pasteboard, which it does before it changes anything.
+                    taken = await Self.pasteReaction(pid: pid, sawEffect: outcome.receipt == .applied)
+                }
+            }
+            loan.settle()
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
+            if taken { return ActionOutcome(mode: outcome.mode, durationMs: ms, note: outcome.note, receipt: .applied) }
+            // Text that read the same all along shows the paste did not land there: no success is claimed for it.
+            if loan.mark?.before != nil {
+                throw DesktopError.failed("the paste key was sent, but the text with keyboard focus in \(app.name) still read as before "
+                                          + "\(Self.pasteReceiptCeilingMs / 1000) s later (the keys may have reached another window); "
+                                          + "the earlier clipboard content was put back")
+            }
+            let unseen = "the paste key was sent, but \(app.name)'s focused text showed no sign of it yet; "
+                + "the earlier clipboard content was put back"
+            return ActionOutcome(mode: outcome.mode, durationMs: ms, note: [outcome.note, unseen].compactMap { $0 }.joined(separator: "; "),
+                                 receipt: .uncertain)
         case .key(let combo), .keyDown(let combo), .keyUp(let combo):
             if let window { try Self.requireFocus(in: window, app: app) }
-            if case .key = action, combo.modifiers == [.command], combo.key.lowercased() == "a", selectAllInFocusedField(app) {
+            // A shortcut is the app's command wherever focus is; a plain key edits or moves in the focused element. A release
+            // always goes out.
+            var release = false
+            if case .keyUp = action { release = true }
+            if !release, !combo.modifiers.contains(.command) {
+                try Self.refuseHiddenFocus(app: app, preference: preference)
+            }
+            if case .key = action, combo.modifiers == [.command], combo.key.lowercased() == "a",
+               Self.selectAll(in: AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute)) {
                 // Select-all inside a text input goes through accessibility, so a following accessibility insert replaces the
                 // text instead of racing a keystroke that has not been handled yet.
                 return done(.accessibility, note: "selected the focused field's text")
@@ -426,9 +542,14 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             if let focused = focusedSecureField(app), focused { throw DesktopError.refused("will not type into a secure (password) field") }
             // Text goes to the focused element, also through accessibility: it must sit in the observed window.
             if let window { try Self.requireFocus(in: window, app: app) }
-            if Toolkit.of(pid: app.pid) == .appKit {
+            try Self.refuseHiddenFocus(app: app, preference: preference)
+            // A tab, or a line break outside a multi-line text, is a key a person presses to move on (the next cell, the
+            // next field, commit): such text is typed, never written into the field as characters.
+            let focusedRoleNow = AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute).flatMap { AX.string($0, kAXRoleAttribute) }
+            let navigates = text.contains("\t") || (text.contains(where: \.isNewline) && focusedRoleNow != "AXTextArea")
+            if Toolkit.of(pid: app.pid) == .appKit, !navigates {
                 try live()
-                switch insertViaAccessibility(text, app: app) {
+                switch try Self.insert(text, into: AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute)) {
                 case .applied: return done(.accessibility, honored: true, note: "inserted at the caret through accessibility")
                 case .mismatch(let shown):
                     // Something was written, but not the requested text: typing on top would duplicate it.
@@ -436,29 +557,75 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 case .unavailable: break
                 }
             }
-            // Text inputs take a burst of characters per key event; custom views (keypads, canvases, games) read only
+            // Text inputs take a burst of characters per key event; custom views (keypads, document views, games) read only
             // the first character of each event, so they get one character per event.
-            let focusedRole = AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute).flatMap { AX.string($0, kAXRoleAttribute) }
+            let focusedEl = AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute)
+            let focusedRole = focusedEl.flatMap { AX.string($0, kAXRoleAttribute) }
             let burst = focusedRole.map { ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea", "AXIncrementor"].contains($0) } ?? false
-            return try await keyboard(app: app, preference: preference, window: window, start: start) { poster, target in
-                try poster.type(text, target: target, perEvent: burst ? 20 : 1)
+            // The keys go to the app's key window, which a toolkit can keep elsewhere while accessibility names this field
+            // focused (Qt after one of its shortcuts took the keyboard): a field that can be read is read before and after,
+            // and typing that left it as it was is reported, not trusted. Its first character goes alone and must arrive
+            // before the rest is sent, so text aimed at the wrong window costs one stray key, not a line of shortcuts.
+            let before = burst ? focusedEl.flatMap(Self.textReading) : nil
+            var outcome: ActionOutcome?
+            for (part, units) in Self.typingParts(text, probing: before?.element != nil) {
+                let reading = before?.element.flatMap(Self.textReading)
+                let sent = try await keyboard(app: app, preference: preference, window: window, start: start, text: true) { poster, target in
+                    try poster.type(part, target: target, perEvent: burst ? 20 : 1)
+                }
+                outcome = outcome.map { o in var o = o; o.durationMs = sent.durationMs; return o } ?? sent
+                guard let reading, units > 0 else { continue }
+                switch await Self.typedTaken(after: reading, inserted: units, read: { reading.element.flatMap(Self.textReading) },
+                                             timeoutMs: Self.typeReceiptMs) {
+                case true?: outcome?.receipt = .applied
+                case false?:
+                    let sentSoFar = part.count < text.count && outcome?.receipt != .applied ? "only its first character was sent" : "it was sent"
+                    throw DesktopError.failed("the \(focusedRole ?? "field") with keyboard focus still reads as before after typing \"\(text.prefix(60))\" "
+                                              + "(\(sentSoFar)): the keys did not reach it; they may have reached another window of \(app.name)")
+                case nil: break
+                }
             }
+            return outcome ?? done(.foreground)
         }
     }
 
-    /// Selects all text of the app's focused text field or area through accessibility.
-    private func selectAllInFocusedField(_ app: AppRef) -> Bool {
-        guard let el = AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute),
-              let role = AX.string(el, kAXRoleAttribute), ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(role),
-              AX.isSettable(el, kAXSelectedTextRangeAttribute) else { return false }
-        let length = (AX.string(el, kAXValueAttribute) ?? "").utf16.count
+    /// What writes into an element read and change through accessibility; replaced in tests.
+    struct ElementAccess: Sendable {
+        var isSecure: @Sendable (AXUIElement) -> Bool = { MacDesktop.isSecureField($0) }
+        var role: @Sendable (AXUIElement) -> String? = { AX.string($0, kAXRoleAttribute) }
+        var isSettable: @Sendable (AXUIElement, String) -> Bool = { AX.isSettable($0, $1) }
+        var string: @Sendable (AXUIElement, String) -> String? = { AX.string($0, $1) }
+        var selection: @Sendable (AXUIElement) -> NSRange? = { MacDesktop.selectedRange($0) }
+        var set: @Sendable (AXUIElement, String, CFTypeRef) -> AXError = { AX.set($0, $1, $2) }
+    }
+
+    /// Refuses when `el`, the element a write would reach, is a secure (password) field.
+    static func refuseSecure(_ el: AXUIElement, _ what: String, access: ElementAccess = ElementAccess()) throws {
+        if access.isSecure(el) { throw DesktopError.refused("will not \(what) a secure (password) field") }
+    }
+
+    /// Writes `value` as the element's value; `prepare` runs right before the write. Nil when the value cannot be set,
+    /// else whether it reads back as written.
+    static func writeValue(_ value: String, into el: AXUIElement, access: ElementAccess = ElementAccess(),
+                           prepare: () async throws -> Void) async throws -> Bool? {
+        try refuseSecure(el, "write into", access: access)
+        guard access.isSettable(el, kAXValueAttribute) else { return nil }
+        try await prepare()
+        _ = access.set(el, kAXValueAttribute, value as CFString)
+        return (access.string(el, kAXValueAttribute) ?? "") == value
+    }
+
+    /// Selects all text of a text field or area through accessibility. A secure field is left to the key.
+    static func selectAll(in el: AXUIElement?, access: ElementAccess = ElementAccess()) -> Bool {
+        guard let el, !access.isSecure(el),
+              let role = access.role(el), ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(role),
+              access.isSettable(el, kAXSelectedTextRangeAttribute) else { return false }
+        let length = (access.string(el, kAXValueAttribute) ?? "").utf16.count
         var range = CFRange(location: 0, length: length)
         guard let value = AXValueCreate(.cfRange, &range) else { return false }
-        AX.set(el, kAXSelectedTextRangeAttribute, value)
+        _ = access.set(el, kAXSelectedTextRangeAttribute, value)
         // Some fields accept the write and ignore it: only a read-back of the whole range counts.
-        var back = CFRange()
-        guard let raw = AX.attribute(el, kAXSelectedTextRangeAttribute), CFGetTypeID(raw) == AXValueGetTypeID(),
-              AXValueGetValue(raw as! AXValue, .cfRange, &back) else { return false }
+        guard let back = access.selection(el) else { return false }
         return back.location == 0 && back.length == length
     }
 
@@ -466,17 +633,26 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                          start: DispatchTime) async throws -> ActionOutcome {
         func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6 }
         let points = Self.points(of: action)
-        let background = preference == .backgroundFirst && !Apps.isFrontmost(app.pid) && Background.isAvailable
-            && trait(app.pid, "pointer") != false
-        // A window on another Space (or minimized) takes no background input: the app is brought forward, as a person
+        let kind = Self.pointerKind(action)
+        let frontmost = Apps.isFrontmost(app.pid)
+        // Addressed to the observed window, pointer input needs neither the cursor nor the front: the window may be
+        // covered, the person keeps their pointer, and a frontmost app is not interrupted either. A hover is the
+        // exception: what it reveals follows the real cursor.
+        let addressed = preference == .backgroundFirst && Background.canAddressWindows && kind != "hover" && backgroundWorks(app.pid, kind)
+        // A window on another Space (or minimized) takes no such input: the app is brought forward, as a person
         // would switch to it, and gets real input once the window shows.
-        if background, let observed = window ?? Background.focusedWindowId(pid: app.pid), Background.window(observed)?.onScreen == true {
+        if addressed, let observed = window ?? Background.focusedWindowId(pid: app.pid), Background.window(observed)?.onScreen == true {
             let sheet = Background.sheet(of: observed, pid: app.pid)
             let target = sheet.flatMap { s in s.frame.map { f in !points.isEmpty && points.allSatisfy(f.contains) } == true ? s.id : nil } ?? observed
-            let seen = try await inBackground(app, window: target, around: points) { poster in
+            // A click acts on the key window of an active app (a first click on an inactive window is often only taken as
+            // activation), so the app takes the window for key. A stroke goes to the window as it is: a canvas that
+            // gains focus by the stroke's own press would take that press for the focus alone.
+            let makeKey = !frontmost && kind != "draw"
+            let seen = try await inBackground(app, window: target, around: Self.sample(points), activate: makeKey) { poster, _ in
                 try Self.deliver(action, poster: poster, target: .process(app.pid), windowId: target)
             }
-            setTrait(app.pid, "pointer", seen)
+            guard let seen else { return ActionOutcome(mode: .background, durationMs: elapsed()) }
+            noteBackground(app.pid, kind, seen: seen)
             return ActionOutcome(mode: .background, durationMs: elapsed(), note: seen ? nil : "no effect of the background pointer input seen yet",
                                  receipt: seen ? .applied : .uncertain)
         }
@@ -490,29 +666,169 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         return ActionOutcome(mode: .foreground, durationMs: elapsed())
     }
 
-    /// Sends one batch to a background app's window through activation records, then restores the user's app (unless
-    /// they switched apps meanwhile). Returns whether an effect showed within the probe interval.
-    private func inBackground(_ app: AppRef, window target: CGWindowID, around points: [ScreenPoint] = [],
-                              _ body: @escaping @Sendable (EventPoster) throws -> Void) async throws -> Bool {
+    static func pointerKind(_ action: PrimitiveAction) -> String {
+        switch action {
+        case .draw: return "draw"
+        case .drag: return "drag"
+        case .hover: return "hover"
+        case .scroll: return "scroll"
+        default: return "click"
+        }
+    }
+
+    /// The points that say where an effect must show: all of a click, a spread of a long stroke.
+    static func sample(_ points: [ScreenPoint]) -> [ScreenPoint] {
+        guard points.count > 64 else { return points }
+        let xs = points.map(\.x), ys = points.map(\.y)
+        return [ScreenPoint(x: xs.min()!, y: ys.min()!), ScreenPoint(x: xs.max()!, y: ys.max()!)]
+    }
+
+    /// The longest a paste keeps the text on the pasteboard while it waits for the app to show it handled the key. The
+    /// wait also ends when the operation loses its permission (its deadline). Without a sign by then the key was still
+    /// sent: the outcome is uncertain, never an error.
+    static let pasteReceiptCeilingMs = 3_000
+    /// How long a paste into something without readable text waits for the app to report anything.
+    static let pasteReactionMs = 600
+
+    /// Whether the app reacted to the paste key: the effect its delivery already saw, or a report from the app within
+    /// `pasteReactionMs`. A short margin follows either, for an app that reports before it has finished reading.
+    static func pasteReaction(pid: pid_t, sawEffect: Bool) async -> Bool {
+        var reacted = sawEffect
+        if !reacted {
+            let stream = AXEventCenter.shared.stream(pid: pid)
+            reacted = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { for await _ in stream { return true }; return false }
+                group.addTask { try? await Task.sleep(nanoseconds: UInt64(pasteReactionMs) * 1_000_000); return false }
+                let first = await group.next() ?? false
+                group.cancelAll()
+                return first
+            }
+        }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        return reacted
+    }
+
+    /// A batch that is handed the destination check, to run it again right before its key.
+    typealias CheckedBatch = @Sendable (EventPoster, EventPoster.Target, _ recheck: @Sendable () throws -> Void) throws -> Void
+
+    /// The paste key batch: the pasteboard is lent only here, after the destination checks that run right before it,
+    /// so it holds the text neither while the engine waits for the person to pause nor when the checks refuse. Reading
+    /// the focused text and lending take time, so the destination is checked again after them, right before the key.
+    static func pasteBatch<L>(_ text: String, loan: PasteLoan<L>) -> CheckedBatch {
+        { poster, target, recheck in
+            try loan.lend(text)
+            try recheck()
+            try poster.key(KeyCombo(key: "v", modifiers: [.command]), target: target)
+        }
+    }
+
+    /// The app's focused element with the caret, selection and length of its text, or nil when it shows none of them.
+    static func pasteFocus(pid: pid_t) -> PasteFocus? {
+        guard let el = AX.element(AX.app(pid), kAXFocusedUIElementAttribute) else { return nil }
+        return textReading(of: el)
+    }
+
+    /// The caret, selection and length of one element's text, or nil when it shows none of them (or is gone).
+    static func textReading(of el: AXUIElement) -> PasteFocus? {
+        let range = selectedRange(el)
+        let count = AX.number(AX.attribute(el, kAXNumberOfCharactersAttribute)).map { Int($0) }
+        guard range != nil || count != nil else { return nil }
+        return PasteFocus(location: range?.location, length: range?.length, characters: count, element: el)
+    }
+
+    /// How typing is sent: the first character alone when the field can be read back (`probing`), then the rest; each
+    /// part with the UTF-16 units it inserts (tabs and line breaks are keys that insert nothing countable).
+    static func typingParts(_ text: String, probing: Bool) -> [(String, Int)] {
+        func units(_ s: Substring) -> Int { s.filter { $0 != "\t" && !$0.isNewline }.utf16.count }
+        guard probing, let first = text.first, first != "\t", !first.isNewline, text.count > 1 else { return [(text, units(text[...]))] }
+        let rest = text.dropFirst()
+        return [(String(first), units(text.prefix(1))), (String(rest), units(rest))]
+    }
+
+    /// How long typed text may take to show in the field it was typed into before the typing counts as not delivered.
+    static let typeReceiptMs = 1_500
+
+    /// Whether the field read as `before` shows the typed text: true once it does, false when it still reads as before at
+    /// `timeoutMs`, nil when it can no longer be read (it closed with its dialog, or another element replaced it).
+    static func typedTaken(after before: PasteFocus, inserted: Int, read: @Sendable () -> PasteFocus?, timeoutMs: Int,
+                           revoked: @Sendable () -> Bool = { OperationContext.current?.signal.isRevoked == true }) async -> Bool? {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, timeoutMs)) * 1_000_000
+        while DispatchTime.now().uptimeNanoseconds < deadline, !revoked(), !Task.isCancelled {
+            guard let now = read() else { return nil }
+            if now.showsPaste(after: before, inserted: inserted) { return true }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        guard let now = read() else { return nil }
+        return now.showsPaste(after: before, inserted: inserted) ? true : (revoked() || Task.isCancelled ? nil : false)
+    }
+
+    /// Waits for evidence that the app handled the paste key, and so has read the pasteboard: its focused text reads as
+    /// the text pasted into what was read just before the key (see `PasteFocus.showsPaste`; each read is answered by the
+    /// app's main thread). App-wide notifications are no evidence: they come from any element, also from earlier input.
+    /// False once `timeoutMs` passes or `revoked` holds first; with nothing readable before the key that is the answer.
+    static func pasteTaken(after before: PasteFocus?, inserted: Int, read: @Sendable () -> PasteFocus?, timeoutMs: Int,
+                           revoked: @Sendable () -> Bool = { OperationContext.current?.signal.isRevoked == true }) async -> Bool {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, timeoutMs)) * 1_000_000
+        while DispatchTime.now().uptimeNanoseconds < deadline, !revoked(), !Task.isCancelled {
+            if let before, let now = read(), now.showsPaste(after: before, inserted: inserted) { return true }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        return false
+    }
+
+    /// Sends one batch to a background app's window, which the app takes for key from here until the run settles (see
+    /// `BackgroundFocus`); the person's own app is not touched. `text` marks a batch that carries text (typing, a paste).
+    /// Returns whether an effect showed within the probe interval.
+    private func inBackground(_ app: AppRef, window target: CGWindowID, around points: [ScreenPoint] = [], activate: Bool = true,
+                              text: Bool = false,
+                              _ body: @escaping @Sendable (EventPoster, _ recheck: @escaping @Sendable () throws -> Void) throws -> Void) async throws -> Bool? {
         guard Background.window(target)?.onScreen == true else {
             throw DesktopError.destinationChanged("the observed window of \(app.name) is no longer on screen")
         }
-        let probe = await EffectProbe.start(pid: app.pid, window: target, around: points)
+        let front = activate ? NSWorkspaceFront.pid() : nil
+        let check: @Sendable () throws -> Void = {
+            try Self.validateBackground(app: app, window: target, front: front, activated: activate, text: text)
+        }
+        // The caller judges the effect itself: the input goes out without a probe, queued behind the records that make
+        // the window key. Nil: nothing is known about the effect here.
+        guard DeliveryHints.effectEvidence else {
+            if activate { await BackgroundFocus.shared.engage(pid: app.pid, window: target, wait: false) }
+            try await EventPoster.shared.run(validate: check) { try body($0, check) }
+            return nil
+        }
+        let probe = activate ? await Self.keyedProbe(pid: app.pid, window: target, around: points)
+            : await EffectProbe.start(pid: app.pid, window: target, around: points)
         defer { probe.cancel() }
-        let front = Apps.frontmost()
-        let frontWindow = front.flatMap { Background.focusedWindowId(pid: $0.pid) }
-        Background.activate(target: app.pid, targetWindow: target, front: front?.pid, frontWindow: frontWindow)
-        var failure: Error?
-        do {
-            try await EventPoster.shared.run(validate: {
-                guard Background.window(target)?.onScreen == true else {
-                    throw DesktopError.destinationChanged("the observed window of \(app.name) closed before the input was sent")
-                }
-            }, body)
-        } catch { failure = error }
-        Background.restoreIfUnchanged(target: app.pid, targetWindow: target, front: front?.pid, frontWindow: frontWindow)
-        if let failure { throw failure }
+        try await EventPoster.shared.run(validate: check) { try body($0, check) }
         return await probe.observed(withinMs: 350)
+    }
+
+    /// The probe that judges input to a background window the app is to take for key, started once the window shows
+    /// its key look (see `BackgroundFocus.engage(pid:window:baseline:quiet:)`).
+    private static func keyedProbe(pid: pid_t, window: CGWindowID, around points: [ScreenPoint] = []) async -> EffectProbe {
+        let start = { await EffectProbe.start(pid: pid, window: window, around: points) }
+        return await BackgroundFocus.shared.engage(pid: pid, window: window, baseline: start, quiet: { ms in
+            let probe = await start()
+            defer { probe.cancel() }
+            return !(await probe.observed(withinMs: ms))
+        })
+    }
+
+    /// Background input goes to the app's process, which hands it to its key window. That window must still be on
+    /// screen; when the app was made to take it for key, the person must not have switched apps since (what was
+    /// arranged would no longer describe the screen, and the input would reach whatever window is key now). Text never
+    /// goes to a secure field.
+    static func validateBackground(app: AppRef, window: CGWindowID, front: pid_t?, activated: Bool, text: Bool,
+                                   facts: WindowFacts = WindowFacts()) throws {
+        guard facts.onScreen(window) else {
+            throw DesktopError.destinationChanged("the observed window of \(app.name) closed before the input was sent")
+        }
+        if activated, facts.frontmostPid() != front {
+            throw DesktopError.destinationChanged("another app came to the front before the input was sent")
+        }
+        if text, let now = facts.focusedElement(app.pid), facts.isSecure(now) {
+            throw DesktopError.refused("will not send text to a secure (password) field")
+        }
     }
 
     /// The window-server facts destination checks read; replaced in tests.
@@ -521,11 +837,18 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         var focusedWindow: @Sendable (pid_t) -> CGWindowID? = { Background.focusedWindowId(pid: $0) }
         var owner: @Sendable (CGWindowID) -> pid_t? = { Background.window($0)?.pid }
         var topWindow: @Sendable (CGPoint) -> (id: CGWindowID, pid: pid_t)? = { p in Background.topWindow(at: p).map { ($0.id, $0.pid) } }
+        var onScreen: @Sendable (CGWindowID) -> Bool = { Background.window($0)?.onScreen == true }
+        var focusedElement: @Sendable (pid_t) -> AXUIElement? = { AX.element(AX.app($0), kAXFocusedUIElementAttribute) }
+        var isSecure: @Sendable (AXUIElement) -> Bool = { MacDesktop.isSecureField($0) }
     }
 
     /// The window under the first point must belong to the app (or to the process that owns its windows): a click must
-    /// not land in another app that moved in front.
+    /// not land in another app that moved in front. The observed window must be on screen: activation does not show a
+    /// minimized window or one on another Space of the app, and the input would reach the app's other windows.
     static func validatePointer(_ points: [ScreenPoint], app: AppRef, window: CGWindowID?, facts: WindowFacts = WindowFacts()) throws {
+        if let window, !facts.onScreen(window) {
+            throw DesktopError.destinationChanged("the observed window of \(app.name) is not on screen")
+        }
         guard let first = points.first, let top = facts.topWindow(CGPoint(x: first.x, y: first.y)) else { return }
         var owners: Set<pid_t> = [app.pid]
         for w in [window, facts.focusedWindow(app.pid)].compactMap({ $0 }) {
@@ -544,6 +867,34 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     /// The app's keyboard focus must be inside `window` (a focused element in another document would receive the input).
+    /// Keys sent to an app in the background reach the window it takes for key. When the window that holds keyboard
+    /// focus is not shown (a tool panel hidden while its app is inactive, a window on another Space), that is another
+    /// window, where letters and plain keys can be commands: text and plain keys are refused then, and nothing is sent.
+    /// Shortcuts (with Command) are the app's commands wherever focus is and are not checked here.
+    static func refuseHiddenFocus(app: AppRef, preference: DeliveryPreference) throws {
+        let appEl = AX.app(app.pid)
+        guard refusesKeys(preference: preference, background: Background.isAvailable && !Apps.isFrontmost(app.pid), focusWindowShown: {
+            guard let w = Background.keyboardWindow(appEl, among: AX.elements(appEl, kAXWindowsAttribute)), let id = AX.windowId(w) else { return nil }
+            // A window ordered out (a panel hidden with its inactive app) is not in the window server's list at all.
+            return Background.window(id)?.onScreen ?? (WindowServer.orderedIn(id) == false ? false : nil)
+        }) else { return }
+        let title = Background.keyboardWindow(appEl, among: AX.elements(appEl, kAXWindowsAttribute)).flatMap { AX.string($0, kAXTitleAttribute) }
+        throw DesktopError.destinationChanged(hiddenFocusReason(app: app.name, window: title))
+    }
+
+    /// Whether keys for an app delivered in the background would miss the window with keyboard focus: it is known and not
+    /// shown. Foreground delivery shows it first.
+    static func refusesKeys(preference: DeliveryPreference, background: Bool, focusWindowShown: () -> Bool?) -> Bool {
+        preference == .backgroundFirst && background && focusWindowShown() == false
+    }
+
+    static func hiddenFocusReason(app: String, window title: String?) -> String {
+        let window = title.flatMap { $0.isEmpty ? nil : "\"\($0)\"" } ?? "a window"
+        return "keyboard focus is in \(window), which is not shown while \(app) is in the background (a panel that hides while "
+            + "its app is inactive, or a window on another Space); the keys would reach another window, so nothing was sent. "
+            + "Bring \(app) to the front (activate), click the field, then type"
+    }
+
     static func requireFocus(in window: CGWindowID, app: AppRef) throws {
         let appEl = AX.app(app.pid)
         guard let el = AX.element(appEl, kAXFocusedUIElementAttribute) else { return }
@@ -553,20 +904,56 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         }
     }
 
-    /// Keystrokes reach the frontmost app's key window: both must still be the observed ones.
-    static func validateKeys(app: AppRef, window: CGWindowID?, facts: WindowFacts = WindowFacts()) throws {
+    /// What keys were aimed at when their action began.
+    struct KeyAim: @unchecked Sendable {
+        /// The app's focused element then.
+        var element: AXUIElement?
+        /// Whether the batch carries text (typing, a paste), which never goes to a secure field.
+        var text: Bool
+        /// Whether the focus must still be on `element`. Activating an app may move it legitimately.
+        var sameElement: Bool
+    }
+
+    /// The focus must stay on the element read when the action began only across a wait for the person: their input may
+    /// have moved it. Without that wait a change comes from rcu's own earlier input still being handled (a Tab, the click
+    /// that focuses a field), and after activating the app the focus may move legitimately.
+    static func keyAim(element: AXUIElement?, text: Bool, waited: Bool, activated: Bool) -> KeyAim {
+        KeyAim(element: element, text: text, sameElement: waited && !activated)
+    }
+
+    /// Keystrokes reach the frontmost app's key window: both must still be the observed ones. After a wait for the person
+    /// to pause, the focused element must also still be the one aimed at, and text never goes to a secure field.
+    static func validateKeys(app: AppRef, window: CGWindowID?, aim: KeyAim? = nil, facts: WindowFacts = WindowFacts()) throws {
         guard facts.frontmostPid() == app.pid else {
             throw DesktopError.destinationChanged("\(app.name) is no longer the frontmost app")
         }
         if let window, let focused = facts.focusedWindow(app.pid), focused != window {
             throw DesktopError.destinationChanged("keyboard focus moved to another window of \(app.name)")
         }
+        guard let aim else { return }
+        let now = facts.focusedElement(app.pid)
+        if aim.sameElement, let was = aim.element, let now, !CFEqual(was, now) {
+            throw DesktopError.destinationChanged("keyboard focus moved to another element of \(app.name) before the keys were sent")
+        }
+        if aim.text, let now, facts.isSecure(now) {
+            throw DesktopError.refused("will not send text to a secure (password) field")
+        }
+    }
+
+    static func isSecureField(_ el: AXUIElement) -> Bool {
+        isSecure(role: AX.string(el, kAXRoleAttribute), subrole: AX.string(el, kAXSubroleAttribute))
+    }
+
+    /// AppKit's secure field is a text field by role and tells itself apart by its subrole; other toolkits use the role.
+    static func isSecure(role: String?, subrole: String?) -> Bool {
+        subrole == "AXSecureTextField" || role == "AXSecureTextField"
     }
 
     static func points(of action: PrimitiveAction) -> [ScreenPoint] {
         switch action {
-        case .click(let p, _, _, _), .hover(let p, _), .scroll(let p, _, _): return [p]
+        case .click(let p, _, _, _), .hover(let p, _), .scroll(let p, _, _, _): return [p]
         case .drag(let pts, _, _, _): return pts
+        case .draw(let strokes, _, _): return strokes.flatMap(\.points)
         default: return []
         }
     }
@@ -577,40 +964,56 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             try poster.click(p, button: button, count: count, modifiers: Set(mods), target: target, windowId: windowId)
         case .drag(let points, let pacing, let button, let mods):
             try poster.drag(points, pacingMicros: pacing, button: button, modifiers: Set(mods), target: target, windowId: windowId)
+        case .draw(let strokes, let pacing, let mods):
+            try poster.draw(strokes, pacingMicros: pacing, modifiers: Set(mods), target: target, windowId: windowId)
         case .hover(let p, let dwell):
             try poster.move(p, target: target)
             if dwell > 0 { usleep(UInt32(dwell) * 1000) }
-        case .scroll(let p, let dx, let dy):
-            try poster.scroll(p, dx: dx, dy: dy, target: target)
+        case .scroll(let p, let dx, let dy, let mods):
+            try poster.scroll(p, dx: dx, dy: dy, modifiers: Set(mods), target: target)
         default:
             break
         }
     }
 
-    private func keyboard(app: AppRef, preference: DeliveryPreference, window: UInt32?, start: DispatchTime,
+    /// `text` marks a batch that carries text (typing, a paste).
+    private func keyboard(app: AppRef, preference: DeliveryPreference, window: UInt32?, start: DispatchTime, text: Bool = false,
                           _ body: @escaping @Sendable (EventPoster, EventPoster.Target) throws -> Void) async throws -> ActionOutcome {
+        try await keyboardBatch(app: app, preference: preference, window: window, start: start, text: text) { poster, target, _ in
+            try body(poster, target)
+        }
+    }
+
+    private func keyboardBatch(app: AppRef, preference: DeliveryPreference, window: UInt32?, start: DispatchTime, text: Bool,
+                               _ body: @escaping CheckedBatch) async throws -> ActionOutcome {
         func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6 }
+        let aimed = AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute)
         if Apps.isFrontmost(app.pid) {
-            try await yieldToUser()
+            let waited = try await yieldToUser()
             await ensureKeyWindow(app.pid)
-            try await EventPoster.shared.run(validate: { try Self.validateKeys(app: app, window: window) }) { try body($0, .hid) }
+            let aim = Self.keyAim(element: aimed, text: text, waited: waited, activated: false)
+            let check: @Sendable () throws -> Void = { try Self.validateKeys(app: app, window: window, aim: aim) }
+            try await EventPoster.shared.run(validate: check) { try body($0, .hid, check) }
             return ActionOutcome(mode: .foreground, durationMs: elapsed())
         }
-        if preference == .backgroundFirst, Background.isAvailable, trait(app.pid, "keys") != false,
+        if preference == .backgroundFirst, Background.isAvailable, backgroundWorks(app.pid, "keys"),
            let observed = window ?? Background.focusedWindowId(pid: app.pid), Background.window(observed)?.onScreen == true {
             // Made key in the background, the window itself would take the keys its sheet is meant to get.
             let target = Background.sheet(of: observed, pid: app.pid)?.id ?? observed
-            let seen = try await inBackground(app, window: target) { try body($0, .process(app.pid)) }
-            setTrait(app.pid, "keys", seen)
+            let seen = try await inBackground(app, window: target, text: text) { try body($0, .process(app.pid), $1) }
+            guard let seen else { return ActionOutcome(mode: .background, durationMs: elapsed()) }
+            noteBackground(app.pid, "keys", seen: seen)
             return ActionOutcome(mode: .background, durationMs: elapsed(), note: seen ? nil : "no effect of the background keystrokes seen yet",
                                  receipt: seen ? .applied : .uncertain)
         }
-        try await yieldToUser()
+        let waited = try await yieldToUser()
         try live()
         try await activateKeepingWindow(app.pid)
         await Self.waitOnScreen(window ?? Background.focusedWindowId(pid: app.pid))
         await ensureKeyWindow(app.pid)
-        try await EventPoster.shared.run(validate: { try Self.validateKeys(app: app, window: window) }) { try body($0, .hid) }
+        let aim = Self.keyAim(element: aimed, text: text, waited: waited, activated: true)
+        let check: @Sendable () throws -> Void = { try Self.validateKeys(app: app, window: window, aim: aim) }
+        try await EventPoster.shared.run(validate: check) { try body($0, .hid, check) }
         return ActionOutcome(mode: .foreground, durationMs: elapsed())
     }
 
@@ -621,65 +1024,6 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         for _ in 0..<(timeoutMs / 10) {
             if Background.window(window)?.onScreen == true { return }
             try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-    }
-
-    // MARK: Experiments
-
-    /// Diagnostic: presses a menu command in a background app via one delivery mode and logs each step.
-    public func experimentalMenu(_ path: [String], app: AppRef, mode: String, delayMs: Int) async throws -> [String] {
-        var log: [String] = []
-        let pid = app.pid
-        let appEl = AX.app(pid)
-        func state(_ label: String) {
-            let fw = AX.element(appEl, kAXFocusedWindowAttribute)
-            log.append("\(label): frontmost=\(Apps.isFrontmost(pid)) focusedWindow=\(fw.flatMap { AX.windowId($0) }.map(String.init) ?? "nil") main=\(fw.flatMap { AX.boolValue(AX.attribute($0, kAXMainAttribute)) }.map(String.init) ?? "-")")
-        }
-        guard let (cmd, el) = MenuIndexer.find(path, in: menuIndex(pid: pid, refresh: true)) else { throw DesktopError.failed("menu not found") }
-        log.append("item enabled (indexed)=\(cmd.enabled) now=\(AX.boolValue(AX.attribute(el, kAXEnabledAttribute)).map(String.init) ?? "nil")")
-        state("before")
-        let window = Background.focusedWindowId(pid: pid)
-        let front = Apps.frontmost()
-        let frontWindow = front.flatMap { Background.focusedWindowId(pid: $0.pid) }
-        switch mode {
-        case "bg":
-            guard let window else { throw DesktopError.failed("no window") }
-            Background.activate(target: pid, targetWindow: window, front: front?.pid, frontWindow: frontWindow)
-        case "fg":
-            try await Apps.activate(pid)
-        case "open":
-            try await Apps.activate(pid)
-            let t = DispatchTime.now()
-            let ok = try await Self.pressThroughOpenMenu(path, pid: pid)
-            log.append("pressed through open menu: \(ok) in \(Double(DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds) / 1e6) ms")
-            state("after")
-            return log
-        default: break
-        }
-        state("after activation")
-        if delayMs > 0 { try await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000) }
-        state("after \(delayMs) ms")
-        log.append("item enabled now=\(AX.boolValue(AX.attribute(el, kAXEnabledAttribute)).map(String.init) ?? "nil")")
-        log.append("press -> \(AX.perform(el, kAXPressAction).rawValue)")
-        if mode == "bg", let window { Background.restore(target: pid, targetWindow: window, front: front?.pid, frontWindow: frontWindow) }
-        state("after press")
-        return log
-    }
-
-    public static var refreshPacingMicros: Int { EventPoster.refreshPacingMicros }
-
-    /// Delivery experiment: drag through `points` via a specific event path while the app is frontmost.
-    public func experimentalDrag(_ points: [ScreenPoint], pacingMicros: Int, path: String, app: AppRef) async throws {
-        try await Apps.activate(app.pid)
-        let target: EventPoster.Target
-        switch path {
-        case "session": target = .session
-        case "pid": target = .process(app.pid)
-        case "cgpid": target = .process(app.pid)
-        default: target = .hid
-        }
-        try await EventPoster.shared.run(signal: nil) { poster in
-            try poster.drag(points, pacingMicros: pacingMicros, button: .left, modifiers: [], target: target, windowId: nil)
         }
     }
 
@@ -700,17 +1044,18 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         case unavailable
     }
 
-    /// Inserts text at the caret of the focused AppKit text element (exact: no autocorrect, works in the background).
-    private func insertViaAccessibility(_ text: String, app: AppRef) -> Insertion {
-        guard let el = AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute),
-              let role = AX.string(el, kAXRoleAttribute),
-              ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role),
-              AX.isSettable(el, kAXSelectedTextAttribute) else { return .unavailable }
-        let before = AX.string(el, kAXValueAttribute) ?? ""
-        let selection = Self.selectedRange(el)
-        guard AX.set(el, kAXSelectedTextAttribute, text as CFString) == .success else { return .unavailable }
-        let after = AX.string(el, kAXValueAttribute) ?? ""
-        return Self.insertionResult(before: before, selection: selection, inserted: text, after: after)
+    /// Inserts text at the caret of an AppKit text element, the app's focused one (exact: no autocorrect, works in the
+    /// background).
+    static func insert(_ text: String, into el: AXUIElement?, access: ElementAccess = ElementAccess()) throws -> Insertion {
+        guard let el else { return .unavailable }
+        try refuseSecure(el, "insert text into", access: access)
+        guard let role = access.role(el), ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role),
+              access.isSettable(el, kAXSelectedTextAttribute) else { return .unavailable }
+        let before = access.string(el, kAXValueAttribute) ?? ""
+        let selection = access.selection(el)
+        guard access.set(el, kAXSelectedTextAttribute, text as CFString) == .success else { return .unavailable }
+        let after = access.string(el, kAXValueAttribute) ?? ""
+        return insertionResult(before: before, selection: selection, inserted: text, after: after)
     }
 
     static func selectedRange(_ el: AXUIElement) -> NSRange? {
@@ -769,11 +1114,9 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         let main = AX.element(appEl, kAXMainWindowAttribute)
         lock.withLock { focusWatch[pid]?.changed = false }
         if let main, CFEqual(main, focused) { return }
-        // A floating panel (an inspector, the Colors or Fonts panel) takes keys without being the main window, and it hides
-        // while its app is inactive: the re-activation detour would hide it and send the keys elsewhere.
-        if let sub = AX.string(focused, kAXSubroleAttribute), sub == "AXFloatingWindow" || sub == "AXSystemFloatingWindow" { return }
+        if Self.isPanel(subrole: AX.string(focused, kAXSubroleAttribute), level: Background.window(fid)?.layer) { return }
         // Only when the element that should receive the keys lives in that other window: re-activating the app while
-        // an in-place editor in the main window has focus would close the editor and send the keys to the canvas.
+        // an in-place editor in the main window has focus would close the editor and send the keys to the document.
         if let element = AX.element(appEl, kAXFocusedUIElementAttribute), let window = AX.element(element, kAXWindowAttribute),
            let main, CFEqual(window, main) { return }
         if let element = AX.element(appEl, kAXFocusedUIElementAttribute), AX.element(element, kAXWindowAttribute) == nil { return }
@@ -786,11 +1129,22 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         lock.withLock { focusWatch[pid]?.changed = false }
     }
 
-    /// Holds foreground input back until the person at the Mac has paused using the mouse and keyboard.
-    func yieldToUser() async throws {
-        guard await UserPresence.waitUntilIdle() else {
+    /// A floating panel (an inspector, the Colors or Fonts panel) takes keys without being the main window, and it hides
+    /// while its app is inactive: the re-activation detour would hide it and send the keys elsewhere. Qt names its tool
+    /// panels AXUnknown, so the window server's level (above the normal 0) tells them apart too.
+    static func isPanel(subrole: String?, level: Int?) -> Bool {
+        subrole == "AXFloatingWindow" || subrole == "AXSystemFloatingWindow" || (level ?? 0) != 0
+    }
+
+    /// Holds foreground input back until the person at the Mac has paused using the mouse and keyboard. Returns whether
+    /// that took any waiting (they were using it when the input was due).
+    @discardableResult
+    func yieldToUser() async throws -> Bool {
+        let (idle, waited) = await UserPresence.idleWait()
+        guard idle else {
             throw DesktopError.userBusy("the mouse or keyboard stayed in use for \(Int(UserPresence.maxWait)) s, so no foreground input was sent")
         }
+        return waited
     }
 
     static func waitFocusedWindow(pid: pid_t, window: CGWindowID?, timeoutMs: Double) async -> Bool {
@@ -819,9 +1173,9 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     static func pressThroughOpenMenu<D: MenuDriver>(_ path: [String], driver: D) async throws -> Bool {
         guard var container = driver.menuBar() else { throw DesktopError.failed("the app has no menu bar") }
         var openedMenus: [D.Item] = []
-        func closeMenus() {
+        func closeMenus() async {
             if OperationContext.current?.signal.isRevoked == true { return }
-            driver.close(openedMenus)
+            await Self.close(openedMenus, driver: driver)
         }
         func live() throws {
             if let reason = OperationContext.current?.signal.revocationReason {
@@ -832,12 +1186,12 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             try live()
             let wanted = MenuIndexer.normalize(title)
             guard let item = driver.children(container).first(where: { MenuIndexer.normalize(driver.title($0) ?? "") == wanted }) else {
-                closeMenus()
+                await closeMenus()
                 throw DesktopError.failed("menu item not found: \(title)")
             }
             if i == path.count - 1 {
                 guard driver.isEnabled(item) else {
-                    closeMenus()
+                    await closeMenus()
                     return false
                 }
                 try live()
@@ -853,7 +1207,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
             guard let menu else {
-                closeMenus()
+                await closeMenus()
                 throw DesktopError.failed("menu \(title) did not open")
             }
             openedMenus.append(menu)
@@ -900,9 +1254,18 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             style.italic = style.italic && (traits.contains(.italic) || lower.contains("italic") || lower.contains("oblique"))
             style.underline = style.underline && flag("AXUnderline")
             style.strikethrough = style.strikethrough && flag("AXStrikethrough")
+            // AppKit reports the paragraph alignment with the classic constants, whatever the processor.
+            let alignment = ((attrs[NSAttributedString.Key("AXATextAlignmentValue")] ?? attrs[NSAttributedString.Key("AXTextAlignment")]) as? NSNumber)
+                .flatMap { [0: TextStyle.Alignment.left, 1: .right, 2: .center, 3: .justified][$0.intValue] }
             if runs == 0 {
                 style.fontName = name
                 style.size = size
+                style.alignment = alignment
+            } else {
+                // What differs between runs is no property of the whole text.
+                if style.fontName != name { style.fontName = nil }
+                if style.size != size { style.size = nil }
+                if style.alignment != alignment { style.alignment = nil }
             }
             runs += 1
         }
@@ -910,8 +1273,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     private func focusedSecureField(_ app: AppRef) -> Bool? {
-        guard let el = AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute) else { return nil }
-        return AX.string(el, kAXSubroleAttribute) == "AXSecureTextField" || AX.string(el, kAXRoleAttribute) == "AXSecureTextField"
+        AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute).map(Self.isSecureField)
     }
 
     private func ensureAccessibility() throws {
@@ -933,8 +1295,42 @@ protocol MenuDriver {
     func press(_ item: Item)
     /// The item's submenu once it is open and laid out.
     func openedMenu(of item: Item) -> Item?
-    /// Closes opened menus, innermost last in `menus`.
-    func close(_ menus: [Item])
+    /// Asks an open menu to close (the accessibility cancel).
+    func cancel(_ menu: Item)
+    /// Whether a menu that was opened is still open and laid out.
+    func isOpen(_ menu: Item) -> Bool
+    /// Presses Escape once for the app; false when the key cannot reach it (it is not frontmost).
+    func escape() -> Bool
+}
+
+extension MacDesktop {
+    /// Closes opened menus, innermost last in `menus`: the accessibility cancel first, then, once the menus had a moment
+    /// (bounded) to close, Escape while some stay open. One Escape may end the whole menu tracking session, so each press
+    /// is followed by the same bounded look at what is still open: an Escape after the menus closed would reach the key
+    /// window instead and dismiss a sheet or discard an edit there.
+    static func close<D: MenuDriver>(_ menus: [D.Item], driver: D) async {
+        guard !menus.isEmpty else { return }
+        for m in menus.reversed() { driver.cancel(m) }
+        var open = await stillOpen(menus, driver: driver)
+        while !open.isEmpty {
+            if OperationContext.current?.signal.isRevoked == true { return }
+            guard driver.escape() else { return }
+            let left = await stillOpen(open, driver: driver)
+            // An Escape that closed nothing gives no reason to expect the next one to.
+            guard left.count < open.count else { return }
+            open = left
+        }
+    }
+
+    /// The menus that still report open after a bounded wait for them to close.
+    private static func stillOpen<D: MenuDriver>(_ menus: [D.Item], driver: D) async -> [D.Item] {
+        var open = menus.filter(driver.isOpen)
+        for _ in 0..<40 where !open.isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+            open = open.filter(driver.isOpen)
+        }
+        return open
+    }
 }
 
 struct AXMenuDriver: MenuDriver {
@@ -949,14 +1345,17 @@ struct AXMenuDriver: MenuDriver {
               !AX.elements(m, kAXChildrenAttribute).isEmpty, AX.frame(m).map({ $0.width > 0 }) ?? false else { return nil }
         return m
     }
-    /// The accessibility cancel, then Escape presses to make certain (only while the app is frontmost).
-    func close(_ menus: [AXUIElement]) {
-        for m in menus.reversed() { AX.perform(m, kAXCancelAction) }
-        guard !menus.isEmpty, Apps.isFrontmost(pid) else { return }
+    func cancel(_ menu: AXUIElement) { AX.perform(menu, kAXCancelAction) }
+    func isOpen(_ menu: AXUIElement) -> Bool {
+        !AX.elements(menu, kAXChildrenAttribute).isEmpty && (AX.frame(menu).map { $0.width > 0 } ?? false)
+    }
+    func escape() -> Bool {
+        guard Apps.isFrontmost(pid) else { return false }
         let src = CGEventSource(stateID: .privateState)
-        for _ in menus {
-            for down in [true, false] { CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: down)?.post(tap: .cghidEventTap) }
-            usleep(20_000)
-        }
+        UserPresence.noteOwnInput()
+        UserPresence.noteOwnKeyDown()
+        for down in [true, false] { CGEvent(keyboardEventSource: src, virtualKey: KeyMap.named["escape"]!, keyDown: down)?.post(tap: .cghidEventTap) }
+        usleep(20_000)
+        return true
     }
 }

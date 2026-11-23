@@ -42,11 +42,16 @@ public final class StdioTransport: MessageTransport, @unchecked Sendable {
     public func send(_ data: Data) {
         var message = data
         message.append(0x0A)
-        writeLock.withLock { output.write(message) }
+        // A host that has gone away closes the pipe: the message is dropped, the server shuts down when stdin ends.
+        writeLock.withLock { try? output.write(contentsOf: message) }
     }
 }
 
-/// Writes a diagnostic line to stderr (never stdout, which belongs to the protocol).
-public func serverLog(_ message: String) {
-    FileHandle.standardError.write(Data("[rcu mcp] \(message)\n".utf8))
+/// Writes a line of diagnostics or progress to stderr (never stdout, which belongs to the protocol). A stream whose
+/// reader has gone away drops the line: with SIGPIPE ignored that write fails, and the write that cannot throw would
+/// end the process in the middle of a run.
+public func diagnosticLine(_ line: String, to handle: FileHandle = .standardError) {
+    try? handle.write(contentsOf: Data((line + "\n").utf8))
 }
+
+public func serverLog(_ message: String) { diagnosticLine("[rcu mcp] \(message)") }

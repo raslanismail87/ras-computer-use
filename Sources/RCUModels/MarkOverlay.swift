@@ -5,8 +5,8 @@ import ImageIO
 import RCUCore
 import UniformTypeIdentifiers
 
-/// Set-of-Mark grounding: Luna cannot output coordinates, so candidate regions are numbered on the screenshot and Luna
-/// answers a choice over the numbers.
+/// Set-of-Mark grounding: the judge cannot output coordinates, so candidate regions are numbered on the screenshot and
+/// the judge answers a choice over the numbers.
 public enum MarkOverlay {
     public struct Grounding: Sendable {
         public var rect: ScreenRect
@@ -172,8 +172,10 @@ public enum MarkOverlay {
 
     /// Asks the judge which candidate matches `description`: a marked overview for context plus one cropped tile per
     /// candidate, each preceded by its number (more reliable than reading small tags on a full screenshot).
+    /// `refine` splits a chosen box that may hold several parts into quarters (see `refine`); a failed refinement
+    /// keeps the whole box.
     public static func ground(_ description: String, image: CapturedImage, candidates: [ScreenRect], crop: ScreenRect? = nil,
-                              judge: Judge, sessionId: String) async throws -> Grounding? {
+                              refine: Bool = true, judge: Judge, sessionId: String) async throws -> Grounding? {
         guard !candidates.isEmpty, let marked = render(image, marks: candidates, crop: crop) else { return nil }
         var options: [String: String] = ["none": "none of the candidates"]
         var state: [JudgeItem] = [.text("Overview: the app window with numbered red boxes around candidate controls."), .jpeg(marked),
@@ -191,7 +193,15 @@ public enum MarkOverlay {
         guard case .choice(let c, let probs, _) = verdict.answers["mark"], let n = Int(c), n >= 1, n <= candidates.count,
               let p = probs[c], p.isFinite, p > 0, p <= 1 else { return nil }
         var g = Grounding(rect: candidates[n - 1], mark: n, probability: p, candidates: candidates.count, usage: verdict.usage)
-        if let fine = try await refine(description, image: image, box: g.rect, judge: judge, sessionId: sessionId) {
+        guard refine else { return g }
+        let fine: (rect: ScreenRect, usage: ModelUsage)?
+        do {
+            fine = try await Self.refine(description, image: image, box: g.rect, judge: judge, sessionId: sessionId)
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw error }
+            fine = nil
+        }
+        if let fine {
             g.rect = fine.rect
             g.usage.latencyMs += fine.usage.latencyMs
             g.usage.inputTokens += fine.usage.inputTokens
@@ -200,17 +210,7 @@ public enum MarkOverlay {
         return g
     }
 
-    /// The quarter (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right) named in a description, if any.
-    static func statedQuarter(_ description: String) -> Int? {
-        let d = description.lowercased()
-        let table: [(String, Int)] = [("upper-left", 0), ("upper left", 0), ("top-left", 0), ("top left", 0),
-                                      ("upper-right", 1), ("upper right", 1), ("top-right", 1), ("top right", 1),
-                                      ("lower-left", 2), ("lower left", 2), ("bottom-left", 2), ("bottom left", 2),
-                                      ("lower-right", 3), ("lower right", 3), ("bottom-right", 3), ("bottom right", 3)]
-        return table.first { d.contains($0.0) }?.1
-    }
-
-    /// Coarse-to-fine: a chosen box large enough to hold several parts (a dual colour swatch, a split button) is split
+    /// Coarse-to-fine: a chosen box large enough to hold several parts (a split button or grouped icons) is split
     /// into quadrants, and the judge picks the one that is the described control, or keeps the whole box.
     static func refine(_ description: String, image: CapturedImage, box: ScreenRect, judge: Judge,
                        sessionId: String) async throws -> (rect: ScreenRect, usage: ModelUsage)? {
@@ -218,10 +218,6 @@ public enum MarkOverlay {
         let hw = box.width / 2, hh = box.height / 2
         let quads = [ScreenRect(x: box.x, y: box.y, width: hw, height: hh), ScreenRect(x: box.x + hw, y: box.y, width: hw, height: hh),
                      ScreenRect(x: box.x, y: box.y + hh, width: hw, height: hh), ScreenRect(x: box.x + hw, y: box.y + hh, width: hw, height: hh)]
-        // A position the description states outright is applied as stated; the visual judge only decides otherwise.
-        if let n = statedQuarter(description) {
-            return (quads[n], ModelUsage(model: "", latencyMs: 0, inputTokens: 0, outputTokens: 0, cost: 0))
-        }
         guard let marked = render(image, marks: quads, crop: box.insetBy(-max(box.width, box.height)), maxSide: 768) else { return nil }
         let options: [String: String] = ["whole": "the whole box is one control", "1": "top-left quarter", "2": "top-right quarter",
                                          "3": "bottom-left quarter", "4": "bottom-right quarter"]

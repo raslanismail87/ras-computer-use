@@ -49,7 +49,7 @@ struct FakeBackend: ToolBackend {
 
 func start(_ backend: FakeBackend = FakeBackend(), deadlineMs: Int = 45_000) -> (MCPServer, MemoryTransport) {
     let t = MemoryTransport()
-    let server = MCPServer(backend: backend, transport: t, softDeadlineMs: deadlineMs)
+    let server = MCPServer(backend: backend, transport: t, policy: HandOffPolicy(ceilingMs: deadlineMs))
     Task { await server.run() }
     return (server, t)
 }
@@ -83,8 +83,7 @@ func start(_ backend: FakeBackend = FakeBackend(), deadlineMs: Int = 45_000) -> 
             #expect((tool["description"]?.string?.count ?? 0) > 40)
         }
         let byName = Dictionary(uniqueKeysWithValues: tools.map { ($0["name"]!.string!, $0) })
-        for name in ["do", "look", "ask", "job"] { #expect(byName[name]?["_meta"]?["anthropic/alwaysLoad"] == true) }
-        #expect(byName["act"]?["_meta"] == nil)
+        for name in ["do", "look", "ask", "act", "job"] { #expect(byName[name]?["_meta"]?["anthropic/alwaysLoad"] == true) }
         #expect(byName["look"]?["annotations"]?["readOnlyHint"] == true)
         #expect(byName["do"]?["annotations"]?["readOnlyHint"] == false)
         #expect(byName["do"]?["inputSchema"]?["required"] == ["goal"])

@@ -66,17 +66,93 @@ enum RowHighlight {
 
     enum Check { case confirmed, notMoved, unreadable }
 
-    /// Watches the rows for up to `timeoutMs` until the highlight sits on row `index`.
+    /// Watches the rows for up to `timeoutMs` until the highlight sits on row `index`. A first look that shows it
+    /// decides at once; otherwise the rows are captured again only after their pixels changed. Without a pixel watch
+    /// one look decides, and a highlight elsewhere is no verdict.
     static func confirm(_ index: Int, rows: [ScreenRect], window: UInt32?, app: AppRef, desktop: DesktopIO, timeoutMs: Int) async -> Check {
-        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
-        var last: Int?
-        repeat {
-            guard let img = try? await desktop.capture(.window(app, windowId: window)) else { return .unreadable }
-            last = highlighted(rows, in: img)
-            if last == index { return .confirmed }
-            try? await Task.sleep(nanoseconds: 15_000_000)
-            if WaitHub.stopped { return .unreadable }
-        } while DispatchTime.now().uptimeNanoseconds < deadline
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, timeoutMs)) * 1_000_000
+        func left() -> Int {
+            let now = DispatchTime.now().uptimeNanoseconds
+            return now < deadline ? Int((deadline - now) / 1_000_000) : 0
+        }
+        guard let region = union(rows) else { return .unreadable }
+        func look() async -> Int?? {
+            guard let img = try? await desktop.capture(.window(app, windowId: window)) else { return nil }
+            return .some(highlighted(rows, in: img))
+        }
+        guard let first = await look() else { return .unreadable }
+        if first == index { return .confirmed }
+        var last = first
+        var watched = false
+        while left() >= minWatchMs, !WaitHub.stopped {
+            guard let watch = await startWatch(region, app: app, desktop: desktop, withinMs: left()) else {
+                return watched ? (last == nil ? .unreadable : .notMoved) : .unreadable
+            }
+            watched = true
+            // Looked at again once the watch runs: a change drawn while it started would not count against its start.
+            guard let seen = await look() else {
+                await watch.stop()
+                return .unreadable
+            }
+            last = seen
+            if seen == index {
+                await watch.stop()
+                return .confirmed
+            }
+            let ms = left()
+            let changed = await Deadline.race(ms: ms, { await watch.wait(for: .changed, quietMs: 0, timeoutMs: ms) }, fallback: { false })
+            await watch.stop()
+            guard changed else { break }
+            if left() < minWatchMs, !WaitHub.stopped {
+                guard let seen = await look() else { return .unreadable }
+                last = seen
+                if seen == index { return .confirmed }
+                break
+            }
+        }
+        if WaitHub.stopped || !watched { return .unreadable }
         return last == nil ? .unreadable : .notMoved
+    }
+
+    /// Less time than this left is too little to start a capture stream and see a frame.
+    static let minWatchMs = 100
+
+    /// Starts a region watch within `withinMs`. A watch that comes up after that is stopped as soon as it exists.
+    static func startWatch(_ region: ScreenRect, app: AppRef, desktop: DesktopIO, withinMs: Int) async -> (any RegionWatch)? {
+        let late = LateWatch()
+        return await Deadline.race(ms: withinMs, {
+            guard let w = try? await desktop.watchRegion(region, app: app) else { return nil }
+            return late.keep(w) ? w : nil
+        }, fallback: { late.abandon(); return nil })
+    }
+
+    final class LateWatch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var watch: (any RegionWatch)?
+        private var abandoned = false
+        /// False when the caller already gave up: the watch is stopped instead.
+        func keep(_ w: any RegionWatch) -> Bool {
+            let keep: Bool = lock.withLock {
+                if abandoned { return false }
+                watch = w
+                return true
+            }
+            if !keep { Task { await w.stop() } }
+            return keep
+        }
+        func abandon() {
+            let w: (any RegionWatch)? = lock.withLock {
+                abandoned = true
+                return watch
+            }
+            if let w { Task { await w.stop() } }
+        }
+    }
+
+    static func union(_ rects: [ScreenRect]) -> ScreenRect? {
+        guard let first = rects.first else { return nil }
+        let minX = rects.map(\.x).min() ?? first.x, minY = rects.map(\.y).min() ?? first.y
+        let maxX = rects.map(\.maxX).max() ?? first.maxX, maxY = rects.map(\.maxY).max() ?? first.maxY
+        return ScreenRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 }

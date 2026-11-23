@@ -1,13 +1,15 @@
 import Foundation
 import RCUCore
+import Synchronization
 
 /// A JSON object crossing concurrency domains (immutable after parsing).
 public struct JSONObject: @unchecked Sendable {
     public let dict: [String: Any]
 }
 
-/// OpenRouter HTTP client tuned for latency: one warm URLSession (HTTP/2, HTTP/3 allowed), per-call deadlines,
-/// at most one jittered retry on transient failures, optional hedging, and redacted errors.
+/// HTTP client for both model routes (OpenRouter and the direct Inception API), tuned for latency: one warm URLSession
+/// (HTTP/2, HTTP/3 allowed), per-call deadlines, at most one jittered retry on transient failures, optional hedging,
+/// redacted errors, and a memory of which route answers (`RouteHealth`).
 public final class OpenRouterClient: @unchecked Sendable {
     /// Sent to OpenRouter as the app's attribution (`HTTP-Referer`); the published repository's address.
     public static let projectURL = "https://github.com/raslanismail87/ras-computer-use"
@@ -27,20 +29,23 @@ public final class OpenRouterClient: @unchecked Sendable {
     /// A second connection pool for hedge requests: a warm connection can be pinned to a slow backend.
     private let hedgeSession: URLSession
     private let telemetry: Telemetry
+    private let now: @Sendable () -> Date
     private let lock = NSLock()
     private var decisionLatencies: [Double] = []
-    private var rejectedAt: Date?
-    private let now: @Sendable () -> Date
+    private var lastProbe: Task<Void, Never>?
+    let health: RouteHealth
     public let sessionId: String
     public var hasInceptionFallback: Bool { inceptionKey != nil }
 
-    /// After OpenRouter rejects the key (invalid, revoked or out of credits) it is not asked again for this long: a
-    /// rejection is persistent, and every further request only adds a round trip before the fallback. One request goes
-    /// through again afterwards, so a key that was fixed is noticed.
-    static let rejectionHoldSeconds: TimeInterval = 60
-    public var openRouterRejected: Bool {
-        lock.withLock { rejectedAt.map { now().timeIntervalSince($0) < Self.rejectionHoldSeconds } ?? false }
-    }
+    /// After a route rejects the key (invalid, revoked or out of credits) it is not asked again for this long: a
+    /// rejection is persistent, and every further request only adds a round trip. Afterwards exactly one request goes
+    /// through, so a key that was fixed is noticed; until that request succeeds the route stays closed.
+    static let rejectionHoldSeconds = RouteHealth.keyHoldSeconds
+    public var openRouterRejected: Bool { health.standing(.openRouter, model: RouteHealth.wholeRoute) != .usable }
+    /// A test request is small and must not outlive the round it was started beside by much.
+    static let probeDeadline: TimeInterval = 5
+    /// The judge's hedge delay until this process has measured its own (the model log's p95).
+    static let seedHedgeDelayMs = 1200.0
 
     public init(key: String, base: URL = URL(string: "https://openrouter.ai")!, session: URLSession? = nil,
                 telemetry: Telemetry = .shared, sessionId: String = "rcu-" + UUID().uuidString.prefix(8).lowercased(),
@@ -48,6 +53,7 @@ public final class OpenRouterClient: @unchecked Sendable {
                 now: @escaping @Sendable () -> Date = { Date() }) {
         self.key = key
         self.now = now
+        self.health = RouteHealth(file: telemetry.directory.map { URL(fileURLWithPath: $0).appendingPathComponent("routes.json") }, now: now)
         self.base = base
         self.inceptionKey = inceptionKey.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         self.inceptionBase = inceptionBase
@@ -65,21 +71,79 @@ public final class OpenRouterClient: @unchecked Sendable {
 
     public static func fromEnvironment() throws -> OpenRouterClient {
         let r = Secrets.resolve()
-        for w in r.warnings { FileHandle.standardError.write(Data("rcu: \(w)\n".utf8)) }
+        for w in r.warnings { Diagnostics.write("rcu: \(w)\n") }
         guard let key = r.key else { throw ModelError.keyMissing(r.searched) }
         let inception = Secrets.resolveInception()
-        for w in inception.warnings { FileHandle.standardError.write(Data("rcu: \(w)\n".utf8)) }
+        for w in inception.warnings { Diagnostics.write("rcu: \(w)\n") }
         return OpenRouterClient(key: key, inceptionKey: inception.key)
     }
 
-    /// Opens the TLS connection ahead of the first real call (fire and forget).
+    /// Opens the TLS connection to every configured route ahead of the first real call (fire and forget).
     public func warmUp() {
-        var req = URLRequest(url: base.appendingPathComponent("api/v1/models/inception/mercury-2.5/endpoints"))
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.assumesHTTP3Capable = true
-        req.timeoutInterval = 5
-        session.dataTask(with: req).resume()
+        var targets = [(base.appendingPathComponent("api/v1/key"), key)]
+        if let inceptionKey { targets.append((inceptionBase.appendingPathComponent("v1/models"), inceptionKey)) }
+        for (url, credential) in targets {
+            var req = URLRequest(url: url)
+            req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+            req.assumesHTTP3Capable = true
+            req.timeoutInterval = 5
+            session.dataTask(with: req).resume()
+        }
     }
+
+    // MARK: Routes
+
+    /// Whether Inception's own API serves the model: its Mercury models, named with or without the "inception/" prefix.
+    public static func isMercury(_ model: String) -> Bool {
+        let bare = model.hasPrefix("inception/") ? String(model.dropFirst("inception/".count)) : model
+        return !bare.contains("/") && bare.lowercased().hasPrefix("mercury")
+    }
+
+    /// The model's name on a route: OpenRouter lists Inception's models under "inception/", the direct API without it.
+    public static func routedModel(_ model: String, _ provider: ChatProvider) -> String {
+        let bare = model.hasPrefix("inception/") ? String(model.dropFirst("inception/".count)) : model
+        switch provider {
+        case .inception: return bare
+        case .openRouter: return model.contains("/") || !isMercury(model) ? model : "inception/" + bare
+        }
+    }
+
+    public func standing(_ provider: ChatProvider, model: String) -> RouteStanding {
+        health.standing(provider, model: Self.routedModel(model, provider))
+    }
+
+    /// The median latency of the route's recent answers for the model, once a few exist.
+    public func medianLatencyMs(_ provider: ChatProvider, model: String) -> Double? {
+        health.median(provider, model: Self.routedModel(model, provider))
+    }
+
+    /// `providers` in the order to try them for the model (see `RouteHealth.ranked`).
+    public func ranked(_ providers: [ChatProvider], model: String) -> [ChatProvider] {
+        health.ranked(providers) { Self.routedModel(model, $0) }
+    }
+
+    /// Tests a route whose hold ran out with one small request in the background. Does nothing while the route is
+    /// usable, still held or already being tested, so callers may ask before every round. The returned task ends
+    /// with the test.
+    @discardableResult
+    public func probe(_ provider: ChatProvider, model: String) -> Task<Void, Never>? {
+        let routed = Self.routedModel(model, provider)
+        guard let claim = health.claimProbe(provider, model: routed) else { return nil }
+        guard let body = try? Self.chatBody(model: routed, messages: [["role": "user", "content": "ping"]], maxTokens: 16, temperature: 0.5,
+                                            reasoningEffort: "none", provider: provider, sessionId: sessionId + "-probe") else {
+            health.probeEnded(claim)
+            return nil
+        }
+        let task = Task.detached { [self] in
+            _ = try? await post(path: Self.chatPath(provider), body: body, model: routed, purpose: "probe" + (provider == .inception ? ".inception" : ""),
+                                deadline: Self.probeDeadline, provider: provider, claim: claim)
+        }
+        lock.withLock { lastProbe = task }
+        return task
+    }
+
+    /// Waits for the route test started last, if one is still out.
+    func probeSettled() async { await lock.withLock { lastProbe }?.value }
 
     public enum KeyStatus: Sendable, Equatable {
         /// `remainingCredit` is nil for a key without a credit limit.
@@ -108,27 +172,43 @@ public final class OpenRouterClient: @unchecked Sendable {
 
     // MARK: Chat completions (Mercury)
 
-    /// `route` > 0 sends the request as a hedge: its own session id and connection, so it can reach another backend.
-    public func chat(model: String, messages: [[String: Any]], maxTokens: Int, temperature: Double, reasoningEffort: String?,
-                     purpose: String, deadline: TimeInterval, route: Int = 0, provider: MercuryProvider = .openRouter) async throws -> ChatResult {
-        let direct = provider == .inception
-        let requestedModel = direct && model == "inception/mercury-2.5" ? "mercury-2.5" : model
-        var body: [String: Any] = ["model": requestedModel, "messages": messages, "temperature": temperature]
-        if direct {
+    static func chatPath(_ provider: ChatProvider) -> String { provider == .inception ? "v1/chat/completions" : "api/v1/chat/completions" }
+
+    static func chatBody(model: String, messages: [[String: Any]], maxTokens: Int, temperature: Double, reasoningEffort: String?,
+                         provider: ChatProvider, sessionId: String, realtime: Bool = false) throws -> Data {
+        var body: [String: Any] = ["model": model, "messages": messages]
+        // Reasoning models take no temperature, and a request that requires its parameters would find no provider.
+        if isMercury(model) { body["temperature"] = temperature }
+        if provider == .inception {
             body["max_completion_tokens"] = maxTokens
+            // The direct API calls "no reasoning" instant. Left out, the field means medium: hundreds of reasoning tokens.
             if let reasoningEffort { body["reasoning_effort"] = reasoningEffort == "none" ? "instant" : reasoningEffort }
+            if realtime { body["realtime"] = true }
         } else {
             body["max_tokens"] = maxTokens
-            body["session_id"] = route == 0 ? sessionId : "\(sessionId)-h\(route)"
+            body["session_id"] = sessionId
             body["provider"] = ["require_parameters": true]
             body["usage"] = ["include": true]
             if let reasoningEffort { body["reasoning"] = ["effort": reasoningEffort] }
         }
+        return try JSONSerialization.data(withJSONObject: body)
+    }
+
+    /// `route` > 0 sends the request as a hedge: its own session id and connection, so it can reach another backend.
+    /// `failover` says another route can take the call: a rate limit then fails at once instead of being waited out.
+    /// `realtime` asks the direct API to favour the time to the first answer token.
+    public func chat(model: String, messages: [[String: Any]], maxTokens: Int, temperature: Double, reasoningEffort: String?,
+                     purpose: String, deadline: TimeInterval, route: Int = 0, provider: ChatProvider = .openRouter,
+                     failover: Bool = false, realtime: Bool = false) async throws -> ChatResult {
+        let direct = provider == .inception
+        let requestedModel = Self.routedModel(model, provider)
+        let body = try Self.chatBody(model: requestedModel, messages: messages, maxTokens: maxTokens, temperature: temperature,
+                                     reasoningEffort: reasoningEffort, provider: provider,
+                                     sessionId: route == 0 ? sessionId : "\(sessionId)-h\(route)", realtime: realtime)
         let routedPurpose = (route == 0 ? purpose : purpose + ".hedge") + (direct ? ".inception" : "")
-        let (obj, usage) = try await post(path: direct ? "v1/chat/completions" : "api/v1/chat/completions",
-                                          body: try JSONSerialization.data(withJSONObject: body), model: requestedModel,
+        let (obj, usage) = try await post(path: Self.chatPath(provider), body: body, model: requestedModel,
                                           purpose: routedPurpose, deadline: deadline, session: route == 0 ? session : hedgeSession,
-                                          provider: provider, validateChat: true)
+                                          provider: provider, validateChat: true, failover: failover)
         let json = obj.dict
         guard let choices = json["choices"] as? [[String: Any]], let first = choices.first,
               let message = first["message"] as? [String: Any] else { throw ModelError.invalidResponse("no choices") }
@@ -136,7 +216,14 @@ public final class OpenRouterClient: @unchecked Sendable {
         return ChatResult(text: text, finishReason: first["finish_reason"] as? String, usage: usage)
     }
 
-    // MARK: Decisions (Luna)
+    // MARK: Decisions
+
+    /// Whether OpenRouter's route holds `model` back for now (no endpoint, a rejected request shape, a rate limit, a
+    /// refused key).
+    func holds(_ model: String) -> Bool {
+        if case .held = health.standing(.openRouter, model: model) { return true }
+        return false
+    }
 
     public func decisions(body: [String: Any], model: String, purpose: String, deadline: TimeInterval, hedge: Bool) async throws -> ([String: Any], ModelUsage) {
         var dict = body
@@ -144,25 +231,50 @@ public final class OpenRouterClient: @unchecked Sendable {
         dict["session_id"] = sessionId
         let b = try JSONSerialization.data(withJSONObject: dict)
         let started = DispatchTime.now()
+        let end = Date().addingTimeInterval(deadline)
+        let copySent = Flag()
+        // The copy stands in for a stalled request and never joins a rate limit: the request it copies waits it out.
+        @Sendable func send(_ purpose: String, copy: Bool = false) async throws -> (JSONObject, ModelUsage) {
+            let pause = try rateLimitPause(model, before: end)
+            if copy {
+                guard pause == 0 else { throw ModelError.unavailable("\(model) is rate limited; the copy is not sent") }
+                copySent.set()
+            } else if pause > 0 {
+                try await Task.sleep(nanoseconds: UInt64(pause * 1e9))
+            }
+            return try await post(path: "api/alpha/decisions", body: b, model: model, purpose: purpose, deadline: end.timeIntervalSinceNow)
+        }
         let result: (JSONObject, ModelUsage)
-        if hedge, let delay = hedgeDelay() {
+        let delay = hedgeDelay()
+        // The duplicate shares the call's deadline: one that could not answer within it is not sent.
+        if hedge, deadline - delay / 1000 > Self.minHedgeSeconds {
             result = try await withThrowingTaskGroup(of: (JSONObject, ModelUsage).self) { group in
-                group.addTask { try await self.post(path: "api/alpha/decisions", body: b, model: model, purpose: purpose, deadline: deadline) }
+                group.addTask { try await send(purpose) }
                 group.addTask {
                     try await Task.sleep(nanoseconds: UInt64(delay * 1e6))
-                    return try await self.post(path: "api/alpha/decisions", body: b, model: model, purpose: purpose + ".hedge", deadline: deadline)
+                    do { return try await send(purpose + ".hedge", copy: true) } catch { throw CopyFailure(error: error) }
                 }
                 var lastError: Error?
                 while let next = await group.nextResult() {
                     switch next {
                     case .success(let r): group.cancelAll(); return r
-                    case .failure(let e): lastError = e
+                    case .failure(let failure):
+                        let ofCopy = failure is CopyFailure
+                        let error = (failure as? CopyFailure)?.error ?? failure
+                        // A refused key or a rejected request is refused the same way for its copy, and a copy not
+                        // sent yet stays unsent while the model is rate limited: nothing is left to wait for.
+                        if Self.refusedForEveryCopy(error)
+                            || (!ofCopy && !copySent.isSet && (try? rateLimitPause(model, before: end)).map { $0 > 0 } ?? true) {
+                            group.cancelAll()
+                            throw error
+                        }
+                        lastError = error
                     }
                 }
                 throw lastError ?? ModelError.unavailable("decisions")
             }
         } else {
-            result = try await post(path: "api/alpha/decisions", body: b, model: model, purpose: purpose, deadline: deadline)
+            result = try await send(purpose)
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e6
         lock.withLock {
@@ -172,26 +284,66 @@ public final class OpenRouterClient: @unchecked Sendable {
         return (result.0.dict, result.1)
     }
 
-    /// The rolling 95th-percentile decision latency, once enough samples exist.
-    func hedgeDelay() -> Double? {
+    static let minHedgeSeconds: TimeInterval = 0.3
+
+    private struct CopyFailure: Error {
+        var error: Error
+    }
+
+    private final class Flag: Sendable {
+        private let value = Mutex(false)
+        func set() { value.withLock { $0 = true } }
+        var isSet: Bool { value.withLock { $0 } }
+    }
+
+    static func refusedForEveryCopy(_ error: Error) -> Bool {
+        switch error as? ModelError {
+        case .unauthorized, .invalidResponse: return true
+        default: return false
+        }
+    }
+
+    /// How long a request for `model` must wait before it is sent: the rest of a rate limit the route holds for the
+    /// model. A limit that does not end a second before `end` (the margin a rate-limited retry keeps) is not waited
+    /// out: nothing is sent, as the answer would be the same limit.
+    func rateLimitPause(_ model: String, before end: Date) throws -> TimeInterval {
+        guard case .held(429, let until) = health.standing(.openRouter, model: model) else { return 0 }
+        let wait = max(0, until.timeIntervalSince(now()))
+        guard wait <= end.timeIntervalSinceNow - 1 else {
+            throw ModelError.unavailable("\(model) is rate limited for another \(Int(wait * 1000)) ms")
+        }
+        return wait
+    }
+
+    /// When a duplicate decision request goes out, in ms: the rolling 95th-percentile latency, and a seed until this
+    /// process has enough samples of its own (a fresh process would otherwise wait out a stalled request in full).
+    func hedgeDelay() -> Double {
         let samples = lock.withLock { decisionLatencies }
-        guard samples.count >= 10 else { return nil }
+        guard samples.count >= 10 else { return Self.seedHedgeDelayMs }
         let s = samples.sorted()
         return s[Int(0.95 * Double(s.count - 1))]
     }
 
     // MARK: Transport
 
+    /// `claim` marks the request as the test of a hold that ran out (see `probe`).
     func post(path: String, body data: Data, model: String, purpose: String, deadline: TimeInterval,
-              session: URLSession? = nil, provider: MercuryProvider = .openRouter,
-              validateChat: Bool = false) async throws -> (JSONObject, ModelUsage) {
+              session: URLSession? = nil, provider: ChatProvider = .openRouter,
+              validateChat: Bool = false, failover: Bool = false, claim: RouteHealth.Key? = nil) async throws -> (JSONObject, ModelUsage) {
         let session = session ?? self.session
         let direct = provider == .inception
         let service = direct ? "Inception" : "OpenRouter"
         guard let credential = direct ? inceptionKey : key else {
             throw ModelError.unavailable("Inception API key is not configured")
         }
-        if !direct, openRouterRejected { throw ModelError.unauthorized }
+        let refusedKey: ModelError = direct ? .unavailable("Inception rejected the API key (invalid, missing or out of credits)") : .unauthorized
+        // A route that refused the key takes no request while held; once the hold ran out, exactly one request tests it.
+        var probe = claim
+        defer { if let probe { health.probeEnded(probe) } }
+        if probe == nil, health.standing(provider, model: RouteHealth.wholeRoute) != .usable {
+            guard let claimed = health.claimProbe(provider, model: RouteHealth.wholeRoute) else { throw refusedKey }
+            probe = claimed
+        }
         let endpoint = direct ? inceptionBase : base
         let started = Date()
         var attempt = 0
@@ -238,18 +390,22 @@ public final class OpenRouterClient: @unchecked Sendable {
                     terminal = (status == 200 ? "provider error \(effectiveStatus)" : "http \(status)", Self.reportedCost(json))
                     record(model, purpose, ms, status, terminal!.outcome, metrics.reused, attempt)
                     let diagnostic = diagnostic(json, service: service, status: status, requestBody: data)
+                    let retryAfter = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+                    health.refused(provider, model: model, status: effectiveStatus, retryAfter: retryAfter, request: data.hashValue)
                     if [401, 402, 403].contains(effectiveStatus) {
                         if direct { throw ModelError.unavailable("Inception rejected the API key (invalid, missing or out of credits); \(diagnostic)") }
-                        lock.withLock { rejectedAt = now() }
+                        // OpenRouter's 403 refuses this request (moderation, a guardrail, a key limit), not the key.
+                        if effectiveStatus == 403 { throw ModelError.unavailable(diagnostic) }
                         throw ModelError.unauthorized
                     }
                     if Self.retryableStatuses.contains(effectiveStatus), attempt == 1 {
                         // A rate limit lasts longer than a hiccup: wait what the provider asks (or 2 s) if the deadline allows.
                         var pause = Double.random(in: 0.08...0.25)
                         if effectiveStatus == 429 {
-                            let asked = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 2
-                            // A wait the deadline cannot fit would only end in the same limit: fail at once instead.
-                            guard asked <= deadline - Date().timeIntervalSince(started) - 1 else { throw ModelError.unavailable(diagnostic) }
+                            let asked = retryAfter ?? 2
+                            // Another route can answer now, and a wait the deadline cannot fit would only end in the same
+                            // limit: fail at once instead.
+                            guard !failover, asked <= deadline - Date().timeIntervalSince(started) - 1 else { throw ModelError.unavailable(diagnostic) }
                             pause = asked
                         }
                         try await Task.sleep(nanoseconds: UInt64(pause * 1e9))
@@ -263,12 +419,13 @@ public final class OpenRouterClient: @unchecked Sendable {
                     record(model, purpose, ms, status, "invalid", metrics.reused, attempt)
                     throw ModelError.invalidResponse("\(service) HTTP \(status): not a JSON object")
                 }
+                // The route answered: whatever the answer is worth, it is alive.
+                health.succeeded(provider, model: model, latencyMs: probe == nil ? ms : nil)
                 if validateChat, let reason = Self.invalidChatReason(json) {
                     terminal = ("invalid", Self.reportedCost(json))
                     record(model, purpose, ms, status, "invalid", metrics.reused, attempt)
                     throw ModelError.invalidResponse("\(diagnostic(json, service: service, status: status, requestBody: data)); \(reason)")
                 }
-                if !direct { lock.withLock { rejectedAt = nil } }
                 var usage = Self.usage(json, model: model, latencyMs: ms)
                 usage.requestId = requestId
                 terminal = ("ok", usage.costReported ? usage.cost : nil)
@@ -280,6 +437,7 @@ public final class OpenRouterClient: @unchecked Sendable {
                 let ms = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1e6
                 terminal = (e.code == .timedOut ? "timeout" : "transport \(e.code.rawValue)", nil)
                 record(model, purpose, ms, nil, "transport \(e.code.rawValue)", metrics.reused, attempt)
+                health.stumbled(provider, model: model)
                 if e.code == .timedOut { throw ModelError.timeout("\(purpose) (\(Int(ms)) ms)") }
                 if attempt == 1 {
                     try await Task.sleep(nanoseconds: UInt64.random(in: 50_000_000...200_000_000))

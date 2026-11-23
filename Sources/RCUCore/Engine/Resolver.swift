@@ -6,13 +6,20 @@ public struct ResolvedTarget: Sendable {
     public var frame: ScreenRect?
     public var point: ScreenPoint
     public var via: String
+    /// For a point inside a container: the container's frame and window, also when it was found only by looking
+    /// (drawn text, a visual mark), which leaves no element to read them from.
+    public var containerFrame: ScreenRect?
+    public var containerWindow: String?
 
-    public init(handle: ElementHandle?, element: UIElement?, frame: ScreenRect?, point: ScreenPoint, via: String) {
+    public init(handle: ElementHandle?, element: UIElement?, frame: ScreenRect?, point: ScreenPoint, via: String,
+                containerFrame: ScreenRect? = nil, containerWindow: String? = nil) {
         self.handle = handle
         self.element = element
         self.frame = frame
         self.point = point
         self.via = via
+        self.containerFrame = containerFrame
+        self.containerWindow = containerWindow
     }
 }
 
@@ -26,6 +33,9 @@ public struct Fingerprint: Codable, Hashable, Sendable {
     public var relativeFrame: ScreenRect?
     /// The name a list item shows (a file in an open panel): its identity, which its position is not.
     public var item: String?
+    /// A spreadsheet cell's place in its table: its identity, which what it shows is not.
+    public var row: Int?
+    public var column: Int?
 }
 
 public enum ResolveError: Error, CustomStringConvertible, Sendable {
@@ -53,6 +63,90 @@ final class MarkCache: @unchecked Sendable {
     func get(pid: Int32, _ mark: String, view: String) -> ScreenRect? { lock.withLock { rects[Self.key(pid, mark, view: view)] } }
     func set(pid: Int32, _ mark: String, view: String, _ r: ScreenRect) { lock.withLock { rects[Self.key(pid, mark, view: view)] = r } }
     func clear(pid: Int32) { lock.withLock { rects = rects.filter { !$0.key.hasPrefix("\(pid)|") } } }
+}
+
+/// A label pattern compiled once: scoring every element of a snapshot against it compiles nothing more.
+public struct LabelMatcher: Sendable {
+    let full: NSRegularExpression?
+    let partial: NSRegularExpression?
+    /// The text readings that differ from every regex reading, when one of those compiled: "Report (1).pdf" as a regex
+    /// also matches "Report 1.pdf", and the row showing the text itself must outrank it.
+    let literalFull: NSRegularExpression?
+    let literalPartial: NSRegularExpression?
+
+    /// What a match by the text reading adds over a match by the regex reading alone: more than `Resolver.margin` and
+    /// the window bonus, so the element showing the text is never tied with a look-alike.
+    static let literalBonus = 1.0
+
+    /// A pattern is read both as a regex and as the text it is written as: "Report (1).pdf" names the row showing
+    /// exactly that, which the regex reading never matches. An alternative that is no regex is read as text only.
+    public init(_ pattern: String) {
+        let regex = Resolver.alternatives(of: Resolver.foldPattern(UIWords.expand(pattern)), groups: true).filter { !$0.isEmpty }
+        var seen = Set(regex)
+        let literal = Resolver.alternatives(of: pattern, groups: true).map(Resolver.fold).filter { !$0.isEmpty }
+            .map(NSRegularExpression.escapedPattern).filter { seen.insert($0).inserted }
+        func compiles(_ alts: [String]) -> Bool { (try? NSRegularExpression(pattern: "(?:\(alts.joined(separator: "|")))")) != nil }
+        let usable = compiles(regex) ? regex : regex.filter { compiles([$0]) }
+        func whole(_ body: String) -> NSRegularExpression? { try? NSRegularExpression(pattern: "^(?:\(body))$", options: [.caseInsensitive]) }
+        // A partial match covers whole words: "OK" is not inside "Dokument".
+        func words(_ body: String) -> NSRegularExpression? {
+            try? NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}])(?:\(body))(?![\\p{L}\\p{N}])", options: [.caseInsensitive])
+        }
+        let body = (usable + literal).joined(separator: "|")
+        let rival = !usable.isEmpty && !literal.isEmpty
+        full = body.isEmpty ? nil : whole(body)
+        partial = body.isEmpty ? nil : words(body)
+        literalFull = rival ? whole(literal.joined(separator: "|")) : nil
+        literalPartial = rival ? words(literal.joined(separator: "|")) : nil
+    }
+
+    /// Full-name match scores higher than a partial match, and a match by the text reading higher than one by the regex
+    /// reading alone; nil when the pattern matches no name.
+    public func score(_ names: [String]) -> Double? {
+        var best: Double?
+        for name in names {
+            let n = Resolver.fold(name)
+            guard !n.isEmpty else { continue }
+            let range = NSRange(n.startIndex..., in: n)
+            let s: Double
+            if literalFull?.firstMatch(in: n, range: range) != nil { return 4 + Self.literalBonus }
+            if full?.firstMatch(in: n, range: range) != nil { s = 4 }
+            else if literalPartial?.firstMatch(in: n, range: range) != nil { s = 2.5 + Self.literalBonus }
+            else if partial?.firstMatch(in: n, range: range) != nil { s = 2.5 }
+            else { continue }
+            best = max(best ?? 0, s)
+        }
+        return best
+    }
+
+    /// Whether a name matches the text reading where it differs from the regex reading.
+    func matchesText(_ names: [String]) -> Bool {
+        guard let literalPartial else { return false }
+        return names.contains { name in
+            let n = Resolver.fold(name)
+            return literalPartial.firstMatch(in: n, range: NSRange(n.startIndex..., in: n)) != nil
+        }
+    }
+}
+
+/// Compiled label patterns. A plan names few labels, and every scan, wait poll and check asks for them again.
+final class MatcherCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var matchers: [String: LabelMatcher] = [:]
+    private var count = 0
+    /// How many patterns were compiled so far.
+    var compiled: Int { lock.withLock { count } }
+
+    func matcher(_ pattern: String) -> LabelMatcher {
+        if let hit = lock.withLock({ matchers[pattern] }) { return hit }
+        let made = LabelMatcher(pattern)
+        lock.withLock {
+            if matchers.count >= 512 { matchers.removeAll() }
+            matchers[pattern] = made
+            count += 1
+        }
+        return made
+    }
 }
 
 /// Late selector binding: the cheapest rung that works wins (fingerprint → ref → scored match → visual choice → OCR/mark).
@@ -92,6 +186,14 @@ public struct Resolver: Sendable {
         return all.filter { $0.frame!.width * 2 > widest.frame!.width }.count == 1 ? widest : nil
     }
 
+    /// The one candidate of exactly the role asked for, when the others are only relatives of it: a row named like one of
+    /// its cells is not what `@AXCell"…"` names.
+    static func onlyOfRole(_ wanted: String?, among options: [UIElement]) -> UIElement? {
+        guard let role = wanted?.split(separator: "/").first.map(String.init) else { return nil }
+        let exact = options.filter { $0.role.caseInsensitiveCompare(role) == .orderedSame }
+        return exact.count == 1 && exact.count < options.count ? exact[0] : nil
+    }
+
     public func resolve(_ target: Target, in snapshot: Snapshot, planning: Snapshot? = nil, fingerprint: Fingerprint? = nil,
                         app: AppRef) async throws -> (ResolvedTarget, [ModelUsage]) {
         let found = try await locate(target, in: snapshot, planning: planning, fingerprint: fingerprint, app: app)
@@ -105,17 +207,39 @@ public struct Resolver: Sendable {
     /// The dialog in front of the element's window ("the dialog w2" or "the sheet e127 \"Export\"") when the element is
     /// in a window it blocks.
     static func blockedBy(_ el: UIElement, in s: Snapshot) -> String? {
-        if let dialog = blockingDialog(s), let w = el.windowRef, w != dialog {
+        if let dialog = blockingDialog(s), let w = el.windowRef, w != dialog, !insideSheetShownAs(dialog, el, in: s) {
             return "the dialog \(dialog)" + (s.window(dialog).map { $0.title.isEmpty ? "" : " \"\($0.title)\"" } ?? "")
         }
         guard blockedBySheet(s).contains(el.ref), let sheet = s.elements.last(where: { $0.role == "AXSheet" && $0.windowRef == el.windowRef }) else { return nil }
         return "the sheet \(sheet.ref)" + (sheet.label.map { " \"\($0)\"" } ?? "")
     }
 
+    /// Whether `el` lies in a sheet that accessibility also lists as the window `dialog`: a sheet is a child of its
+    /// parent window and, for some apps, a window of its own too. The element is then in the dialog, not behind it.
+    static func insideSheetShownAs(_ dialog: String, _ el: UIElement, in s: Snapshot) -> Bool {
+        guard let df = s.window(dialog)?.frame else { return false }
+        var parent = el.parentRef
+        var seen = Set<String>()
+        while let ref = parent, seen.insert(ref).inserted, let p = s.element(ref) {
+            if p.role == "AXSheet", let f = p.frame {
+                return abs(f.x - df.x) < 2 && abs(f.y - df.y) < 2 && abs(f.width - df.width) < 2 && abs(f.height - df.height) < 2
+            }
+            parent = p.parentRef
+        }
+        return false
+    }
+
+    /// A sheet that takes its whole window: an alert that accessibility lists as a window and, within it, as a sheet
+    /// beside its own buttons. It covers nothing of that window.
+    static func isItsWindow(_ sheet: UIElement, in s: Snapshot) -> Bool {
+        guard let f = sheet.frame, let wf = sheet.windowRef.flatMap({ s.window($0) })?.frame else { return false }
+        return abs(f.x - wf.x) < 2 && abs(f.y - wf.y) < 2 && abs(f.width - wf.width) < 2 && abs(f.height - wf.height) < 2
+    }
+
     /// Elements of a window that shows a sheet (a dialog attached to it): they take no input until the sheet closes. The
     /// sheet and everything in it do.
     static func blockedBySheet(_ s: Snapshot) -> Set<String> {
-        let windows = Set(s.elements.filter { $0.role == "AXSheet" }.compactMap(\.windowRef))
+        let windows = Set(s.elements.filter { $0.role == "AXSheet" && !isItsWindow($0, in: s) }.compactMap(\.windowRef))
         guard !windows.isEmpty else { return [] }
         let byRef = Dictionary(s.elements.map { ($0.ref, $0) }, uniquingKeysWith: { a, _ in a })
         var inside: [String: Bool] = [:]
@@ -129,21 +253,37 @@ public struct Resolver: Sendable {
         return Set(s.elements.filter { $0.windowRef.map(windows.contains) == true && !inSheet($0) }.map(\.ref))
     }
 
+    /// `container` marks the search for what a relative point lies in.
     private func locate(_ target: Target, in snapshot: Snapshot, planning: Snapshot?, fingerprint: Fingerprint?,
-                        app: AppRef) async throws -> (ResolvedTarget, [ModelUsage]) {
+                        app: AppRef, container: Bool = false) async throws -> (ResolvedTarget, [ModelUsage]) {
         if let p = target.point {
             return (ResolvedTarget(handle: nil, element: nil, frame: nil, point: p, via: "point"), [])
         }
-        if target.relative != nil {
+        if let rel = target.relative {
             // A remembered procedure names the container by the fingerprint recorded with it, not by a ref of its own run.
             var target = target
             if let fp = fingerprint, target.anchor == nil, target.role == nil, target.label == nil, target.identifier == nil,
                let ref = target.ref, snapshot.window(ref) == nil {
                 target.anchor = .element(fp)
             }
-            let r = try Self.relative(Self.rebound(target, in: snapshot, planning: planning), in: snapshot)
-            return (ResolvedTarget(handle: r.container.map { ElementHandle(snapshotId: snapshot.id, ref: $0.ref) }, element: nil,
-                                   frame: r.area, point: r.point, via: "relative"), [])
+            let bound = try Self.rebound(target, in: snapshot, planning: planning)
+            let base = bound.container
+            if base.ref != nil, base.role == nil, base.label == nil, base.identifier == nil {
+                let r = try Self.relative(bound, in: snapshot)
+                return (ResolvedTarget(handle: r.container.map { ElementHandle(snapshotId: snapshot.id, ref: $0.ref) }, element: nil,
+                                       frame: r.area, point: r.point, via: "relative"), [])
+            }
+            // A container named by role and label, by its drawn text or as a visual mark is found as any target is,
+            // ties included; the point lies inside what was found.
+            let (found, usage) = try await locate(base, in: snapshot, planning: planning, fingerprint: fingerprint, app: app, container: true)
+            guard let frame = found.frame, frame.width > 1, frame.height > 1 else {
+                throw ResolveError.notFound("\(base.description) (no container with a frame)")
+            }
+            let window = found.element?.windowRef ?? Self.window(showing: frame, in: snapshot)
+            let r = try Self.place(rel, in: frame, element: found.element, windowRef: window, hit: found.element == nil, of: target, in: snapshot)
+            // A point inside a remembered mark is as stale as the mark: the caller drops it the same way.
+            return (ResolvedTarget(handle: found.handle, element: nil, frame: r.area, point: r.point,
+                                   via: found.via == "mark-cache" ? found.via : "relative", containerFrame: frame, containerWindow: window), usage)
         }
         if let fp = fingerprint, let el = Self.find(fp, in: snapshot) {
             return (Self.resolved(el, snapshot, via: "fingerprint"), [])
@@ -151,6 +291,17 @@ public struct Resolver: Sendable {
         // A recorded element that is gone must not be replaced by whatever now carries its old ref.
         if fingerprint != nil, target.ref != nil, target.role == nil, target.label == nil, target.identifier == nil {
             throw ResolveError.notFound("\(target.description) (the recorded element is not there)")
+        }
+        // A bare window ref is the window itself: its frame, and its centre as the point.
+        if let w = try Self.window(target, in: snapshot, planning: planning) {
+            guard let frame = w.frame, frame.width > 1, frame.height > 1 else { throw ResolveError.notFound("\(target.description) (the window has no frame)") }
+            if let dialog = Self.blockingDialog(snapshot), dialog != w.ref {
+                throw ResolveError.blocked("\(target.description) is behind the dialog \(dialog), which takes input until it closes")
+            }
+            if snapshot.elements.contains(where: { $0.role == "AXSheet" && $0.windowRef == w.ref }) {
+                throw ResolveError.blocked("\(target.description) shows a sheet, which takes input until it closes")
+            }
+            return (ResolvedTarget(handle: nil, element: nil, frame: frame, point: frame.center, via: "window"), [])
         }
         if let ref = target.ref {
             if planning == nil || planning?.id == snapshot.id, let el = snapshot.element(ref) {
@@ -171,42 +322,33 @@ public struct Resolver: Sendable {
                 if let cell = Self.labelCell(best.element, among: close.map(\.element)) {
                     return (Self.resolved(cell, snapshot, via: "match"), [])
                 }
-                // Equal matches stay unresolved unless a visual choice clearly picks one: neither a missing judge nor an
-                // uncertain answer may turn a tie into a click on the first candidate.
                 let options = [best.element] + close.map(\.element)
+                if let only = Self.onlyOfRole(target.role, among: options) {
+                    return (Self.resolved(only, snapshot, via: "match"), [])
+                }
                 let frames = options.compactMap(\.frame)
                 var usage: [ModelUsage] = []
                 var unavailable = ""
-                if let grounder, frames.count == options.count {
-                    do {
-                        if let pick = try await grounder.choose(target.description, app: app, candidates: frames), pick.index >= 0, pick.index < options.count {
-                            usage.append(pick.usage)
-                            if try await accepted(pick.probability, target.description, rect: frames[pick.index], app: app, usage: &usage) {
-                                return (Self.resolved(options[pick.index], snapshot, via: "judge"), usage)
-                            }
-                        }
-                    } catch {
-                        // The tie is the finding; a visual choice that could not be made adds nothing a replan could use.
-                        if error is CancellationError || Task.isCancelled { throw error }
-                        unavailable = " (no visual choice: \(error))"
-                    }
+                if frames.count == options.count {
+                    let choice = try await chosen(target.description, among: frames, app: app, usage: &usage)
+                    if let index = choice.index { return (Self.resolved(options[index], snapshot, via: "judge"), usage) }
+                    unavailable = choice.note
                 }
                 throw ResolveError.ambiguous(target.description + ": " + options.map { Self.summary($0, in: snapshot) }.joined(separator: ", ")
                                              + "; name one by its ref" + unavailable)
             }
             if target.mark == nil && target.text == nil, let label = target.label {
-                if let hit = try await ocrHit(label, snapshot: snapshot, app: app) { return (hit, []) }
+                // Fractions of a caption's box are no point in the element it names: only `text"…"` and `mark"…"`
+                // make a container of something drawn.
+                if container { throw ResolveError.notFound("\(target.description) (no container with a frame)") }
+                if let hit = try await ocrHit(label, target: target, snapshot: snapshot, app: app) { return hit }
                 throw ResolveError.notFound(target.description)
             }
         }
         if let text = target.text {
-            if let hit = try await ocrHit(text, snapshot: snapshot, app: app) { return (hit, []) }
-            throw ResolveError.notFound(target.description)
-        }
-        // A host with vision may locate a mark itself (`RCU_MARK_HINTS`); what the mark is for is still verified by its
-        // own checks (a colour swatch by its pixels).
-        if let mark = target.mark, let rect = Self.hint(for: mark) {
-            return (ResolvedTarget(handle: nil, element: nil, frame: rect, point: rect.center, via: "hint"), [])
+            if let hit = try await ocrHit(text, target: target, snapshot: snapshot, app: app) { return hit }
+            throw ResolveError.notFound(target.description + " (no element shows it and text recognition did not read it in the focused window; "
+                                        + "mark\"…\" finds it by its look)")
         }
         if let mark = target.mark, let grounder {
             let focusedWindow = snapshot.windows.first(where: \.isFocused) ?? snapshot.windows.first
@@ -223,7 +365,7 @@ public struct Resolver: Sendable {
             }
             if let g = try await grounder.ground(mark, app: app, region: region, hints: hints, covered: covered) {
                 if ProcessInfo.processInfo.environment["RCU_DEBUG_MARKS"] != nil {
-                    FileHandle.standardError.write(Data("mark \"\(mark)\" → \(g.rect) p=\(g.probability)\n".utf8))
+                    Diagnostics.write("mark \"\(mark)\" → \(g.rect) p=\(g.probability)\n")
                 }
                 var usage = [g.usage]
                 // Only an accepted choice is clicked or remembered.
@@ -239,9 +381,62 @@ public struct Resolver: Sendable {
         throw ResolveError.notFound(target.description)
     }
 
+    /// A visual choice among equally good matches, by index. Equal matches stay unresolved unless the choice clearly
+    /// picks one: neither a missing judge nor an uncertain answer may turn a tie into input on the first candidate.
+    private func chosen(_ description: String, among frames: [ScreenRect], app: AppRef,
+                        usage: inout [ModelUsage]) async throws -> (index: Int?, note: String) {
+        guard let grounder else { return (nil, "") }
+        do {
+            if let pick = try await grounder.choose(description, app: app, candidates: frames), pick.index >= 0, pick.index < frames.count {
+                usage.append(pick.usage)
+                if try await accepted(pick.probability, description, rect: frames[pick.index], app: app, usage: &usage) { return (pick.index, "") }
+            }
+            return (nil, "")
+        } catch {
+            // The tie is the finding; a visual choice that could not be made adds nothing a replan could use.
+            if error is CancellationError || Task.isCancelled { throw error }
+            return (nil, " (no visual choice: \(error))")
+        }
+    }
+
+    /// The window a bare window ref names, found again by its anchor when the snapshot is newer than the plan's. Nil
+    /// when the target is no bare ref or names no window.
+    static func window(_ target: Target, in s: Snapshot, planning: Snapshot?) throws -> WindowInfo? {
+        guard let ref = target.ref, target.relative == nil, target.role == nil, target.label == nil, target.identifier == nil else { return nil }
+        let later = planning.map { $0.id != s.id } ?? false
+        guard let anchor = target.anchor ?? (later ? planning.flatMap { Self.anchor(ref, in: $0) } : nil) else {
+            return later ? nil : s.window(ref)
+        }
+        guard case .window = anchor else { return nil }
+        guard let now = locate(anchor, ref: ref, in: s), let w = s.window(now) else {
+            throw ResolveError.notFound("\(target.description) (the window is not there any more)")
+        }
+        return w
+    }
+
+    /// The window a frame found on screen (drawn text, a visual mark) lies in: the focused one when it does.
+    static func window(showing frame: ScreenRect, in s: Snapshot) -> String? {
+        let inside = s.windows.filter { $0.frame?.contains(frame.center) == true }
+        return (inside.first(where: \.isFocused) ?? inside.first)?.ref
+    }
+
+    /// The element a role, label or identifier names when nothing else matches as well; nil when nothing matches.
+    /// Equal matches are a tie, as they are for a plain target.
+    static func unique(_ target: Target, in s: Snapshot) throws -> UIElement? {
+        guard target.role != nil || target.label != nil || target.identifier != nil else { return nil }
+        let ranked = candidates(for: target, in: s)
+        guard let best = ranked.first else { return nil }
+        let close = ranked.dropFirst().prefix(5).filter { best.score - $0.score < margin }
+        if close.isEmpty { return best.element }
+        if let cell = labelCell(best.element, among: close.map(\.element)) { return cell }
+        throw ResolveError.ambiguous(target.description + ": " + ([best] + close).map { summary($0.element, in: s) }.joined(separator: ", ")
+                                     + "; name one by its ref")
+    }
+
     /// The point a relative target names inside its container (an element or a window, found in the live snapshot), with
     /// a small sample area around it. Refused when the point is outside the visible container, under a dialog in front,
-    /// or under a control or panel drawn over the container (input there would go to that control).
+    /// or under a control or panel drawn over the container (input there would go to that control). A container found
+    /// only by looking (drawn text, a visual mark) needs `resolve`.
     public static func relative(_ target: Target, in s: Snapshot) throws -> (point: ScreenPoint, area: ScreenRect, container: UIElement?) {
         guard let rel = target.relative else { throw ResolveError.notFound(target.description) }
         let base = target.container
@@ -251,12 +446,20 @@ public struct Resolver: Sendable {
         if let ref = base.ref, base.role == nil, base.label == nil, let w = s.window(ref) {
             frame = w.frame
             windowRef = w.ref
-        } else if let el = (base.ref.flatMap { s.element($0) }) ?? candidates(for: base, in: s).first?.element {
+        } else if let el = try (base.ref.flatMap { s.element($0) }) ?? unique(base, in: s) {
             element = el
             frame = el.frame
             windowRef = el.windowRef
         }
         guard let f = frame, f.width > 1, f.height > 1 else { throw ResolveError.notFound("\(base.description) (no container with a frame)") }
+        let r = try place(rel, in: f, element: element, windowRef: windowRef, hit: false, of: target, in: s)
+        return (r.point, r.area, element)
+    }
+
+    /// The point at fractions `rel` of `f` and its sample area, with the refusals `relative` describes. `hit` marks a
+    /// frame found by looking rather than an element or a whole window.
+    static func place(_ rel: ScreenPoint, in f: ScreenRect, element: UIElement?, windowRef: String?, hit: Bool, of target: Target,
+                      in s: Snapshot) throws -> (point: ScreenPoint, area: ScreenRect) {
         let p = ScreenPoint(x: f.x + rel.x * f.width, y: f.y + rel.y * f.height)
         let window = windowRef.flatMap { s.window($0) }
         if let wf = window?.frame, !wf.contains(p) { throw ResolveError.notFound("\(target.description) (outside the visible window)") }
@@ -267,7 +470,9 @@ public struct Resolver: Sendable {
         if let element, let reason = blockedBy(element, in: s), blocked.contains(element.ref) {
             throw ResolveError.blocked("\(target.description) is behind \(reason), which takes input until it closes")
         }
-        if element == nil, let w = windowRef, s.elements.contains(where: { $0.role == "AXSheet" && $0.windowRef == w }) {
+        // Text or a mark found inside the sheet itself is the sheet's, not behind it.
+        if element == nil, let w = windowRef, let sheet = s.elements.last(where: { $0.role == "AXSheet" && $0.windowRef == w }),
+           !(hit && sheet.frame?.contains(p) == true) {
             throw ResolveError.blocked("\(target.description) is behind a sheet open in that window, which takes input until it closes")
         }
         // Ancestors of the container are its background, not something on top of it.
@@ -279,14 +484,14 @@ public struct Resolver: Sendable {
         let covers = s.elements.filter { e in
             guard e.ref != element?.ref, !ancestors.contains(e.ref), e.windowRef == windowRef, let ef = e.frame, ef.contains(p),
                   ef.width * ef.height < limit else { return false }
-            // Inside a whole window, labelled groups are its content (the canvas itself); inside an element, they are panels on top.
+            // Inside a whole window, labelled groups are its content (the main view); inside an element, they are panels on top.
             return e.isInteractive || (element != nil && e.label != nil && panels.contains(e.role))
         }
         if let cover = covers.min(by: { ($0.frame!.width * $0.frame!.height) < ($1.frame!.width * $1.frame!.height) }) {
             throw ResolveError.notFound("\(target.description) (covered by \(summary(cover, in: s)); pick a point outside it)")
         }
         let side = max(3, min(9, min(f.width, f.height) / 8))
-        return (p, ScreenRect(x: p.x - side / 2, y: p.y - side / 2, width: side, height: side), element)
+        return (p, ScreenRect(x: p.x - side / 2, y: p.y - side / 2, width: side, height: side))
     }
 
     /// Two candidates closer than this in score are a tie.
@@ -315,13 +520,42 @@ public struct Resolver: Sendable {
         return "\(el.ref) \(el.role)\(el.label.map { " \"\($0)\"" } ?? "")\(window)"
     }
 
-    func ocrHit(_ pattern: String, snapshot: Snapshot, app: AppRef) async throws -> ResolvedTarget? {
+    /// The drawn text that shows `pattern`, read as text: a caption equal to one of its alternatives, else the shortest
+    /// caption holding one as whole words ("OK" is not inside "Book"). Captions that show it equally well (the same
+    /// words drawn twice) are a tie, like equally named elements.
+    func ocrHit(_ pattern: String, target: Target, snapshot: Snapshot, app: AppRef) async throws -> (ResolvedTarget, [ModelUsage])? {
         guard let region = snapshot.windows.first(where: \.isFocused)?.frame ?? snapshot.windows.first?.frame else { return nil }
         let boxes = try await desktop.ocr(region, in: app)
-        let alternatives = pattern.split(separator: "|").map { Self.fold(String($0)) }.filter { !$0.isEmpty }
-        let hits = boxes.filter { box in alternatives.contains { Self.fold(box.text).contains($0) } }
-        guard let best = hits.min(by: { $0.text.count < $1.text.count }) else { return nil }
-        return ResolvedTarget(handle: nil, element: nil, frame: best.frame, point: best.frame.center, via: "ocr")
+        let alternatives = pattern.split(separator: "|").map { Self.drawn(String($0)) }.filter { !$0.isEmpty }
+        let words = alternatives.compactMap {
+            try? NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: $0) + "(?![\\p{L}\\p{N}])")
+        }
+        // 0 for a caption equal to an alternative, 1 for one holding it, nil for any other.
+        func rank(_ box: TextBox) -> Int? {
+            let shown = Self.drawn(box.text)
+            if alternatives.contains(shown) { return 0 }
+            let range = NSRange(shown.startIndex..., in: shown)
+            return words.contains { $0.firstMatch(in: shown, range: range) != nil } ? 1 : nil
+        }
+        let hits = boxes.compactMap { box in rank(box).map { (box: box, rank: $0) } }
+        guard let first = hits.min(by: { ($0.rank, $0.box.text.count) < ($1.rank, $1.box.text.count) }) else { return nil }
+        let best = first.box
+        var options = [best]
+        for hit in hits where hit.rank == first.rank && hit.box.text.count == best.text.count && !options.contains(where: { $0.frame == hit.box.frame }) {
+            options.append(hit.box)
+        }
+        var usage: [ModelUsage] = []
+        var pick = 0
+        if options.count > 1 {
+            let choice = try await chosen(target.description, among: options.map(\.frame), app: app, usage: &usage)
+            guard let index = choice.index else {
+                let places = options.map { "\"\($0.text)\" at (\(Int($0.frame.center.x.rounded())),\(Int($0.frame.center.y.rounded())))" }
+                throw ResolveError.ambiguous(target.description + ": " + places.joined(separator: ", ") + "; name one by its point" + choice.note)
+            }
+            pick = index
+        }
+        let frame = options[pick].frame
+        return (ResolvedTarget(handle: nil, element: nil, frame: frame, point: frame.center, via: "ocr"), usage)
     }
 
     static func resolved(_ el: UIElement, _ s: Snapshot, via: String) -> ResolvedTarget {
@@ -364,55 +598,122 @@ public struct Resolver: Sendable {
 
     static let edgeMarks = CharacterSet(charactersIn: " :….\n\r\t")
 
-    /// A label pattern folded per alternative, so each loses its own trailing ellipsis or colon.
+    /// Text as recognition reads it off the screen: folded, with underscores as spaces (a line under a letter is often
+    /// read as a gap, so "walk_cycle.tnz" comes back as "walk cycle.tnz").
+    static func drawn(_ s: String) -> String { fold(s.replacingOccurrences(of: "_", with: " ")) }
+
+    /// A label pattern folded per alternative, so each loses its own trailing ellipsis or colon. Unlike a name, an
+    /// alternative keeps what it starts with (`.*Export`), and its escapes keep their case (`\S` is not `\s`): the
+    /// regex is compiled case-insensitively.
     static func foldPattern(_ pattern: String) -> String {
-        pattern.components(separatedBy: "|").map(fold).joined(separator: "|")
+        alternatives(of: pattern, groups: false).map(foldAlternative).joined(separator: "|")
     }
 
-    /// Mark locations a host supplies: `RCU_MARK_HINTS` names a JSON file mapping words of a mark's description to a
-    /// screen rectangle in points, e.g. {"foreground colour swatch": [246, 70, 14, 14]}.
-    static let markHints: [(key: String, rect: ScreenRect)] = parseHints(ProcessInfo.processInfo.environment["RCU_MARK_HINTS"]
-        .flatMap { FileManager.default.contents(atPath: ($0 as NSString).expandingTildeInPath) })
-
-    static func parseHints(_ data: Data?) -> [(key: String, rect: ScreenRect)] {
-        guard let data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: [Double]] else { return [] }
-        return object.compactMap { key, v in v.count == 4 && v[2] > 0 && v[3] > 0 ? (fold(key), ScreenRect(x: v[0], y: v[1], width: v[2], height: v[3])) : nil }
-            .sorted { $0.key.count > $1.key.count }
+    /// The alternatives of a pattern, split at each `|` that is neither escaped nor in a character class; with `groups`,
+    /// only at those outside parentheses too. A pattern with an unclosed group or class is split at every unescaped `|`:
+    /// otherwise the opening bracket would swallow every later alternative.
+    static func alternatives(of pattern: String, groups: Bool) -> [String] {
+        split(pattern, groups: groups, classes: true) ?? split(pattern, groups: false, classes: false)!
     }
 
-    static func hint(for mark: String, in hints: [(key: String, rect: ScreenRect)] = markHints) -> ScreenRect? {
-        let m = fold(mark)
-        return hints.first { !$0.key.isEmpty && m.contains($0.key) }?.rect
+    /// The split, or nil when a group or class is still open at the end.
+    private static func split(_ pattern: String, groups: Bool, classes: Bool) -> [String]? {
+        var out: [String] = []
+        var current = ""
+        var escaped = false, inClass = false, depth = 0
+        for c in pattern {
+            if escaped { current.append(c); escaped = false; continue }
+            switch c {
+            case "\\": escaped = true
+            case "[" where classes && !inClass: inClass = true
+            case "]" where inClass: inClass = false
+            case "(" where groups && !inClass: depth += 1
+            case ")" where groups && !inClass: depth = max(0, depth - 1)
+            case "|" where !inClass && depth == 0:
+                out.append(current)
+                current = ""
+                continue
+            default: break
+            }
+            current.append(c)
+        }
+        guard depth == 0, !inClass else { return nil }
+        out.append(current)
+        return out
+    }
+
+    /// One alternative of a pattern folded as `fold` folds a name, except that escape sequences (`\S`, `\p{Lu}`) stay as
+    /// written, leading characters other than spaces stay, and a trailing mark is dropped with the backslash escaping it.
+    static func foldAlternative(_ alt: String) -> String {
+        // Each character with whether it belongs to an escape sequence.
+        var chars: [(Character, Bool)] = []
+        var plain = ""
+        func flush() {
+            let folded = plain.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+            for scalar in folded.unicodeScalars {
+                chars.append((CharacterSet.whitespaces.contains(scalar) ? " " : Character(scalar), false))
+            }
+            plain = ""
+        }
+        var rest = Substring(alt)
+        while let c = rest.first {
+            guard c == "\\", rest.dropFirst().first != nil else { plain.append(c); rest.removeFirst(); continue }
+            flush()
+            var escape = String(rest.prefix(2))
+            rest.removeFirst(2)
+            // `\p{…}`, `\x{…}` and `\N{…}` run to their closing brace.
+            if "pPxN".contains(escape.last!), rest.first == "{", let close = rest.firstIndex(of: "}") {
+                escape += rest[...close]
+                rest = rest[rest.index(after: close)...]
+            }
+            chars += escape.map { ($0, true) }
+        }
+        flush()
+        var out: [(Character, Bool)] = []
+        for item in chars where !(item.1 == false && item.0 == " " && (out.last.map { $0.1 == false && $0.0 == " " } ?? true)) {
+            out.append(item)
+        }
+        func isMark(_ c: Character) -> Bool { c.unicodeScalars.allSatisfy(edgeMarks.contains) }
+        while let last = out.last, isMark(last.0) {
+            if !last.1 { out.removeLast(); continue }
+            // An escaped mark (`\.`): names lose it at their end, so the pattern does too.
+            guard out.count >= 2, out[out.count - 2] == ("\\", true) else { break }
+            out.removeLast(2)
+        }
+        return String(out.map(\.0))
     }
 
     static func withoutHints(_ name: String) -> String {
         name.replacingOccurrences(of: #"\s*\([^()]*\)\s*$"#, with: "", options: .regularExpression)
     }
 
+    static let matchers = MatcherCache()
+
     /// Full-name match scores higher than a partial match; nil when the pattern matches no name.
     static func labelScore(pattern: String, names: [String]) -> Double? {
-        let pattern = UIWords.expand(pattern)
-        let folded = names.map(fold)
-        let regex = try? NSRegularExpression(pattern: "^(?:\(foldPattern(pattern)))$", options: [.caseInsensitive])
-        // A partial match covers whole words: "OK" is not inside "Dokument".
-        let partial = try? NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}])(?:\(foldPattern(pattern)))(?![\\p{L}\\p{N}])", options: [.caseInsensitive])
-        var best: Double?
-        for n in folded where !n.isEmpty {
-            let range = NSRange(n.startIndex..., in: n)
-            if regex?.firstMatch(in: n, range: range) != nil { return 4 }
-            if partial?.firstMatch(in: n, range: range) != nil { best = max(best ?? 0, 2.5) }
-            if regex == nil, partial == nil {
-                let alts = pattern.split(separator: "|").map { fold(String($0)) }
-                if alts.contains(n) { return 4 }
-                if alts.contains(where: { !$0.isEmpty && n.contains($0) }) { best = max(best ?? 0, 2.5) }
-            }
-        }
-        return best
+        matchers.matcher(pattern).score(names)
+    }
+
+    /// Whether a window title pattern names `w`, by its title or its kind (`AXDialog`). An untitled window (an alert)
+    /// is named by a pattern that matches no text at all ("^$"): a name that is empty matches no label, but a window
+    /// that is there must not count as gone.
+    public static func windowMatches(_ pattern: String, _ w: WindowInfo) -> Bool {
+        labelScore(pattern: pattern, names: [w.title, w.subrole ?? "", w.role]) != nil || w.title.isEmpty && matchesNoText(pattern)
+    }
+
+    static func matchesNoText(_ pattern: String) -> Bool {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return pattern.isEmpty }
+        return re.firstMatch(in: "", range: NSRange(location: 0, length: 0)) != nil
     }
 
     public static func candidates(for target: Target, in snapshot: Snapshot) -> [Candidate] {
-        let windowRefs: Set<String>? = target.window.map { pattern in
-            Set(snapshot.windows.filter { w in labelScore(pattern: pattern, names: [w.title]) != nil }.map(\.ref))
+        // One compiled pattern per target, whatever the number of elements.
+        let labelled = target.label.map(matchers.matcher)
+        let windowRefs: Set<String>? = target.window.map(matchers.matcher).map { title in
+            let matched = snapshot.windows.filter { title.score([$0.title]) != nil || $0.title.isEmpty && Self.matchesNoText(target.window ?? "") }
+            // A window showing the title as written stands for it; one matching only the regex reading does not.
+            let shown = matched.filter { title.matchesText([$0.title]) }
+            return Set((shown.isEmpty ? matched : shown).map(\.ref))
         }
         let focusedWindow = snapshot.windows.first(where: \.isFocused)?.ref
         // A text field inside a list row or cell shows the item's name as its value (Finder's list view).
@@ -432,15 +733,16 @@ public struct Resolver: Sendable {
             var score = 0.0
             var fullName = false
             if let id = target.identifier {
-                if el.identifier == id { score += 5 } else if target.label == nil && target.role == nil { continue }
+                // Without a label the identifier is the identity, also beside a role: another control is never it.
+                if el.identifier == id { score += 5 } else if target.label == nil { continue }
             }
-            if let label = target.label {
+            if let labelled {
                 let names = el.names + (el.value.map { [$0] } ?? []).filter { _ in itemName(el) }
-                if let s = labelScore(pattern: label, names: names) {
+                if let s = labelled.score(names) {
                     score += s
                     // A shortcut hint ("Bold (⌘B)") is not part of the name.
-                    fullName = s >= 4 || labelScore(pattern: label, names: names.map(withoutHints)) == 4
-                } else if let words = el.identifier.flatMap(identifierWords), labelScore(pattern: label, names: [words]) != nil,
+                    fullName = s >= 4 || (labelled.score(names.map(withoutHints)) ?? 0) >= 4
+                } else if let words = el.identifier.flatMap(identifierWords), labelled.score([words]) != nil,
                           target.role.map({ roleScore(wanted: String($0.split(separator: "/")[0]), actual: el.role) > 0 }) ?? true {
                     // AppKit identifiers name controls in English ("saveAsNameTextField"): a label written in English
                     // still finds the control in another UI language, below any match by a shown name, and only in the
@@ -508,8 +810,18 @@ public struct Resolver: Sendable {
         let window = el.windowRef.flatMap { s.window($0) }
         var rel: ScreenRect?
         if let f = el.frame, let wf = window?.frame { rel = ScreenRect(x: f.x - wf.x, y: f.y - wf.y, width: f.width, height: f.height) }
-        let item = isListItem(el, in: s) ? el.value.flatMap { $0.isEmpty ? nil : $0 } : nil
-        return Fingerprint(role: el.role, names: el.names, identifier: el.identifier, windowTitle: window?.title, relativeFrame: rel, item: item)
+        let cell = isGridCell(el)
+        let item = !cell && isListItem(el, in: s) ? el.value.flatMap { $0.isEmpty ? nil : $0 } : nil
+        return Fingerprint(role: el.role, names: el.names, identifier: el.identifier, windowTitle: window?.title, relativeFrame: rel, item: item,
+                           row: cell ? el.row : nil, column: cell ? el.column : nil)
+    }
+
+    /// A cell that shows its own text, or nothing at all: a spreadsheet's, whose place in the table is what it is. Its
+    /// one child, if any, is the editor open on it. A cell whose text lies in elements inside it (a file in a list) is
+    /// named by that text.
+    public static func isGridCell(_ el: UIElement) -> Bool {
+        el.role == "AXCell" && el.row != nil && el.column != nil
+            && (el.childCount == 0 || el.childCount == 1 && [el.value, el.title].contains { !($0 ?? "").isEmpty })
     }
 
     /// A row, a cell, or a text field inside one: what it shows is an item's name (Finder and file panels).
@@ -533,7 +845,7 @@ public struct Resolver: Sendable {
 
     /// The ref the anchored element or window carries in `s`. Among equally good matches the one still carrying the old
     /// ref wins (an unchanged UI is numbered the same way); with `sameFrameIsSame`, nested duplicates of one frame (a
-    /// canvas inside a group of the same size) count as one area, as they do for a point.
+    /// preview inside a group of the same size) count as one area, as they do for a point.
     public static func locate(_ anchor: Target.Anchor, ref: String?, in s: Snapshot, sameFrameIsSame: Bool = false) -> String? {
         switch anchor {
         case .window(let id, let title, let frame):
@@ -551,12 +863,24 @@ public struct Resolver: Sendable {
     }
 
     /// The element still carrying `ref` when it is the fingerprinted one renamed in place (a Play button now saying
-    /// Pause): the same role at the same place in its window.
+    /// Pause): the same role at the same place in its window. A text grows or shrinks from the edge it is aligned to
+    /// (a calculator's readout widens to the left): it keeps its row and that edge.
     static func samePlace(_ fp: Fingerprint, ref: String?, in s: Snapshot) -> String? {
         guard let ref, let el = s.element(ref), el.role == fp.role, let rel = fp.relativeFrame, let f = el.frame,
               let wf = el.windowRef.flatMap({ s.window($0) })?.frame else { return nil }
-        let d = abs((f.x - wf.x) - rel.x) + abs((f.y - wf.y) - rel.y) + abs(f.width - rel.width) + abs(f.height - rel.height)
-        return d <= 4 ? ref : nil
+        let x: Double = f.x - wf.x, y: Double = f.y - wf.y
+        let dx: Double = abs(x - rel.x), dy: Double = abs(y - rel.y)
+        let dw: Double = abs(f.width - rel.width), dh: Double = abs(f.height - rel.height)
+        if dx + dy + dw + dh <= 4 { return ref }
+        return el.role == "AXStaticText" && keepsRowAndEdge(f, relativeTo: wf, rel) ? ref : nil
+    }
+
+    /// A text that grew or shrank from the edge it is aligned to: the same row and height, and the same left or right edge.
+    static func keepsRowAndEdge(_ f: ScreenRect, relativeTo wf: ScreenRect, _ rel: ScreenRect) -> Bool {
+        let x: Double = f.x - wf.x, y: Double = f.y - wf.y
+        guard abs(y - rel.y) <= 2, abs(f.height - rel.height) <= 2 else { return false }
+        let right: Double = abs((x + f.width) - (rel.x + rel.width))
+        return abs(x - rel.x) <= 2 || right <= 2
     }
 
     /// A relative target's container (a bare ref) as it is in `s`: by the target's anchor, else by what the ref named in
@@ -586,8 +910,12 @@ public struct Resolver: Sendable {
         // Identical windows (several documents) carry identical elements: the focused one is the one being worked on.
         let focused = s.windows.first(where: \.isFocused)?.ref
         for el in s.elements where el.role == fp.role {
-            // A list item is the one showing the recorded name; one recorded without it (older skills) is no identity.
-            if isListItem(el, in: s) {
+            let cell = fp.row != nil && fp.column != nil
+            if cell {
+                // What a cell shows changes as it is edited; the cell at the recorded place is the recorded one.
+                guard isGridCell(el), el.row == fp.row, el.column == fp.column else { continue }
+            } else if isListItem(el, in: s) {
+                // A list item is the one showing the recorded name; one recorded without it (older skills) is no identity.
                 guard let item = fp.item, fold(el.value ?? "") == fold(item) else { continue }
             }
             var score = el.windowRef != nil && el.windowRef == focused ? 0.5 : 0
@@ -599,7 +927,7 @@ public struct Resolver: Sendable {
                 if el.identifier == id { score += 4 } else { continue }
             }
             let names = Set(el.names.map(fold))
-            let wanted = Set(fp.names.map(fold))
+            let wanted = cell ? [] : Set(fp.names.map(fold))
             if !wanted.isEmpty {
                 let overlap = names.intersection(wanted).count
                 if overlap == 0 { continue }
@@ -608,7 +936,9 @@ public struct Resolver: Sendable {
             if let rel = fp.relativeFrame, let f = el.frame, let wf = el.windowRef.flatMap({ s.window($0) })?.frame {
                 let dx = abs((f.x - wf.x) - rel.x), dy = abs((f.y - wf.y) - rel.y)
                 score += max(0, 2 - (dx + dy) / 40)
-                if dx + dy > 400 { continue }
+                if el.role == "AXStaticText", Self.keepsRowAndEdge(f, relativeTo: wf, rel) { score += 1.5 }
+                // A scrolled table moves its cells; cells of two tables at one place are told apart by distance.
+                if dx + dy > 400, !cell { continue }
             }
             out.append((el, score))
         }

@@ -29,6 +29,9 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
     private var counter: UInt64 = 0
     private var continuations: [AsyncStream<UIEvent>.Continuation] = []
     private(set) var performed: [PrimitiveAction] = []
+    /// How often a run handed the app back (`settle`).
+    private(set) var settled = 0
+    func settle(_ app: AppRef) async { lock.withLock { settled += 1 } }
     private var reactions: Task<Void, Never>?
     var reactionDelayMs = 30
     var ocrBoxes: [TextBox] = []
@@ -38,6 +41,8 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
     var failActions: Set<String> = []
     /// Elements that never take keyboard focus (spreadsheet cells).
     var focusRefused: Set<String> = []
+    /// The element the keyboard stays in although a focus write elsewhere is accepted (a field in a window that is not key).
+    var keyboardStaysIn: String?
     /// Actions that background delivery sends without any visible effect (receipt uncertain).
     var backgroundUncertain: Set<String> = []
     private(set) var preferences: [DeliveryPreference] = []
@@ -51,10 +56,18 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
     func mutate(_ f: (inout State) -> Void) { lock.withLock { f(&_state) } }
 
     func frontmostApp() async -> AppRef? { app }
-    func resolveApp(_ query: String?) async throws -> AppRef { app }
+    /// The app is not running until it is launched; the launch takes `launchDelayMs`.
+    var running = true
+    var launchDelayMs = 0
+    func resolveApp(_ query: String?) async throws -> AppRef {
+        guard running else { throw DesktopError.failed("not running") }
+        return app
+    }
     private(set) var launches: [String] = []
     func launch(_ query: String) async throws -> AppRef {
         lock.withLock { launches.append(query) }
+        if launchDelayMs > 0 { try? await Task.sleep(nanoseconds: UInt64(launchDelayMs) * 1_000_000) }
+        running = true
         return app
     }
     /// Window ids passed with each action (nil for untargeted input).
@@ -69,19 +82,35 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
     }
     func activate(_ app: AppRef) async throws {}
 
+    /// Windows a snapshot lists without reading their elements unless it walks every window (other documents).
+    var lazyWindows: Set<String> = []
+    private(set) var snapshotOptions: [SnapshotOptions] = []
+
     func snapshot(_ app: AppRef, options: SnapshotOptions) async throws -> Snapshot {
         lock.withLock {
             counter += 1
             snapshotCount += 1
-            return Snapshot(id: counter, app: app, windows: _state.windows, elements: options.maxElements == 0 ? [] : _state.elements,
-                            focusedRef: _state.elements.first(where: \.focused)?.ref, truncated: false, durationMs: 0.1)
+            snapshotOptions.append(options)
+            var windows = _state.windows
+            var elements = options.maxElements == 0 ? [] : _state.elements
+            if !options.walkAllWindows, !lazyWindows.isEmpty {
+                for i in windows.indices where lazyWindows.contains(windows[i].ref) { windows[i].walked = false }
+                elements.removeAll { $0.windowRef.map(lazyWindows.contains) == true }
+            }
+            return Snapshot(id: counter, app: app, windows: windows, elements: elements,
+                            focusedRef: elements.first(where: \.focused)?.ref, truncated: false, durationMs: 0.1)
         }
     }
 
     func menuIndex(_ app: AppRef) async throws -> [MenuCommand] { state.menu }
     /// What a window capture returns (white 4×4 pixels by default).
     var captureImage: CapturedImage?
+    private(set) var captures = 0
     func capture(_ target: CaptureTarget) async throws -> CapturedImage {
+        lock.withLock { captures += 1 }
+        return shownImage
+    }
+    var shownImage: CapturedImage {
         state.image ?? captureImage ?? CapturedImage(width: 4, height: 4, pixels: [UInt8](repeating: 255, count: 64), origin: ScreenPoint(x: 0, y: 0), scale: 1)
     }
     func encodeJPEG(_ image: CapturedImage, maxSide: Int, quality: Double) throws -> Data { Data([0xFF, 0xD8]) }
@@ -98,7 +127,19 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
         for c in cs { c.yield(UIEvent(kind: kind)) }
     }
 
-    func watchRegion(_ rect: ScreenRect) async throws -> any RegionWatch { FakeWatch() }
+    /// Region watches compare what captures show (a change is seen once the shown image differs from the one at the
+    /// watch's start); otherwise every watch reports a change at once.
+    var pixelWatch = false
+    private(set) var watchesStarted = 0
+    /// How long a region watch takes to start (a capture stream waiting for its first frame).
+    var watchStartMs = 0
+    private(set) var watchesStopped = 0
+    func watchRegion(_ rect: ScreenRect) async throws -> any RegionWatch {
+        lock.withLock { watchesStarted += 1 }
+        if watchStartMs > 0 { try? await Task.sleep(nanoseconds: UInt64(watchStartMs) * 1_000_000) }
+        return pixelWatch ? FakePixelWatch(self) : FakeWatch()
+    }
+    func watchStopped() { lock.withLock { watchesStopped += 1 } }
 
     /// Runs synchronously inside `perform`, before the simulated app reacts.
     var onPerform: (@Sendable (PrimitiveAction) -> Void)?
@@ -131,7 +172,8 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
             if focusRefused.contains(h.ref) {
                 honored = false
             } else {
-                lock.withLock { for i in _state.elements.indices { _state.elements[i].focused = _state.elements[i].ref == h.ref } }
+                let holder = keyboardStaysIn ?? h.ref
+                lock.withLock { for i in _state.elements.indices { _state.elements[i].focused = _state.elements[i].ref == holder } }
                 honored = true
             }
         }
@@ -142,7 +184,12 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
             let next = Task {
                 await previous?.value
                 if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
-                let kind = self.lock.withLock { react(action, &self._state) }
+                // A plain click on a button presses it, as in a real app: a reaction written for the press answers it.
+                let kind = self.lock.withLock { () -> UIEventKind? in
+                    if let kind = react(action, &self._state) { return kind }
+                    guard let press = Self.press(for: action, in: self._state, snapshot: self.counter) else { return nil }
+                    return react(press, &self._state)
+                }
                 if let kind { self.emit(kind) }
             }
             lock.withLock { reactions = next }
@@ -163,6 +210,12 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
         return s
     }
 
+    static func press(for action: PrimitiveAction, in state: State, snapshot: UInt64) -> PrimitiveAction? {
+        guard case .click(let p, .left, 1, let modifiers) = action, modifiers.isEmpty else { return nil }
+        let buttons = state.elements.filter { ["AXButton", "AXCheckBox", "AXRadioButton", "AXTab", "AXSwitch", "AXLink"].contains($0.role) && $0.frame?.contains(p) == true }
+        return buttons.first.map { .press(ElementHandle(snapshotId: snapshot, ref: $0.ref)) }
+    }
+
     static func name(_ a: PrimitiveAction) -> String {
         switch a {
         case .press: return "press"
@@ -172,6 +225,8 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
         case .menu: return "menu"
         case .click: return "click"
         case .drag: return "drag"
+        case .draw: return "draw"
+        case .paste: return "paste"
         case .hover: return "hover"
         case .scroll: return "scroll"
         case .key: return "key"
@@ -186,6 +241,26 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
 final class FakeWatch: RegionWatch, @unchecked Sendable {
     func wait(for signal: RegionSignal, quietMs: Int, timeoutMs: Int) async -> Bool { true }
     func stop() async {}
+}
+
+final class FakePixelWatch: RegionWatch, @unchecked Sendable {
+    let desktop: FakeDesktop
+    let baseline: [UInt8]
+    init(_ desktop: FakeDesktop) {
+        self.desktop = desktop
+        baseline = desktop.shownImage.pixels
+    }
+
+    func wait(for signal: RegionSignal, quietMs: Int, timeoutMs: Int) async -> Bool {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, timeoutMs)) * 1_000_000
+        repeat {
+            if signal == .stable || desktop.shownImage.pixels != baseline { return true }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        } while DispatchTime.now().uptimeNanoseconds < deadline
+        return false
+    }
+
+    func stop() async { desktop.watchStopped() }
 }
 
 final class FakePlanner: Planner, @unchecked Sendable {

@@ -33,7 +33,7 @@ import Testing
 }
 
 @Test func rendererShowsUnlabeledElementsWithGeometry() {
-    let snap = Snapshot(id: 1, app: AppRef(name: "Krita", bundleId: "org.krita", pid: 1),
+    let snap = Snapshot(id: 1, app: AppRef(name: "Editor", bundleId: "com.example.editor", pid: 1),
                         windows: [WindowInfo(ref: "w1", title: "Doc", role: "AXWindow", frame: ScreenRect(x: 0, y: 33, width: 800, height: 600), isMain: true, isFocused: true)],
                         elements: [
                             UIElement(ref: "e1", role: "AXGroup", frame: ScreenRect(x: 244, y: 63, width: 14, height: 14), actions: ["AXPress"], depth: 1, windowRef: "w1"),

@@ -1,6 +1,6 @@
 /// Maps a visual judgement to what the engine does next. This single function sets the speed/reliability trade-off of
-/// every visual reaction (design D14; bands from spike 1.4, where the only uncertain correct answer was 0.52). Luna can
-/// also be confidently wrong about fine detail (p 0.97 that unbolded text was bold, at full resolution), so goals are
+/// every visual reaction (design D14; bands from spike 1.4, where the only uncertain correct answer was 0.52). A judge
+/// can also be confidently wrong about fine detail (p 0.97 that unbolded text was bold, at full resolution), so goals are
 /// verified with deterministic conditions first and visual checks only decide what nothing structured can read.
 public enum ReactionVerdict: Sendable, Equatable {
     /// Treat the answer as true and continue.

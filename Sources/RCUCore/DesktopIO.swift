@@ -45,13 +45,15 @@ public struct KeyCombo: Codable, Hashable, Sendable, CustomStringConvertible {
         case "spacebar": return "space"
         case "pgup": return "pageup"
         case "pgdown", "pgdn": return "pagedown"
+        case "plus": return "+"
         default: return k
         }
     }
 
     public var description: String {
         let names: [Modifier: String] = [.command: "cmd", .shift: "shift", .option: "option", .control: "ctrl", .function: "fn"]
-        return (modifiers.compactMap { names[$0] } + [key]).joined(separator: "+")
+        // The plus key is written by name: "+" separates the parts.
+        return (modifiers.compactMap { names[$0] } + [key == "+" ? "plus" : key]).joined(separator: "+")
     }
 }
 
@@ -73,36 +75,115 @@ public struct TextStyle: Sendable, Hashable, Codable {
     public var italic: Bool
     public var underline: Bool
     public var strikethrough: Bool
+    /// The font, its size in points and the paragraph alignment, when the whole text shares them (nil otherwise, or
+    /// when the app does not report them).
     public var fontName: String?
     public var size: Double?
+    public var alignment: Alignment?
+
+    public enum Alignment: String, Sendable, Hashable, Codable { case left, right, center, justified }
 
     public init(bold: Bool = false, italic: Bool = false, underline: Bool = false, strikethrough: Bool = false,
-                fontName: String? = nil, size: Double? = nil) {
+                fontName: String? = nil, size: Double? = nil, alignment: Alignment? = nil) {
         self.bold = bold
         self.italic = italic
         self.underline = underline
         self.strikethrough = strikethrough
         self.fontName = fontName
         self.size = size
+        self.alignment = alignment
     }
 
-    /// Whether the style has every trait in `traits` ("bold", "!italic", German names accepted).
+    /// One thing a style check can ask for.
+    enum Trait: Equatable {
+        case bold, italic, underline, strikethrough, regular
+        case aligned(Alignment)
+        case size(Double)
+        case font(String)
+    }
+
+    /// Reads a trait as written ("bold", "centered", "24pt", "font=Helvetica Neue"; German names accepted), with whether
+    /// it is negated ("!italic"). Nil for a word that names no trait.
+    static func trait(_ raw: String) -> (trait: Trait, negated: Bool)? {
+        var t = raw.trimmingCharacters(in: .whitespaces)
+        let negated = t.hasPrefix("!") || t.lowercased().hasPrefix("not ")
+        if t.hasPrefix("!") { t.removeFirst() } else if negated { t.removeFirst(4) }
+        t = t.trimmingCharacters(in: .whitespaces)
+        let word = t.lowercased()
+        if word.hasPrefix("font=") {
+            let name = String(t.dropFirst(5)).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            return name.isEmpty ? nil : (.font(name), negated)
+        }
+        switch word {
+        case "bold", "fett": return (.bold, negated)
+        case "italic", "kursiv", "oblique": return (.italic, negated)
+        case "underline", "underlined", "unterstrichen": return (.underline, negated)
+        case "strikethrough", "strike", "durchgestrichen": return (.strikethrough, negated)
+        case "regular", "plain", "normal": return (.regular, negated)
+        case "left", "left-aligned", "linksbündig": return (.aligned(.left), negated)
+        case "right", "right-aligned", "rechtsbündig": return (.aligned(.right), negated)
+        case "center", "centre", "centered", "centred", "zentriert": return (.aligned(.center), negated)
+        case "justified", "justify", "blocksatz": return (.aligned(.justified), negated)
+        default: break
+        }
+        // A size: "24pt", "10.5pt", "size=24".
+        let number = word.hasPrefix("size=") ? String(word.dropFirst(5)) : word.hasSuffix("pt") ? String(word.dropLast(2)) : ""
+        if let size = Double(number.replacingOccurrences(of: ",", with: ".")), size > 0 { return (.size(size), negated) }
+        return nil
+    }
+
+    /// The words of `traits` that name no trait: a check that asks for one could never hold.
+    public static func unknownTraits(_ traits: [String]) -> [String] { traits.filter { trait($0) == nil } }
+
+    public static let traitSyntax = "bold, italic, underline, strikethrough, regular, left, centered, right, justified, <N>pt, font=<name>"
+
+    /// The style in the words of a style check ("bold, centered, 24pt, font=Helvetica-Bold"), for saying what a text
+    /// shows when it is not what a check asked for.
+    public var summary: String {
+        var parts = [bold ? "bold" : nil, italic ? "italic" : nil, underline ? "underline" : nil, strikethrough ? "strikethrough" : nil].compactMap { $0 }
+        if parts.isEmpty { parts = ["regular"] }
+        if let alignment { parts.append(alignment == .center ? "centered" : alignment.rawValue) }
+        if let size { parts.append((size == size.rounded() ? String(Int(size)) : String(size)) + "pt") }
+        if let fontName { parts.append("font=\(fontName)") }
+        return parts.joined(separator: ", ")
+    }
+
+    /// Whether the style has every trait in `traits`. A trait the app does not report (a size, an alignment) is not had.
     public func matches(_ traits: [String]) -> Bool {
         traits.allSatisfy { raw in
-            var t = raw.lowercased().trimmingCharacters(in: .whitespaces)
-            let negated = t.hasPrefix("!") || t.hasPrefix("not ")
-            t = t.replacingOccurrences(of: "!", with: "").replacingOccurrences(of: "not ", with: "")
+            guard let (trait, negated) = Self.trait(raw) else { return false }
             let value: Bool
-            switch t {
-            case "bold", "fett": value = bold
-            case "italic", "kursiv", "oblique": value = italic
-            case "underline", "underlined", "unterstrichen": value = underline
-            case "strikethrough", "strike", "durchgestrichen": value = strikethrough
-            case "regular", "plain", "normal": value = !bold && !italic && !underline && !strikethrough
-            default: return false
+            switch trait {
+            case .bold: value = bold
+            case .italic: value = italic
+            case .underline: value = underline
+            case .strikethrough: value = strikethrough
+            case .regular: value = !bold && !italic && !underline && !strikethrough
+            case .aligned(let wanted):
+                guard let alignment else { return false }
+                value = alignment == wanted
+            case .size(let wanted):
+                guard let size else { return false }
+                value = abs(size - wanted) < 0.26
+            case .font(let wanted):
+                guard let fontName else { return false }
+                func plain(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+                value = plain(fontName).contains(plain(wanted))
             }
             return value != negated
         }
+    }
+}
+
+/// One continuous pointer stroke: the button goes down at the first point and comes up at the last.
+public struct Stroke: Sendable, Hashable, Codable {
+    public var points: [ScreenPoint]
+    /// Pen pressure at each point (0–1). Nil draws with the plain pointer.
+    public var pressures: [Double]?
+
+    public init(points: [ScreenPoint], pressures: [Double]? = nil) {
+        self.points = points
+        self.pressures = pressures
     }
 }
 
@@ -115,12 +196,18 @@ public enum PrimitiveAction: Sendable, Hashable {
     case click(ScreenPoint, button: MouseButton = .left, count: Int = 1, modifiers: [Modifier] = [])
     /// `pacingMicros` nil = one point per display refresh (lossless; macOS coalesces faster synthetic drags).
     case drag([ScreenPoint], pacingMicros: Int? = nil, button: MouseButton = .left, modifiers: [Modifier] = [])
+    /// Strokes drawn one after another in a single input batch, every point delivered as given (no drag-and-drop
+    /// holds). `pacingMicros` nil = the fastest pace at which the app still receives every point.
+    case draw([Stroke], pacingMicros: Int? = nil, modifiers: [Modifier] = [])
     case hover(ScreenPoint, dwellMs: Int)
-    case scroll(ScreenPoint, dx: Double, dy: Double)
+    case scroll(ScreenPoint, dx: Double, dy: Double, modifiers: [Modifier] = [])
     case key(KeyCombo)
     case keyDown(KeyCombo)
     case keyUp(KeyCombo)
     case type(String)
+    /// Inserts text with one paste (any size; tab- and newline-separated text fills table cells). The pasteboard's
+    /// previous content is put back afterwards.
+    case paste(String)
     /// Selects the first occurrence of the text in a text element (nil = the focused element) through accessibility.
     case selectText(ElementHandle?, String)
 }
@@ -129,6 +216,13 @@ public enum DeliveryMode: String, Codable, Sendable {
     case accessibility
     case background
     case foreground
+}
+
+/// What the caller of `DesktopIO.perform` will judge by itself. A step whose expectation proves its effect is waited
+/// for by the engine anyway: the desktop then sends its input without first watching for a sign of it, which costs a
+/// window capture stream and up to a few hundred milliseconds per action.
+public enum DeliveryHints {
+    @TaskLocal public static var effectEvidence: Bool = true
 }
 
 /// What is known about an action that was sent. Errors cover input that was not sent.
@@ -160,7 +254,7 @@ public struct ActionOutcome: Codable, Sendable {
 public enum DeliveryPreference: String, Codable, Sendable {
     /// Try accessibility and background delivery first, fall back to the foreground (default).
     case backgroundFirst
-    /// Activate the app and use foreground input (canvases, apps that reject background input).
+    /// Activate the app and use foreground input (apps that reject background input).
     case foreground
 }
 
@@ -255,6 +349,11 @@ public protocol DesktopIO: Sendable {
     /// Like `perform`, with the observed window input must reach (`window` is a window id from a snapshot). The input
     /// is withheld (`destinationChanged`) when that window or the app no longer receives it.
     func perform(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference, window: UInt32?) async throws -> ActionOutcome
+    /// Reads one element of an earlier snapshot again (nil when it is gone or cannot be read alone): a single check
+    /// without walking the tree.
+    func refresh(_ handle: ElementHandle, app: AppRef) async -> UIElement?
+    /// The element that has keyboard focus, read without walking the tree (nil when that is not possible).
+    func focusedElement(_ app: AppRef) async -> UIElement?
     func fileExists(_ path: String) -> Bool
     /// When the file was last written (nil when it does not exist).
     func fileStamp(_ path: String) -> FileStamp?
@@ -262,19 +361,21 @@ public protocol DesktopIO: Sendable {
     func fileText(_ path: String) -> String?
     /// Formatting of the first occurrence of `text` in a text element (nil = the focused element).
     func textStyle(_ app: AppRef, element: ElementHandle?, text: String) async throws -> TextStyle
-    /// The pixel size of a raster image file (nil when it is none or cannot be read).
-    func imageSize(_ path: String) -> (width: Int, height: Int)?
-    /// How an sRGB colour reads back in a capture when an app draws its numbers without colour management (a Qt colour
-    /// swatch on a wide-gamut display); nil when that reads the same.
+    /// How an sRGB colour reads back in a capture when an app draws its numbers without colour management (a custom
+    /// control on a wide-gamut display); nil when that reads the same.
     func uncorrected(_ rgb: (r: Int, g: Int, b: Int)) -> (r: Int, g: Int, b: Int)?
+    /// The run on this app is over: whatever state the desktop put the app in to deliver input (a background app told
+    /// it is active) is taken back. Like a key release, this is cleanup that follows a cancelled run too.
+    func settle(_ app: AppRef) async
 }
 
 extension DesktopIO {
+    public func settle(_ app: AppRef) async {}
+
     public func textStyle(_ app: AppRef, element: ElementHandle?, text: String) async throws -> TextStyle {
         throw DesktopError.unsupported("text styles are not available on this desktop")
     }
 
-    public func imageSize(_ path: String) -> (width: Int, height: Int)? { nil }
 
     public func uncorrected(_ rgb: (r: Int, g: Int, b: Int)) -> (r: Int, g: Int, b: Int)? { nil }
 }
@@ -313,6 +414,10 @@ public enum DesktopError: Error, CustomStringConvertible, Sendable {
 }
 
 public extension DesktopIO {
+    func refresh(_ handle: ElementHandle, app: AppRef) async -> UIElement? { nil }
+
+    func focusedElement(_ app: AppRef) async -> UIElement? { nil }
+
     func watchRegion(_ rect: ScreenRect, app: AppRef?) async throws -> any RegionWatch { try await watchRegion(rect) }
 
     func perform(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference, window: UInt32?) async throws -> ActionOutcome {

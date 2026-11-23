@@ -15,13 +15,13 @@ import Testing
         UIElement(ref: ref, role: role, frame: frame, parentRef: parent, windowRef: "w1", childCount: children)
     }
 
-    @Test func aCanvasHoldingOnlyScrollBarsIsHollow() {
-        let canvas = Self.element("e1", "AXScrollArea", frame: ScreenRect(x: 0, y: 60, width: 800, height: 700), children: 2)
+    @Test func aContentAreaHoldingOnlyScrollBarsIsHollow() {
+        let contentArea = Self.element("e1", "AXScrollArea", frame: ScreenRect(x: 0, y: 60, width: 800, height: 700), children: 2)
         let bars = [Self.element("e2", "AXScrollBar", parent: "e1", frame: ScreenRect(x: 790, y: 60, width: 10, height: 700)),
                     Self.element("e3", "AXScrollBar", parent: "e1", frame: ScreenRect(x: 0, y: 750, width: 800, height: 10))]
-        #expect(MacDesktop.hollowContent(Self.snapshot([canvas] + bars)))
+        #expect(MacDesktop.hollowContent(Self.snapshot([contentArea] + bars)))
         let table = Self.element("e4", "AXLayoutArea", parent: "e1", frame: ScreenRect(x: 0, y: 60, width: 780, height: 680))
-        var filled = canvas
+        var filled = contentArea
         filled.childCount = 3
         #expect(!MacDesktop.hollowContent(Self.snapshot([filled] + bars + [table])))
         let sidebar = Self.element("e5", "AXScrollArea", frame: ScreenRect(x: 800, y: 60, width: 200, height: 300), children: 1)

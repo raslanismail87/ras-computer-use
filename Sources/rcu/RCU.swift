@@ -9,22 +9,23 @@ struct RCU: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "rcu",
         abstract: "Fast macOS computer use for Claude Code and Codex.",
-        subcommands: [MCP.self, Doctor.self, Setup.self, Launch.self, Look.self, Ask.self, Do.self, Act.self, Skills.self, MenuCmd.self, CaptureCmd.self, OCRCmd.self, EventsCmd.self, Harness.self,
-                      Bench.self, Dev.self])
+        subcommands: [MCP.self, Doctor.self, Setup.self, Launch.self, Look.self, Ask.self, Do.self, Act.self, Skills.self,
+                      MenuCmd.self, CaptureCmd.self, OCRCmd.self])
 }
 
 let desktop = MacDesktop()
+
+/// The window the app has focused: the sheet, alert or panel in front, which need not be its largest window. Pictures
+/// of "the app" show this one.
+func focusedWindowId(_ app: AppRef) async -> UInt32? {
+    let head = try? await desktop.snapshot(app, options: SnapshotOptions(allWindows: false, maxElements: 0, maxDepth: 0))
+    return (head?.windows.first(where: \.isFocused) ?? head?.windows.first)?.windowId
+}
 
 func printJSON<T: Encodable>(_ value: T) {
     let enc = JSONEncoder()
     enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
     if let data = try? enc.encode(value), let s = String(data: data, encoding: .utf8) { print(s) }
-}
-
-func percentile(_ values: [Double], _ p: Double) -> Double {
-    guard !values.isEmpty else { return .nan }
-    let sorted = values.sorted()
-    return sorted[min(sorted.count - 1, Int((p * Double(sorted.count - 1)).rounded()))]
 }
 
 func ms(since start: DispatchTime) -> Double { Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6 }
@@ -61,14 +62,21 @@ struct Doctor: AsyncParsableCommand {
             }
         }
         let inception = Secrets.resolveInception()
-        print("inception fallback:  \(inception.key != nil ? "found in \(inception.source ?? "environment")" : "not configured")")
+        let mercury = OpenRouterClient.isMercury(ModelPlanner.model)
+        print("planner model:       \(ModelPlanner.model) (\(mercury ? "Inception's API, or OpenRouter where it serves it" : "OpenRouter"))")
+        print("inception key:       \(inception.key != nil ? "found in \(inception.source ?? "environment")" : "not configured")\(mercury ? "" : " (only a Mercury planner uses it)")")
+        print("judge models:        \(DecisionJudge.primaryModel), \(DecisionJudge.fallbackModel) (more than \(DecisionJudge.primaryMaxImages) images, or when the first fails)")
         print("skills:              \(SkillMemory.defaultDirectory)")
         print("model log:           \(Telemetry.defaultPath)")
         for g in report.guidance { print("→ \(g)") }
         for w in key.warnings { print("→ \(w)") }
         for w in inception.warnings { print("→ \(w)") }
         if key.key == nil { print("→ Run `rcu setup --from <path to .env>` to store OPENROUTER_API_KEY for every host.") }
-        if rejected { print("→ Without an accepted key, planning uses the Inception fallback (if configured) and visual checks are off. Store a working key with `rcu setup --from <path to .env>`.") }
+        if rejected || key.key == nil {
+            let planning = mercury ? (inception.key != nil ? "planning goes to Inception's API only" : "nothing can plan") : "nothing can plan"
+            print("→ Without an accepted OpenRouter key, \(planning) and visual checks are off. Store a working key with `rcu setup --from <path to .env>`.")
+        }
+        if mercury, inception.key == nil { print("→ The Mercury planner needs INCEPTION_API_KEY: OpenRouter no longer serves Mercury.") }
     }
 }
 
@@ -79,28 +87,14 @@ struct Look: AsyncParsableCommand {
     @Flag(help: "Include the menu command index.") var menu = false
     @Option(help: "Token budget for the text rendering.") var budget = 3000
     @Option(help: "Write a JPEG of the app window to this path.") var image: String?
-    @Option(help: "Repeat the snapshot N times and report latency.") var runs = 1
     @Flag var json = false
 
     func run() async throws {
         let target = try await desktop.resolveApp(app)
-        var times: [Double] = []
-        var snap: Snapshot?
-        for _ in 0..<max(1, runs) {
-            let s = try await desktop.snapshot(target, options: SnapshotOptions(allWindows: !focusedOnly))
-            times.append(s.durationMs)
-            snap = s
-        }
-        guard let snap else { return }
+        let snap = try await desktop.snapshot(target, options: SnapshotOptions(allWindows: !focusedOnly, walkAllWindows: !focusedOnly))
         if json { printJSON(snap); return }
         let commands = menu ? try await desktop.menuIndex(target) : []
         print(ObservationRenderer(tokenBudget: budget).render(snap, menu: commands))
-        if runs > 1 {
-            print(String(format: "snapshot: %d elements, p50 %.1f ms, p95 %.1f ms over %d runs", snap.elements.count,
-                         percentile(times, 0.5), percentile(times, 0.95), runs))
-        } else {
-            print(String(format: "(snapshot %d elements in %.1f ms)", snap.elements.count, snap.durationMs))
-        }
         if let image {
             let cap = try await desktop.capture(.window(target, windowId: snap.windows.first?.windowId))
             try desktop.encodeJPEG(cap, maxSide: 1600, quality: 0.85).write(to: URL(fileURLWithPath: image))
@@ -113,13 +107,14 @@ struct MenuCmd: AsyncParsableCommand {
     static let configuration = CommandConfiguration(commandName: "menu", abstract: "List or press an app's menu commands.")
     @Option var app: String?
     @Option(help: "Filter commands containing this text.") var grep: String?
-    @Option(help: "Press the command at this path, e.g. 'Ebene>Neu>Malebene hinzufügen'.") var press: String?
+    @Option(help: "Press the command at this path, e.g. 'File > New'.") var press: String?
 
     func run() async throws {
         let target = try await desktop.resolveApp(app)
         if let press {
             let path = press.split(whereSeparator: { $0 == ">" || $0 == "›" }).map { $0.trimmingCharacters(in: .whitespaces) }
-            let outcome = try await desktop.perform(.menu(path), on: target, preference: .backgroundFirst)
+            let outcome = try await Lifecycle.operation { try await desktop.perform(.menu(path), on: target, preference: .backgroundFirst) }
+            await desktop.settle(target)
             print("pressed \(outcome.note ?? press) via \(outcome.mode.rawValue) in \(String(format: "%.1f", outcome.durationMs)) ms")
             return
         }
@@ -166,27 +161,6 @@ struct OCRCmd: AsyncParsableCommand {
         let boxes = try await desktop.ocr(try parseRect(rect), in: target)
         for b in boxes { print("\"\(b.text)\" @\(b.frame.compact) conf \(String(format: "%.2f", b.confidence))") }
         print(String(format: "(%d boxes in %.1f ms)", boxes.count, ms(since: start)))
-    }
-}
-
-struct EventsCmd: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "events", abstract: "Print an app's accessibility notifications.")
-    @Option var app: String?
-    @Option var seconds = 10.0
-
-    func run() async throws {
-        let target = try await desktop.resolveApp(app)
-        let stream = await desktop.events(for: target)
-        let deadline = Date().addingTimeInterval(seconds)
-        print("listening to \(target.name) for \(seconds) s …")
-        let task = Task {
-            for await e in stream {
-                let lag = Date().timeIntervalSince(e.timestamp) * 1000
-                print("\(String(format: "%.3f", e.timestamp.timeIntervalSince1970)) +\(String(format: "%.2f", lag)) ms \(e.kind.rawValue) \(e.role ?? "") \(e.title ?? "")")
-            }
-        }
-        while Date() < deadline { try await Task.sleep(nanoseconds: 100_000_000) }
-        task.cancel()
     }
 }
 

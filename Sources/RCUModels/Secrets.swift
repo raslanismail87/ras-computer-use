@@ -41,14 +41,18 @@ public enum Secrets {
                 userPath: userInceptionEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
     }
 
-    private static func resolve(variable: String, overrideVariable: String, filename: String,
-                                userPath: String, environment: [String: String], devRoot: String?) -> Resolution {
-        var searched: [String] = []
-        var warnings: [String] = []
-        searched.append("$\(variable)")
-        if let v = environment[variable]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
-            return Resolution(key: v, source: "environment", searched: searched, warnings: warnings)
-        }
+    /// Every file either key may be read from, in the order searched. The list is what callers refuse to read as
+    /// anything else (a program file, an input value), so a new place for a key is added here and nowhere else.
+    public static func keyFiles(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                home: String = NSHomeDirectory(), devRoot: String? = devCheckoutRoot) -> [String] {
+        candidates(overrideVariable: "RCU_ENV_FILE", filename: ".env", userPath: userEnvPath(environment: environment, home: home),
+                   environment: environment, devRoot: devRoot)
+            + candidates(overrideVariable: "RCU_INCEPTION_ENV_FILE", filename: ".env.inception",
+                         userPath: userInceptionEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
+    }
+
+    private static func candidates(overrideVariable: String, filename: String, userPath: String, environment: [String: String],
+                                   devRoot: String?) -> [String] {
         var files: [String] = []
         if let explicit = environment[overrideVariable], !explicit.isEmpty { files.append((explicit as NSString).expandingTildeInPath) }
         files.append(userPath)
@@ -59,6 +63,18 @@ public enum Secrets {
         }
         if let project = environment["CLAUDE_PROJECT_DIR"], !project.isEmpty { files.append(project + "/" + filename) }
         if let devRoot { files.append(devRoot + "/" + filename) }
+        return files
+    }
+
+    private static func resolve(variable: String, overrideVariable: String, filename: String,
+                                userPath: String, environment: [String: String], devRoot: String?) -> Resolution {
+        var searched: [String] = []
+        var warnings: [String] = []
+        searched.append("$\(variable)")
+        if let v = environment[variable]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+            return Resolution(key: v, source: "environment", searched: searched, warnings: warnings)
+        }
+        let files = candidates(overrideVariable: overrideVariable, filename: filename, userPath: userPath, environment: environment, devRoot: devRoot)
         for path in files {
             searched.append(path)
             guard FileManager.default.fileExists(atPath: path) || isSymlink(path) else { continue }

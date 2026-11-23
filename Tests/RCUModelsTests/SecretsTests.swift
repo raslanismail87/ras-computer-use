@@ -70,11 +70,11 @@ import Testing
     }
 
     @Test func installUserEnvWritesOwnerOnlyFile() throws {
-        let src = write("src.env", "OPENROUTER_API_KEY=sk-or-v1-abcdef0123456789\n")
+        let src = write("src.env", "OPENROUTER_API_KEY=sk-or-v1-TESTONLY0000000000000001\n")
         let dest = try Secrets.installUserEnv(from: src, environment: [:], home: dir)
         let attrs = try FileManager.default.attributesOfItem(atPath: dest)
         #expect((attrs[.posixPermissions] as? Int) == 0o600)
-        #expect(Secrets.resolve(environment: [:], home: dir, devRoot: nil).key == "sk-or-v1-abcdef0123456789")
+        #expect(Secrets.resolve(environment: [:], home: dir, devRoot: nil).key == "sk-or-v1-TESTONLY0000000000000001")
     }
 
     @Test func inceptionEnvironmentWinsAndIsIndependentFromOpenRouter() {
@@ -136,7 +136,7 @@ import Testing
     }
 
     @Test func redactionRemovesKeys() {
-        let key = "sk-or-v1-0123456789abcdefABCDEF"
+        let key = "sk-or-v1-TESTONLY0000000000000002"
         let text = "Authorization: Bearer \(key) failed"
         #expect(!Secrets.redact(text, key: key).contains(key))
         #expect(!Secrets.redact("token sk-or-v1-zzzzzzzzzzzz here", key: nil).contains("zzzzzzzzzzzz"))

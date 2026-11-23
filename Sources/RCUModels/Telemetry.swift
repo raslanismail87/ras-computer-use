@@ -22,12 +22,15 @@ public final class Telemetry: @unchecked Sendable {
     private let lock = NSLock()
     private var records: [Record] = []
     private let logURL: URL?
+    /// Where the log lives (nil when nothing is written to disk); other content-free model state sits beside it.
+    public let directory: String?
     private let queue = DispatchQueue(label: "rcu.telemetry")
 
     public static let defaultDirectory = ProcessInfo.processInfo.environment["RCU_LOG_DIR"] ?? (NSHomeDirectory() + "/Library/Logs/ras-computer-use")
     public static var defaultPath: String { defaultDirectory + "/models.jsonl" }
 
     public init(logDirectory: String? = Telemetry.defaultDirectory) {
+        directory = logDirectory
         if let dir = logDirectory {
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
             logURL = URL(fileURLWithPath: dir).appendingPathComponent("models.jsonl")

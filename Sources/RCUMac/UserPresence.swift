@@ -3,7 +3,7 @@ import Foundation
 import RCUCore
 
 /// Tells the person's own mouse and keyboard use apart from ours, so foreground input never fights them: it waits
-/// until they pause, and a drag stops as soon as the real cursor leaves the path being drawn.
+/// until they pause, and a drag stops as soon as the real cursor leaves the intended path.
 enum UserPresence {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var lastOwnPost = 0.0
@@ -38,13 +38,21 @@ enum UserPresence {
     }
 
     static func waitUntilIdle(minIdle: Double = minIdle, timeout: Double = maxWait) async -> Bool {
-        guard enabled else { return true }
+        await idleWait(minIdle: minIdle, timeout: timeout).idle
+    }
+
+    /// Waits (bounded) until the person has paused: `idle` when they did, `waited` when they were using the mouse or
+    /// keyboard as the wait began.
+    static func idleWait(minIdle: Double = minIdle, timeout: Double = maxWait, enabled: Bool = enabled,
+                         sinceInput: @Sendable () -> Double = { secondsSinceUserInput() }) async -> (idle: Bool, waited: Bool) {
+        guard enabled else { return (true, false) }
+        if sinceInput() >= minIdle { return (true, false) }
         let deadline = now() + timeout
-        repeat {
-            if secondsSinceUserInput() >= minIdle { return true }
+        while now() < deadline {
             try? await Task.sleep(nanoseconds: 100_000_000)
-        } while now() < deadline
-        return false
+            if sinceInput() >= minIdle { return (true, true) }
+        }
+        return (false, true)
     }
 
     /// Where the real cursor is now.
