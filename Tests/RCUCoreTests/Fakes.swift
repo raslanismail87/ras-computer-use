@@ -45,6 +45,14 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
     var keyboardStaysIn: String?
     /// Actions that background delivery sends without any visible effect (receipt uncertain).
     var backgroundUncertain: Set<String> = []
+    /// Actions that background delivery reports as not delivered (a readable field that still reads as before).
+    var notDeliveredInBackground: Set<String> = []
+    /// The receipt of a `type` that goes through (typed text read back, or nothing known).
+    var typeReceipt: DeliveryReceipt?
+    enum Cut { case truncated, unanswered }
+    /// Once any input was sent, snapshots are cut like this (the same elements, but no longer proof of what is absent).
+    var cutAfterInput: Cut?
+    private var inputSeen = false
     private(set) var preferences: [DeliveryPreference] = []
     var busy = false
 
@@ -97,8 +105,9 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
                 for i in windows.indices where lazyWindows.contains(windows[i].ref) { windows[i].walked = false }
                 elements.removeAll { $0.windowRef.map(lazyWindows.contains) == true }
             }
+            let cut = inputSeen ? cutAfterInput : nil
             return Snapshot(id: counter, app: app, windows: windows, elements: elements,
-                            focusedRef: elements.first(where: \.focused)?.ref, truncated: false, durationMs: 0.1)
+                            focusedRef: elements.first(where: \.focused)?.ref, truncated: cut != nil, unanswered: cut == .unanswered, durationMs: 0.1)
         }
     }
 
@@ -145,11 +154,14 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
     var onPerform: (@Sendable (PrimitiveAction) -> Void)?
 
     func perform(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference) async throws -> ActionOutcome {
-        lock.withLock { performed.append(action); preferences.append(preference) }
+        lock.withLock { inputSeen = true; performed.append(action); preferences.append(preference) }
         if preference == .backgroundFirst, backgroundUncertain.contains(Self.name(action)) {
             var o = ActionOutcome(mode: .background, durationMs: 0.1)
             o.receipt = .uncertain
             return o
+        }
+        if preference == .backgroundFirst, notDeliveredInBackground.contains(Self.name(action)) {
+            throw DesktopError.notDelivered("simulated: the field still reads as before")
         }
         onPerform?(action)
         if case .menu(let path) = action, let i = state.menu.firstIndex(where: { $0.path == path }) {
@@ -195,6 +207,7 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
             lock.withLock { reactions = next }
         }
         let mode: DeliveryMode = { if case .press = action { return .accessibility }; if case .menu = action { return .accessibility }; return .foreground }()
+        if case .type = action { return ActionOutcome(mode: mode, honored: honored, durationMs: 0.1, receipt: typeReceipt) }
         return ActionOutcome(mode: mode, honored: honored, durationMs: 0.1)
     }
 

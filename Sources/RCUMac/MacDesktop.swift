@@ -31,18 +31,8 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     private var snapshotCounter: UInt64 = 0
     private var registries: [UInt64: [String: AXUIElement]] = [:]
     private var registryOrder: [UInt64] = []
-    /// Per process and kind of input: how many background deliveries in a row showed no effect.
-    private var backgroundMisses: [pid_t: [String: Int]] = [:]
     /// Per app: whether its focused window changed since keystrokes were last made to reach it (see `ensureKeyWindow`).
     private var focusWatch: [pid_t: (task: Task<Void, Never>, changed: Bool)] = [:]
-
-    /// Background delivery of this kind is given up for a process after three deliveries in a row without any effect:
-    /// input that changes nothing visible (a shortcut with nothing to do, Escape with nothing to dismiss) proves
-    /// nothing about the app, and giving up brings the app to the front.
-    private func backgroundWorks(_ pid: pid_t, _ kind: String) -> Bool { lock.withLock { (backgroundMisses[pid]?[kind] ?? 0) < 3 } }
-    private func noteBackground(_ pid: pid_t, _ kind: String, seen: Bool) {
-        lock.withLock { backgroundMisses[pid, default: [:]][kind] = seen ? 0 : (backgroundMisses[pid]?[kind] ?? 0) + 1 }
-    }
     private let shareable = ShareableContentCache()
 
     public init() {}
@@ -507,9 +497,10 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             if taken { return ActionOutcome(mode: outcome.mode, durationMs: ms, note: outcome.note, receipt: .applied) }
             // Text that read the same all along shows the paste did not land there: no success is claimed for it.
             if loan.mark?.before != nil {
-                throw DesktopError.failed("the paste key was sent, but the text with keyboard focus in \(app.name) still read as before "
-                                          + "\(Self.pasteReceiptCeilingMs / 1000) s later (the keys may have reached another window); "
-                                          + "the earlier clipboard content was put back")
+                throw Self.unreceived("the paste key was sent, but the text with keyboard focus in \(app.name) still read as before "
+                                      + "\(Self.pasteReceiptCeilingMs / 1000) s later (the keys may have reached another window); "
+                                      + "the earlier clipboard content was put back",
+                                      mode: outcome.mode, sawEffect: outcome.receipt == .applied, oneKey: true)
             }
             let unseen = "the paste key was sent, but \(app.name)'s focused text showed no sign of it yet; "
                 + "the earlier clipboard content was put back"
@@ -568,7 +559,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             // before the rest is sent, so text aimed at the wrong window costs one stray key, not a line of shortcuts.
             let before = burst ? focusedEl.flatMap(Self.textReading) : nil
             var outcome: ActionOutcome?
-            for (part, units) in Self.typingParts(text, probing: before?.element != nil) {
+            for (index, (part, units)) in Self.typingParts(text, probing: before?.element != nil).enumerated() {
                 let reading = before?.element.flatMap(Self.textReading)
                 let sent = try await keyboard(app: app, preference: preference, window: window, start: start, text: true) { poster, target in
                     try poster.type(part, target: target, perEvent: burst ? 20 : 1)
@@ -580,8 +571,10 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 case true?: outcome?.receipt = .applied
                 case false?:
                     let sentSoFar = part.count < text.count && outcome?.receipt != .applied ? "only its first character was sent" : "it was sent"
-                    throw DesktopError.failed("the \(focusedRole ?? "field") with keyboard focus still reads as before after typing \"\(text.prefix(60))\" "
-                                              + "(\(sentSoFar)): the keys did not reach it; they may have reached another window of \(app.name)")
+                    // Only the first key alone can be sent again: once the first character showed, a repeat would retype it.
+                    throw Self.unreceived("the \(focusedRole ?? "field") with keyboard focus still reads as before after typing \"\(text.prefix(60))\" "
+                                          + "(\(sentSoFar)): the keys did not reach it; they may have reached another window of \(app.name)",
+                                          mode: sent.mode, sawEffect: sent.receipt == .applied, oneKey: index == 0 && part.count == 1)
                 case nil: break
                 }
             }
@@ -635,26 +628,25 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         let points = Self.points(of: action)
         let kind = Self.pointerKind(action)
         let frontmost = Apps.isFrontmost(app.pid)
-        // Addressed to the observed window, pointer input needs neither the cursor nor the front: the window may be
-        // covered, the person keeps their pointer, and a frontmost app is not interrupted either. A hover is the
-        // exception: what it reveals follows the real cursor.
-        let addressed = preference == .backgroundFirst && Background.canAddressWindows && kind != "hover" && backgroundWorks(app.pid, kind)
-        // A window on another Space (or minimized) takes no such input: the app is brought forward, as a person
-        // would switch to it, and gets real input once the window shows.
-        if addressed, let observed = window ?? Background.focusedWindowId(pid: app.pid), Background.window(observed)?.onScreen == true {
+        let observed = preference == .backgroundFirst && kind != "hover" ? (window ?? Background.focusedWindowId(pid: app.pid)) : nil
+        let shown = observed.map { Background.window($0)?.onScreen == true } ?? false
+        if Self.pointerRoute(preference: preference, canAddressWindows: Background.canAddressWindows, hover: kind == "hover", windowShown: shown) == .background,
+           let observed {
             let sheet = Background.sheet(of: observed, pid: app.pid)
             let target = sheet.flatMap { s in s.frame.map { f in !points.isEmpty && points.allSatisfy(f.contains) } == true ? s.id : nil } ?? observed
             // A click acts on the key window of an active app (a first click on an inactive window is often only taken as
             // activation), so the app takes the window for key. A stroke goes to the window as it is: a canvas that
             // gains focus by the stroke's own press would take that press for the focus alone.
             let makeKey = !frontmost && kind != "draw"
+            let unaddressedBefore = Background.unaddressedPosts
             let seen = try await inBackground(app, window: target, around: Self.sample(points), activate: makeKey) { poster, _ in
                 try Self.deliver(action, poster: poster, target: .process(app.pid), windowId: target)
             }
-            guard let seen else { return ActionOutcome(mode: .background, durationMs: elapsed()) }
-            noteBackground(app.pid, kind, seen: seen)
-            return ActionOutcome(mode: .background, durationMs: elapsed(), note: seen ? nil : "no effect of the background pointer input seen yet",
-                                 receipt: seen ? .applied : .uncertain)
+            let unaddressed = Self.unaddressedNote(Background.unaddressedPosts - unaddressedBefore)
+            if let unaddressed { Diagnostics.write("rcu: \(unaddressed) (\(app.name))\n") }
+            guard let seen else { return ActionOutcome(mode: .background, durationMs: elapsed(), note: unaddressed) }
+            let note = [seen ? nil : "no effect of the background pointer input seen yet", unaddressed].compactMap { $0 }.joined(separator: "; ")
+            return ActionOutcome(mode: .background, durationMs: elapsed(), note: note.isEmpty ? nil : note, receipt: seen ? .applied : .uncertain)
         }
         try await yieldToUser()
         try live()
@@ -664,6 +656,36 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             try Self.deliver(action, poster: poster, target: .hid, windowId: nil)
         }
         return ActionOutcome(mode: .foreground, durationMs: elapsed())
+    }
+
+    enum Route: Equatable { case background, frontmostHID, activate }
+
+    /// How pointer input goes, from what is possible alone; nothing an earlier delivery showed or missed changes it.
+    /// Addressed to the observed window, pointer input needs neither the cursor nor the front: the window may be covered,
+    /// the person keeps their pointer, and a frontmost app is not interrupted either. A hover is the exception: what it
+    /// reveals follows the real cursor. A window on another Space (or minimized) takes no such input: the app is brought
+    /// forward, as a person would switch to it, and gets real input once the window shows.
+    static func pointerRoute(preference: DeliveryPreference, canAddressWindows: Bool, hover: Bool, windowShown: Bool) -> Route {
+        preference == .backgroundFirst && canAddressWindows && !hover && windowShown ? .background : .activate
+    }
+
+    /// How keys go: through the HID tap to an app that is already frontmost, else to its shown window in the background,
+    /// else by bringing the app forward. Nothing an earlier delivery showed or missed changes it.
+    static func keyRoute(preference: DeliveryPreference, available: Bool, frontmost: Bool, windowShown: Bool) -> Route {
+        if frontmost { return .frontmostHID }
+        return preference == .backgroundFirst && available && windowShown ? .background : .activate
+    }
+
+    /// Text sent in the background whose readable field still reads as before, while at most one key went out and
+    /// nothing else showed, may never have arrived: the engine may send it once more as real input. Anything else
+    /// (more keys went out, an effect showed, real input) is a plain failure, since a repeat could type it twice.
+    static func unreceived(_ message: String, mode: DeliveryMode, sawEffect: Bool, oneKey: Bool) -> DesktopError {
+        mode == .background && !sawEffect && oneKey ? .notDelivered(message) : .failed(message)
+    }
+
+    /// Pointer events that went to the process alone because their window could not be addressed, said in words.
+    static func unaddressedNote(_ n: Int) -> String? {
+        n > 0 ? "\(n) pointer event(s) could not be addressed to the window and went to the process alone, where apps drop button presses" : nil
     }
 
     static func pointerKind(_ action: PrimitiveAction) -> String {
@@ -778,14 +800,15 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
 
     /// Sends one batch to a background app's window, which the app takes for key from here until the run settles (see
     /// `BackgroundFocus`); the person's own app is not touched. `text` marks a batch that carries text (typing, a paste).
-    /// Returns whether an effect showed within the probe interval.
+    /// Returns whether an effect showed within the probe interval. That is a report: nothing in the desktop routes
+    /// later input on it.
     private func inBackground(_ app: AppRef, window target: CGWindowID, around points: [ScreenPoint] = [], activate: Bool = true,
                               text: Bool = false,
                               _ body: @escaping @Sendable (EventPoster, _ recheck: @escaping @Sendable () throws -> Void) throws -> Void) async throws -> Bool? {
         guard Background.window(target)?.onScreen == true else {
             throw DesktopError.destinationChanged("the observed window of \(app.name) is no longer on screen")
         }
-        let front = activate ? NSWorkspaceFront.pid() : nil
+        let front = activate ? FrontApp.pid() : nil
         let check: @Sendable () throws -> Void = {
             try Self.validateBackground(app: app, window: target, front: front, activated: activate, text: text)
         }
@@ -833,7 +856,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
 
     /// The window-server facts destination checks read; replaced in tests.
     struct WindowFacts: Sendable {
-        var frontmostPid: @Sendable () -> pid_t? = { NSWorkspaceFront.pid() }
+        var frontmostPid: @Sendable () -> pid_t? = { FrontApp.pid() }
         var focusedWindow: @Sendable (pid_t) -> CGWindowID? = { Background.focusedWindowId(pid: $0) }
         var owner: @Sendable (CGWindowID) -> pid_t? = { Background.window($0)?.pid }
         var topWindow: @Sendable (CGPoint) -> (id: CGWindowID, pid: pid_t)? = { p in Background.topWindow(at: p).map { ($0.id, $0.pid) } }
@@ -988,7 +1011,11 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                                _ body: @escaping CheckedBatch) async throws -> ActionOutcome {
         func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6 }
         let aimed = AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute)
-        if Apps.isFrontmost(app.pid) {
+        let frontmost = Apps.isFrontmost(app.pid)
+        let observed = !frontmost && preference == .backgroundFirst ? (window ?? Background.focusedWindowId(pid: app.pid)) : nil
+        let shown = observed.map { Background.window($0)?.onScreen == true } ?? false
+        let route = Self.keyRoute(preference: preference, available: Background.isAvailable, frontmost: frontmost, windowShown: shown)
+        if route == .frontmostHID {
             let waited = try await yieldToUser()
             await ensureKeyWindow(app.pid)
             let aim = Self.keyAim(element: aimed, text: text, waited: waited, activated: false)
@@ -996,13 +1023,11 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             try await EventPoster.shared.run(validate: check) { try body($0, .hid, check) }
             return ActionOutcome(mode: .foreground, durationMs: elapsed())
         }
-        if preference == .backgroundFirst, Background.isAvailable, backgroundWorks(app.pid, "keys"),
-           let observed = window ?? Background.focusedWindowId(pid: app.pid), Background.window(observed)?.onScreen == true {
+        if route == .background, let observed {
             // Made key in the background, the window itself would take the keys its sheet is meant to get.
             let target = Background.sheet(of: observed, pid: app.pid)?.id ?? observed
             let seen = try await inBackground(app, window: target, text: text) { try body($0, .process(app.pid), $1) }
             guard let seen else { return ActionOutcome(mode: .background, durationMs: elapsed()) }
-            noteBackground(app.pid, "keys", seen: seen)
             return ActionOutcome(mode: .background, durationMs: elapsed(), note: seen ? nil : "no effect of the background keystrokes seen yet",
                                  receipt: seen ? .applied : .uncertain)
         }

@@ -18,7 +18,15 @@ enum Apps {
                       bundleId: app.bundleIdentifier, pid: app.processIdentifier, version: version, toolkit: toolkit)
     }
 
-    static func frontmost() -> AppRef? { NSWorkspace.shared.frontmostApplication.map(ref) }
+    static func frontmost() -> AppRef? { frontmostPid().flatMap { NSRunningApplication(processIdentifier: $0) }.map(ref) }
+
+    /// The app that gets the keys: the window server's front process. Launch Services and NSWorkspace also name an app
+    /// that was only marked active (its `AXFrontmost` set) while keys still go to the app before it, the system-wide
+    /// accessibility focus names an app told it is active in the background, and NSWorkspace is not updated at all in a
+    /// process that runs no main run loop.
+    static func frontmostPid() -> pid_t? {
+        Background.frontProcessPid() ?? AX.focusedApplicationPid() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
 
     /// The running app the query names. A name is tried as the app shows it (the running app's localized name), then
     /// as its bundle states it (CFBundleDisplayName and CFBundleName, in the user's languages), then through the
@@ -123,17 +131,20 @@ enum Apps {
         throw DesktopError.appNotReady("pid \(pid) did not become ready within \(Int(timeout)) s")
     }
 
-    static func isFrontmost(_ pid: pid_t) -> Bool { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
+    static func isFrontmost(_ pid: pid_t) -> Bool { frontmostPid() == pid }
 
+    /// Brings the app to the front until it has the keys. Setting `AXFrontmost` comes last: on its own it marks the app
+    /// frontmost for Launch Services while the keys stay with the app before it.
     static func activate(_ pid: pid_t) async throws {
         if isFrontmost(pid) { return }
-        AX.set(AX.app(pid), kAXFrontmostAttribute, kCFBooleanTrue)
+        NSRunningApplication(processIdentifier: pid)?.activate()
         for i in 0..<150 {
             if isFrontmost(pid) { return }
-            if i == 50 { NSRunningApplication(processIdentifier: pid)?.activate() }
+            if i == 30 { Background.setFrontProcess(pid) }
+            if i == 80 { AX.set(AX.app(pid), kAXFrontmostAttribute, kCFBooleanTrue) }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        throw DesktopError.failed("could not bring pid \(pid) to the front")
+        throw DesktopError.failed("could not bring pid \(pid) to the front: the keys stayed with another app")
     }
 }
 

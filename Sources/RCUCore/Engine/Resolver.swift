@@ -10,6 +10,8 @@ public struct ResolvedTarget: Sendable {
     /// (drawn text, a visual mark), which leaves no element to read them from.
     public var containerFrame: ScreenRect?
     public var containerWindow: String?
+    /// The element lies wholly outside its window (scrolled out of view): a pointer at it would miss the window.
+    public var outsideWindow = false
 
     public init(handle: ElementHandle?, element: UIElement?, frame: ScreenRect?, point: ScreenPoint, via: String,
                 containerFrame: ScreenRect? = nil, containerWindow: String? = nil) {
@@ -562,8 +564,13 @@ public struct Resolver: Sendable {
         let frame = el.frame
         // An element can report a frame wider than the window it is shown in (popup list items): click the visible part.
         var point = frame?.center ?? ScreenPoint(x: 0, y: 0)
-        if let f = frame, let w = el.windowRef.flatMap({ s.window($0) })?.frame, let visible = f.intersection(w) { point = visible.center }
-        return ResolvedTarget(handle: ElementHandle(snapshotId: s.id, ref: el.ref), element: el, frame: frame, point: point, via: via)
+        var outside = false
+        if let f = frame, !f.isEmpty, let w = el.windowRef.flatMap({ s.window($0) })?.frame {
+            if let visible = f.intersection(w) { point = visible.center } else { outside = true }
+        }
+        var r = ResolvedTarget(handle: ElementHandle(snapshotId: s.id, ref: el.ref), element: el, frame: frame, point: point, via: via)
+        r.outsideWindow = outside
+        return r
     }
 
     // MARK: Scoring

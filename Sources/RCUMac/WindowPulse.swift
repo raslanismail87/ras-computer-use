@@ -18,6 +18,23 @@ final class WindowPulse: NSObject, SCStreamOutput, @unchecked Sendable {
     static let threshold: Float = 1.0
     /// A pulse nobody asked for this long stops capturing.
     static let idleMs = 2_500
+    /// The pulse of the window acted on last keeps capturing this long, so a host that thinks between calls finds its
+    /// stream running instead of waiting for a new one before each input (`RCU_CAPTURE_WARM_MS`; 0 keeps it no longer
+    /// than any other).
+    static let warmMs = warmSetting(ProcessInfo.processInfo.environment["RCU_CAPTURE_WARM_MS"])
+    static let maxWarmMs = 120_000
+
+    static func warmSetting(_ setting: String?) -> Int {
+        guard let s = setting?.trimmingCharacters(in: .whitespaces), !s.isEmpty else { return 20_000 }
+        guard let v = Int(s) else { return 20_000 }
+        return min(max(v, 0), maxWarmMs)
+    }
+
+    /// Whether a pulse last used at `lastUse` has been left alone too long at `now` (uptime nanoseconds).
+    static func expired(lastUse: UInt64, now: UInt64, newest: Bool, idleMs: Int = idleMs, warmMs: Int = warmMs) -> Bool {
+        let keep = UInt64(newest ? max(idleMs, warmMs) : idleMs) * 1_000_000
+        return now > lastUse && now - lastUse > keep
+    }
 
     let windowId: CGWindowID
     /// The window's frame when the stream started; tiles map onto it.
@@ -115,9 +132,9 @@ final class WindowPulse: NSObject, SCStreamOutput, @unchecked Sendable {
 
     func touch() { lock.withLock { lastUse = .now() } }
 
-    var idle: Bool {
-        lock.withLock { waiters.isEmpty && DispatchTime.now().uptimeNanoseconds - lastUse.uptimeNanoseconds > UInt64(Self.idleMs) * 1_000_000 }
-    }
+    var lastUsed: UInt64 { lock.withLock { lastUse.uptimeNanoseconds } }
+
+    var busy: Bool { lock.withLock { !waiters.isEmpty } }
 
     var isStopped: Bool { lock.withLock { stopped } }
 
@@ -193,10 +210,14 @@ final class WindowPulse: NSObject, SCStreamOutput, @unchecked Sendable {
 }
 
 /// The pulses in use, one per window. A pulse is started on first use and stops once nobody has asked it anything
-/// for a while, so a burst of actions shares one stream and an idle process captures nothing.
+/// for a while, so a burst of actions shares one stream. The window acted on last keeps its stream for
+/// `WindowPulse.warmMs`; a process that has not acted for longer captures nothing.
 actor WindowPulses {
     static let shared = WindowPulses()
     private var pulses: [CGWindowID: WindowPulse] = [:]
+    /// Each pulse's window as the window server placed it when the pulse started. ScreenCaptureKit's frame of the same
+    /// window can differ by a point or two, so a move is told by the window server's bounds alone.
+    private var placed: [CGWindowID: CGRect] = [:]
     private var starting: [CGWindowID: Task<WindowPulse?, Never>] = [:]
     private var sweeper: Task<Void, Never>?
     private let shareable = ShareableContentCache()
@@ -205,15 +226,17 @@ actor WindowPulses {
     func pulse(pid: pid_t, window: CGWindowID) async -> WindowPulse? {
         if let p = pulses[window] {
             // A moved or resized window no longer matches the tiles: its pulse starts over.
-            if !p.isStopped, let now = Background.window(window)?.bounds, Self.same(now, p.frame) {
+            if !p.isStopped, let now = Background.window(window)?.bounds, let then = placed[window], Self.same(now, then) {
                 // Handed out, it is in use again: the sweeper must not take it for idle before the caller marks it.
                 p.touch()
                 return p
             }
             pulses[window] = nil
+            placed[window] = nil
             await p.stop()
         }
         if let running = starting[window] { return await running.value }
+        let bounds = Background.window(window)?.bounds
         let shareable = self.shareable
         let task = Task<WindowPulse?, Never> {
             try? await bounded(ms: 1200, "the window's capture stream", orRelease: { await $0.stop() }) {
@@ -225,6 +248,7 @@ actor WindowPulses {
         starting[window] = nil
         if let made {
             pulses[window] = made
+            placed[window] = bounds
             sweep()
         }
         return made
@@ -242,11 +266,17 @@ actor WindowPulses {
 
     private func sweepEnded() { sweeper = nil; if !pulses.isEmpty { sweep() } }
 
-    /// Stops idle pulses; false when none is left.
+    /// Stops idle pulses and those of windows that closed; false when none is left.
     private func dropIdle() async -> Bool {
-        for (id, p) in pulses where p.idle || p.isStopped {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let newest = pulses.max { $0.value.lastUsed < $1.value.lastUsed }?.key
+        for (id, p) in pulses where p.isStopped || Background.window(id) == nil
+            || !p.busy && WindowPulse.expired(lastUse: p.lastUsed, now: now, newest: id == newest) {
             // `pulse(pid:window:)` may have put a new pulse in its place while an earlier stop was awaited.
-            if pulses[id] === p { pulses[id] = nil }
+            if pulses[id] === p {
+                pulses[id] = nil
+                placed[id] = nil
+            }
             await p.stop()
         }
         return !pulses.isEmpty

@@ -178,7 +178,7 @@ public enum ToolCatalog {
                     "success_criterion": ["type": "string", "description": "Optional extra condition that must hold at the end."],
                     "inputs": inputsProperty,
                     "allow": allowProperty,
-                    "foreground": ["type": "boolean", "description": "Use foreground input instead of background-first delivery."],
+                    "foreground": ["type": "boolean", "description": "Send pointer and key input as real input from the start: the app comes to the front and the real pointer and keyboard are used. Accessibility actions (presses, value writes, text inserted into AppKit fields) are still used where they apply. For an app that ignores background input; without it, input that shows no effect stays in the background."],
                     "time_budget_ms": budgetProperty,
                     "max_steps": ["type": "integer", "minimum": 1, "maximum": .number(Double(GoalArguments.maxSteps)),
                                   "description": .string("Most steps the run may execute (default \(GoalArguments.defaultDoSteps)).")],
@@ -250,7 +250,7 @@ public enum ToolCatalog {
                     "app": appProperty,
                     "inputs": inputsProperty,
                     "allow": allowProperty,
-                    "foreground": ["type": "boolean", "description": "Use foreground input instead of background-first delivery."],
+                    "foreground": ["type": "boolean", "description": "Send pointer and key input as real input from the start: the app comes to the front and the real pointer and keyboard are used. Accessibility actions (presses, value writes, text inserted into AppKit fields) are still used where they apply. For an app that ignores background input; without it, input that shows no effect stays in the background."],
                     "time_budget_ms": budgetProperty,
                     "max_steps": ["type": "integer", "minimum": 1, "maximum": .number(Double(GoalArguments.maxSteps)),
                                   "description": .string("Most steps the run may execute (default \(GoalArguments.defaultActSteps)); a draw or paste is one step whatever its size.")],
@@ -328,7 +328,9 @@ public enum ToolCatalog {
     Result: `completed` means every step ran and its own checks held, but the program named no outcome (no `done:`), \
     so none was checked; `succeeded` means the `done:` outcome was verified; `needs_confirmation`, `needs_help` and \
     `failed` are as for `do`. Pointer and keyboard input reach windows in the background without moving the cursor \
-    or taking focus. A call still working after about 55 s returns a job id for `job`.
+    or taking focus. Input that shows no effect stays in the background and is not sent again; a step whose \
+    expectation fails while the app shows no change, or typed or pasted text its readable field did not show after \
+    the first key, is sent once more as real input. A call still working after about 55 s returns a job id for `job`.
     """
 
     public static func named(_ name: String) -> ToolDefinition? { all.first { $0.name == name } }

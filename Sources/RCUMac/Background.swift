@@ -6,7 +6,8 @@ import RCUCore
 
 /// Process-targeted event delivery without activating the target app, in the style of yabai / cua-driver:
 /// SkyLight event records make the target AppKit-active and key while the user's frontmost app stays frontmost.
-/// Every symbol is resolved at runtime; when any is missing, `isAvailable` is false and callers use the foreground.
+/// Every symbol is resolved at runtime; when any is missing, or the event record fails rcu's layout self-test,
+/// `isAvailable` is false and callers use the foreground.
 enum Background {
     private typealias PostEventRecordTo = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>) -> CGError
     private typealias EventPostToPid = @convention(c) (pid_t, CGEvent) -> Void
@@ -18,14 +19,72 @@ enum Background {
     private static let postRecord: PostEventRecordTo? = dlsym(skyLight, "SLPSPostEventRecordTo").map { unsafeBitCast($0, to: PostEventRecordTo.self) }
     private static let slPost: EventPostToPid? = dlsym(skyLight, "SLEventPostToPid").map { unsafeBitCast($0, to: EventPostToPid.self) }
     private static let getPSN: GetProcessForPIDFn? = dlsym(appServices, "GetProcessForPID").map { unsafeBitCast($0, to: GetProcessForPIDFn.self) }
+    private typealias SetFrontProcessFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, CGWindowID, UInt32) -> CGError
+    private static let setFront: SetFrontProcessFn? = dlsym(skyLight, "_SLPSSetFrontProcessWithOptions").map { unsafeBitCast($0, to: SetFrontProcessFn.self) }
+
+    /// Asks the window server to make the app the front process, as a click on one of its windows would.
+    static func setFrontProcess(_ pid: pid_t) {
+        guard let setFront, var p = psn(pid) else { return }
+        // kCPSUserGenerated: the request counts as the person's, which cooperative activation does not decline.
+        _ = setFront(&p, 0, 0x200)
+    }
+
+    private typealias GetFrontProcessFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>) -> CGError
+    private typealias GetProcessPIDFn = @convention(c) (UnsafePointer<ProcessSerialNumber>, UnsafeMutablePointer<pid_t>) -> OSStatus
+    private static let getFront: GetFrontProcessFn? = dlsym(skyLight, "_SLPSGetFrontProcess").map { unsafeBitCast($0, to: GetFrontProcessFn.self) }
+    private static let getPID: GetProcessPIDFn? = dlsym(appServices, "GetProcessPID").map { unsafeBitCast($0, to: GetProcessPIDFn.self) }
+
+    /// The window server's front process, the one that gets the keys. An app told it is active in the background, or
+    /// marked frontmost through accessibility alone, is not it. Nil when it cannot be read.
+    static func frontProcessPid() -> pid_t? {
+        guard let getFront, let getPID else { return nil }
+        var p = ProcessSerialNumber()
+        var pid: pid_t = 0
+        guard getFront(&p) == .success, getPID(&p, &pid) == noErr, pid > 0 else { return nil }
+        return pid
+    }
 
     private static let getRecord: GetEventRecord? = (dlsym(skyLight, "SLEventGetEventRecord") ?? dlsym(appServices, "CGEventGetEventRecord"))
         .map { unsafeBitCast($0, to: GetEventRecord.self) }
 
-    static var isAvailable: Bool { postRecord != nil && slPost != nil && getPSN != nil }
+    /// `makeActive` and `makeKey` post records of the layout `recordLayout` checks.
+    static var isAvailable: Bool { postRecord != nil && slPost != nil && getPSN != nil && recordLayout != false }
 
     /// Whether pointer events can be addressed to one window of a process (see `post(_:to:window:)`).
-    static var canAddressWindows: Bool { postRecord != nil && getPSN != nil && getRecord != nil }
+    static var canAddressWindows: Bool { postRecord != nil && getPSN != nil && getRecord != nil && recordLayout == true }
+
+    /// Whether the window server's event record has the layout rcu reads and writes (its size and type where rcu
+    /// expects them), checked once on a synthetic button press. Nil when no record can be read. When it fails, an
+    /// event addressed to a window would go to the process alone, where apps drop button presses: input goes to the
+    /// front instead.
+    static let recordLayout: Bool? = {
+        guard let getRecord else { return nil }
+        // Opens the window-server connection a record is read through.
+        _ = CGMainDisplayID()
+        var fits = false
+        if let e = CGEvent(mouseEventSource: CGEventSource(stateID: .privateState), mouseType: .leftMouseDown,
+                           mouseCursorPosition: .zero, mouseButton: .left) {
+            var b = [UInt8](repeating: 0, count: recordSize + 8)
+            fits = b.withUnsafeMutableBytes { getRecord(e, $0.baseAddress!, recordSize) } == .success && recordFits(b, type: .leftMouseDown)
+        }
+        if !fits {
+            Diagnostics.write("rcu: the window server's event record layout is not the one rcu writes; background input is off and input goes to the front\n")
+        }
+        return fits
+    }()
+
+    /// Whether a record read from the window server has rcu's layout for an event of `type`.
+    static func recordFits(_ bytes: [UInt8], type: CGEventType) -> Bool {
+        bytes.count > 0x08 && Int(bytes[0x04]) == recordSize && UInt32(bytes[0x08]) == type.rawValue
+    }
+
+    private static let unaddressedLock = NSLock()
+    nonisolated(unsafe) private static var unaddressed = 0
+
+    /// How many pointer events so far could not be addressed to their window and went to the process alone.
+    static var unaddressedPosts: Int { unaddressedLock.withLock { unaddressed } }
+
+    static func noteUnaddressed() { unaddressedLock.withLock { unaddressed += 1 } }
 
     static func post(_ event: CGEvent, to pid: pid_t) {
         if let slPost { slPost(pid, event) } else { event.postToPid(pid) }
@@ -59,7 +118,7 @@ enum Background {
         guard let getRecord, let postRecord, var p = psn(pid), let origin = origin(of: window) else { return false }
         var b = [UInt8](repeating: 0, count: recordSize + 8)
         guard b.withUnsafeMutableBytes({ getRecord(event, $0.baseAddress!, recordSize) }) == .success,
-              Int(b[0x04]) == recordSize, UInt32(b[0x08]) == event.type.rawValue else { return false }
+              recordFits(b, type: event.type) else { return false }
         let at = event.location
         withUnsafeBytes(of: Double(at.x - origin.x)) { for (i, v) in $0.enumerated() { b[0x20 + i] = v } }
         withUnsafeBytes(of: Double(at.y - origin.y)) { for (i, v) in $0.enumerated() { b[0x28 + i] = v } }
@@ -204,6 +263,6 @@ enum Background {
 
 }
 
-enum NSWorkspaceFront {
-    static func pid() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+enum FrontApp {
+    static func pid() -> pid_t? { Apps.frontmostPid() }
 }

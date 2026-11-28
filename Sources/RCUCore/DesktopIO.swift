@@ -212,6 +212,38 @@ public enum PrimitiveAction: Sendable, Hashable {
     case selectText(ElementHandle?, String)
 }
 
+/// A kind of event input whose background delivery an app may drop, as opposed to accessibility actions.
+public enum InputKind: Hashable, Sendable, CustomStringConvertible {
+    /// A click by button and count (a count of three or more is a triple click).
+    case click(MouseButton, count: Int)
+    case drag, draw, scroll, keys
+
+    public var description: String {
+        switch self {
+        case .click(let b, let n): return (n >= 3 ? "triple " : n == 2 ? "double " : "") + (b == .left ? "" : "\(b.rawValue) ") + "clicks"
+        case .drag: return "drags"
+        case .draw: return "strokes"
+        case .scroll: return "scrolls"
+        case .keys: return "keys"
+        }
+    }
+}
+
+extension PrimitiveAction {
+    /// The kind of event input the action sends; nil for accessibility actions, a menu command (which may go by a
+    /// press), a hover (always real input) and a key release (it goes wherever its press went).
+    public var inputKind: InputKind? {
+        switch self {
+        case .click(_, let b, let n, _): return .click(b, count: min(max(n, 1), 3))
+        case .drag: return .drag
+        case .draw: return .draw
+        case .scroll: return .scroll
+        case .key, .keyDown, .type, .paste: return .keys
+        case .hover, .keyUp, .press, .setValue, .focus, .raise, .menu, .selectText: return nil
+        }
+    }
+}
+
 public enum DeliveryMode: String, Codable, Sendable {
     case accessibility
     case background
@@ -229,7 +261,8 @@ public enum DeliveryHints {
 public enum DeliveryReceipt: String, Codable, Sendable {
     /// An effect of the input was observed (a notification or changed pixels in the target window).
     case applied
-    /// The input was sent but no effect was seen yet: it may be delayed, or the app may have dropped it.
+    /// The input was sent but no effect was seen yet: it may be on its way, have nothing to show, or have been
+    /// dropped. It is never by itself a reason to send input again or to switch to real input.
     case uncertain
 }
 
@@ -252,7 +285,9 @@ public struct ActionOutcome: Codable, Sendable {
 }
 
 public enum DeliveryPreference: String, Codable, Sendable {
-    /// Try accessibility and background delivery first, fall back to the foreground (default).
+    /// Accessibility first, then input addressed to the app's window (default). Real input is used only where background
+    /// delivery cannot work (a hover, a window on another Space or minimized, no window addressing, keys to a frontmost
+    /// app), and by the engine on evidence that a step's background input was not applied.
     case backgroundFirst
     /// Activate the app and use foreground input (apps that reject background input).
     case foreground
@@ -395,6 +430,10 @@ public enum DesktopError: Error, CustomStringConvertible, Sendable {
     case cancelled(String)
     /// The app or window that was observed is no longer the one input would reach; nothing was sent.
     case destinationChanged(String)
+    /// Text sent in the background whose readable destination still reads as before, while at most one key went out
+    /// and nothing else showed. The engine may send it once more as real input after the silence and unchanged look
+    /// that prove a drop.
+    case notDelivered(String)
 
     public var description: String {
         switch self {
@@ -409,6 +448,7 @@ public enum DesktopError: Error, CustomStringConvertible, Sendable {
         case .refused(let s): return "refused: \(s)"
         case .timeout(let s): return "timed out: \(s)"
         case .failed(let s): return "failed: \(s)"
+        case .notDelivered(let s): return "not delivered: \(s)"
         }
     }
 }

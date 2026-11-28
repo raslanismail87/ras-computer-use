@@ -200,11 +200,21 @@ import Testing
         b.add("AXMenuItem", "Red", frame: ScreenRect(x: 200, y: 40, width: 80, height: 22), actions: ["AXPress", "AXPick", "AXCancel"])
         let text = ObservationRenderer(includeFrames: false).render(b.snapshot())
         #expect(text.contains("AXGroup \"Visible\" [press]\n"))
-        #expect(text.contains("AXGroup \"Below the fold\" [press,reveal]"))
+        #expect(text.contains("AXGroup \"Below the fold\" [out of view,press,reveal]"))
         #expect(text.contains("AXImage \"Photo\" [menu]"))
         #expect(text.contains("AXPopUpButton \"Zoom\" [press,menu]"))
         #expect(text.contains("AXMenuButton \"Share\" [press,menu]"))
         #expect(text.contains("AXIncrementor \"Width\" value=\"10\" [inc,dec]"))
         #expect(text.contains("AXMenuItem \"Red\" [press,pick,cancel]"))
+    }
+
+    @Test func aControlScrolledOutOfItsWindowSaysSoWithoutOfferingToReveal() {
+        var b = TreeBuilder()
+        let area = b.add("AXScrollArea", "Pane", frame: ScreenRect(x: 0, y: 0, width: 400, height: 300))
+        b.add("AXButton", "Sharing", parent: area, frame: ScreenRect(x: 10, y: 700, width: 100, height: 40), actions: ["AXPress"])
+        b.add("AXButton", "About", parent: area, frame: ScreenRect(x: 10, y: 100, width: 100, height: 40), actions: ["AXPress"])
+        let text = ObservationRenderer(includeFrames: false).render(b.snapshot())
+        #expect(text.contains("AXButton \"Sharing\" [out of view,press]"), "\(text)")
+        #expect(text.contains("AXButton \"About\" [press]"))
     }
 }

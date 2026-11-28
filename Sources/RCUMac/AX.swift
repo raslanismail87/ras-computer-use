@@ -261,6 +261,15 @@ enum AX {
         return el
     }
 
+    /// The process of the app that has the keyboard, by the system-wide accessibility focus; nil when it cannot be read.
+    static func focusedApplicationPid() -> pid_t? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, messagingTimeout)
+        guard let app = element(system, kAXFocusedApplicationAttribute) else { return nil }
+        var pid: pid_t = 0
+        return AXUIElementGetPid(app, &pid) == .success && pid > 0 ? pid : nil
+    }
+
     private typealias GetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
     private static let getWindowFn: GetWindowFn? = {
         guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }

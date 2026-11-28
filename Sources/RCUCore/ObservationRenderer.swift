@@ -159,8 +159,8 @@ public struct ObservationRenderer: Sendable {
         return el.label != nil || el.role == "AXImage" || el.role == "AXWebArea"
     }
 
-    /// One element's line. `canvas` marks a drawing surface; `outOfView` an element scrolled out of sight that offers to
-    /// scroll itself back.
+    /// One element's line. `canvas` marks a drawing surface; `outOfView` an element scrolled out of sight (the pointer
+    /// cannot reach it until it is scrolled into view, or it offers to scroll itself back: "reveal").
     func describe(_ el: UIElement, browser: Bool = false, canvas: Bool = false, outOfView: Bool = false) -> String {
         var s = "\(el.ref) \(el.role)"
         if let sub = el.subrole, sub != "AXUnknown" { s += "/\(sub.replacingOccurrences(of: "AX", with: ""))" }
@@ -180,6 +180,7 @@ public struct ObservationRenderer: Sendable {
         if let id = el.identifier, !id.isEmpty, id.count < 60 { s += " id=\(id)" }
         if includeFrames, let f = el.frame { s += " @\(f.compact)" }
         var flags = Self.state(el)
+        if outOfView { flags.append("out of view") }
         if canvas { flags.append("canvas") }
         // The context menu and scrolling into view are offered by nearly everything: they are told only where they
         // are the way to use the element.
@@ -625,7 +626,7 @@ public struct ObservationRenderer: Sendable {
         /// Scrolled out of its window or of a scroll area it is in.
         private func outOfView(_ i: Int) -> Bool {
             let el = tree.elements[i]
-            guard el.actions.contains("AXScrollToVisible"), let f = el.frame, !f.isEmpty else { return false }
+            guard let f = el.frame, !f.isEmpty else { return false }
             var visible = windows[window]?.frame
             for a in tree.ancestors(of: i) where tree.elements[a].role == "AXScrollArea" {
                 guard let af = tree.elements[a].frame else { continue }

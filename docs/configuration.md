@@ -63,6 +63,7 @@ rcu doctor
 | `RCU_YIELD` | on | `0` stops foreground input from waiting while someone is using the mouse or keyboard. |
 | `RCU_YIELD_WAIT` | `20` | Seconds that foreground input waits for the person to pause (one second of idle) before giving up. |
 | `RCU_AX_WORKERS` | `2` | Parallel accessibility readers per snapshot. |
+| `RCU_CAPTURE_WARM_MS` | `20000` | How long the window acted on last keeps its low-resolution capture stream after the last input, so the next call does not wait for a new one before its input (about 150 ms or more). macOS shows its screen-recording indicator while the stream runs. `0` stops it after 2.5 s like any other; at most 120000. |
 | `RCU_SKILLS_DIR` | `~/Library/Application Support/ras-computer-use/skills` | Where learned skills are stored. |
 | `RCU_LOG_DIR` | `~/Library/Logs/ras-computer-use` | Where the model log (`models.jsonl`: latency, tokens, cost; no content) is written. |
 

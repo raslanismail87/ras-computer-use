@@ -31,7 +31,7 @@ func parseAllow(_ s: String?) throws -> Set<RiskClass> {
 struct RunOptions: ParsableArguments {
     @Option(help: "App name, bundle id or pid (default: frontmost).") var app: String?
     @Option(help: "Allowed risk classes, comma separated (delete, overwrite, send, purchase, discard, quit, system, settings).") var allow: String?
-    @Flag(help: "Use foreground input instead of background-first delivery.") var foreground = false
+    @Flag(help: "Send pointer and key input as real input from the start: the app comes to the front and the real pointer and keyboard are used. Accessibility actions are still used where they apply.") var foreground = false
     @Option(help: "Time the run may take, in milliseconds.") var budgetMs = GoalArguments.defaultBudgetMs
     @Option(help: "Most steps the run may execute (default: 40 for do, 200 for act).") var maxSteps: Int?
     @Option(name: .customLong("input"), help: "A named value used as {name}: name=value, or name=@/path/to/file (repeatable).") var inputs: [String] = []

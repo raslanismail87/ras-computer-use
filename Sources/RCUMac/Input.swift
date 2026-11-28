@@ -45,7 +45,10 @@ final class EventPoster: @unchecked Sendable {
             e.post(tap: .cghidEventTap)
         case .process(let pid): Background.post(e, to: pid)
         case .window(let pid, let id):
-            if !Background.post(e, to: pid, window: id) { Background.post(e, to: pid) }
+            if !Background.post(e, to: pid, window: id) {
+                Background.noteUnaddressed()
+                Background.post(e, to: pid)
+            }
         }
     }
 

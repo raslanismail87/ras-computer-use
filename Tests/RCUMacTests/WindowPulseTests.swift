@@ -40,4 +40,30 @@ import Testing
         #expect(!WindowPulse.differs(before, after, [5 * g + 5]))
         #expect(!WindowPulse.differs(before, [Float](repeating: 0, count: 16), [0]))
     }
+
+    static let second: UInt64 = 1_000_000_000
+
+    @Test func theWindowActedOnLastKeepsItsStreamThroughAPause() {
+        let used: UInt64 = 100 * Self.second
+        // Four seconds of a host thinking: the newest pulse is still running, an older one has stopped.
+        #expect(!WindowPulse.expired(lastUse: used, now: used + 4 * Self.second, newest: true, idleMs: 2_500, warmMs: 20_000))
+        #expect(WindowPulse.expired(lastUse: used, now: used + 4 * Self.second, newest: false, idleMs: 2_500, warmMs: 20_000))
+        // Past the warm time it stops too.
+        #expect(WindowPulse.expired(lastUse: used, now: used + 21 * Self.second, newest: true, idleMs: 2_500, warmMs: 20_000))
+        // Without a warm time the newest pulse is idle like any other, and a warm time never shortens the idle one.
+        #expect(WindowPulse.expired(lastUse: used, now: used + 4 * Self.second, newest: true, idleMs: 2_500, warmMs: 0))
+        #expect(!WindowPulse.expired(lastUse: used, now: used + 2 * Self.second, newest: true, idleMs: 2_500, warmMs: 0))
+        // A use stamped after the sweep's clock reading is no idleness.
+        #expect(!WindowPulse.expired(lastUse: used, now: used - Self.second, newest: false, idleMs: 2_500, warmMs: 0))
+    }
+
+    @Test func theWarmTimeIsReadWithinBounds() {
+        #expect(WindowPulse.warmSetting(nil) == 20_000)
+        #expect(WindowPulse.warmSetting(" ") == 20_000)
+        #expect(WindowPulse.warmSetting("seven") == 20_000)
+        #expect(WindowPulse.warmSetting("0") == 0)
+        #expect(WindowPulse.warmSetting(" 5000 ") == 5_000)
+        #expect(WindowPulse.warmSetting("-3") == 0)
+        #expect(WindowPulse.warmSetting("999999") == WindowPulse.maxWarmMs)
+    }
 }

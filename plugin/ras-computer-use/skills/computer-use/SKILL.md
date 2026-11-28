@@ -5,7 +5,7 @@ description: Use when a task needs a macOS app's UI (documents, spreadsheets, dr
 
 # Computer use on macOS
 
-The `computer` MCP server drives Mac apps through accessibility, keyboard and mouse. Pointer and keyboard input reach an app's window while it is in the background: the cursor does not move, the user's frontmost app stays in front and keeps keyboard focus. Screenshots (`look` with `image: true`, `ask`) also work on windows that are covered or in the background. An app that ignores background input is brought to the front for that step; `foreground: true` asks for that from the start.
+The `computer` MCP server drives Mac apps through accessibility, keyboard and mouse. Pointer and keyboard input reach an app's window while it is in the background: the cursor does not move, the user's frontmost app stays in front and keeps keyboard focus. Screenshots (`look` with `image: true`, `ask`) also work on windows that are covered or in the background. Input that shows no visible effect stays in the background: it is not sent again, and the app is not brought to the front for it. Only these are sent once more as real input (the app comes to the front and the pointer moves), and only after the app stayed silent for 2 s and shows no change: a step whose expectation failed; typed or pasted text that its readable field did not show after the first key; and, in `do`, a double or right click with no visible effect. When that repeat proves its effect, the rest of the call sends that kind of input the same way. Pass `foreground: true` for an app that ignores background input.
 
 ## Which tool
 
@@ -35,6 +35,7 @@ done: style "Agenda" bold
 
 - Targets: `e12` (a ref from the latest `look`; refs are renumbered by every `look`), `w1` (a window), `@AXButton"Save"`, `text"visible text"`, `mark"description"` (an unlabeled control, found visually), `e42@(0.3,0.6)` or `w1@(0.5,0.5)` (a point as fractions of an element or window), `(x,y)` (screen points).
 - `click`, `dclick`, `rclick`, `drag`, `scroll` and `draw` take modifiers: `click e5 with shift`, `drag e3 e9 with option+cmd`. `keydown shift` … `keyup shift` holds a key across steps.
+- An expectation is also what lets a step go once more as real input when the app shows no change; a step without one is sent once. The exception is typed or pasted text that its readable field did not show after the first key: it is typed once more as real input after 2 s of silence and an unchanged look. A `dclick` or `rclick` without an expectation is not resent in `act`: write `dclick e5 -> exists @AXTextField`.
 - Formatting is checked on the text, not on the button that sets it: `style T "text" bold,centered,24pt` (traits: `bold`, `italic`, `underline`, `strikethrough`, `regular`, `left`, `centered`, `right`, `justified`, `<N>pt`, `font=<name>`, `!` for not).
 - `time_budget_ms` (default 45000, at most 600000) and `max_steps` (default 200) bound the run. `image: true` attaches a JPEG of the app's focused window after the run.
 - A program too large to inline goes into a text file passed as `program_file` (a regular file you own).
@@ -71,7 +72,7 @@ with `inputs: {"rows": "Item\tQty\nApples\t3\nPears\t5"}`. For a few cells, `typ
 
 ## Reading the result
 
-- `succeeded`: the outcome was verified (`verification: verified`): files the goal saves were written by this call, values and text styles were read back.
+- `succeeded`: the outcome was verified (`verification: verified`): files the goal saves were written by this call, values and text styles were read back. When the only evidence was a window or field that opened, or text the run typed itself, a look at the screen confirmed the goal's result.
 - `succeeded` with `verification: answer_shown`: a question was answered from what the app shows; the steps were checked, the answer was not. Judge whether it answers the question before relying on it.
 - `needs_help` with "step N failed: …" (`act`): the program stopped at the first step whose expectation did not hold; later steps did not run.
 - `needs_help` with "stopped before step N": the plan wanted to open a document you did not name (from a recent-documents menu or an Open panel). Name the document in the goal, or open it yourself with `act`.
@@ -80,6 +81,7 @@ with `inputs: {"rows": "Item\tQty\nApples\t3\nPears\t5"}`. For a few cells, `typ
 - `needs_confirmation`: an irreversible or persistent step (delete, overwrite, send, purchase, discard, quit, System Settings, or an app's own preferences as `settings`) is waiting. Ask the user. Re-call with `allow: ["overwrite"]` (the named class) only after they approve. Replacing a file the same run created is not asked about.
 - `needs_help` or `failed` otherwise: the result lists the steps, the reason and the current state, with a picture of the app's focused window (left out when the run used up its time and the picture could not be taken before the call had to be answered; `look(image: true)` gets it). Fix the goal or program (clearer values, a precondition) and retry once, or tell the user.
 - A `cancelled:` line means the call stopped acting (cancelled or out of time); steps listed before it may already have taken effect.
+- A summary that names steps which "showed no effect in the background and were not sent again" means nothing proved those inputs arrived: check with `look`, then give the steps expectations or call again with `foreground: true`.
 
 Results without a picture also carry the same facts as structured content (`status`, `summary`, `verification`, `steps`, `timing`).
 
@@ -96,4 +98,5 @@ A call is answered when its run ends, which is at most a few seconds after its t
 - "permission missing": the host app (Claude, Terminal, Codex) needs Accessibility and Screen Recording in System Settings › Privacy & Security. The user grants these; you cannot.
 - "planner unavailable": no model key is configured. The user runs `rcu setup --from <path to .env>` once. `look` and `act` programs without `mark` or `check` work without a key.
 - An app is named as the system shows it (its name in the user's language also works), by bundle id or by pid. An app outside the Applications folders is found by the name of its bundle (`Simulator`), as `open -a` finds it.
+- A summary saying the app "did not take background …" means the call switched that input to real input; pass `foreground: true` next time.
 - Diagnostics: the user can run `rcu doctor` in a terminal.

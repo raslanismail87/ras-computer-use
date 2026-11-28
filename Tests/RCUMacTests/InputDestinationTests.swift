@@ -380,3 +380,35 @@ final class Readings: @unchecked Sendable {
         #expect(KeyMap.commandKeys(characters: russian, translate: Self.translate).isEmpty)
     }
 }
+
+@Suite struct DeliveryRouteTests {
+    @Test func backgroundRoutingNeverDependsOnEarlierDeliveries() {
+        #expect(MacDesktop.pointerRoute(preference: .backgroundFirst, canAddressWindows: true, hover: false, windowShown: true) == .background)
+        #expect(MacDesktop.pointerRoute(preference: .foreground, canAddressWindows: true, hover: false, windowShown: true) == .activate)
+        #expect(MacDesktop.pointerRoute(preference: .backgroundFirst, canAddressWindows: true, hover: true, windowShown: true) == .activate)
+        #expect(MacDesktop.pointerRoute(preference: .backgroundFirst, canAddressWindows: false, hover: false, windowShown: true) == .activate)
+        #expect(MacDesktop.pointerRoute(preference: .backgroundFirst, canAddressWindows: true, hover: false, windowShown: false) == .activate)
+        for preference in [DeliveryPreference.backgroundFirst, .foreground] {
+            #expect(MacDesktop.keyRoute(preference: preference, available: true, frontmost: true, windowShown: true) == .frontmostHID)
+        }
+        #expect(MacDesktop.keyRoute(preference: .backgroundFirst, available: true, frontmost: false, windowShown: true) == .background)
+        #expect(MacDesktop.keyRoute(preference: .backgroundFirst, available: false, frontmost: false, windowShown: true) == .activate)
+        #expect(MacDesktop.keyRoute(preference: .backgroundFirst, available: true, frontmost: false, windowShown: false) == .activate)
+        #expect(MacDesktop.keyRoute(preference: .foreground, available: true, frontmost: false, windowShown: true) == .activate)
+    }
+
+    @Test func textIsNotDeliveredOnlyWhenOneKeyWentOutInTheBackgroundAndNothingShowed() {
+        func notDelivered(_ e: DesktopError) -> Bool { if case .notDelivered = e { return true }; return false }
+        func failed(_ e: DesktopError) -> Bool { if case .failed = e { return true }; return false }
+        #expect(notDelivered(MacDesktop.unreceived("x", mode: .background, sawEffect: false, oneKey: true)))
+        #expect(failed(MacDesktop.unreceived("x", mode: .background, sawEffect: false, oneKey: false)))
+        #expect(failed(MacDesktop.unreceived("x", mode: .background, sawEffect: true, oneKey: true)))
+        #expect(failed(MacDesktop.unreceived("x", mode: .foreground, sawEffect: false, oneKey: true)))
+        #expect(failed(MacDesktop.unreceived("x", mode: .accessibility, sawEffect: false, oneKey: true)))
+    }
+
+    @Test func unaddressedEventsAreNamed() {
+        #expect(MacDesktop.unaddressedNote(0) == nil)
+        #expect(MacDesktop.unaddressedNote(3)?.contains("3 pointer event(s)") == true)
+    }
+}

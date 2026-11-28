@@ -49,11 +49,17 @@ The engine reaches the outside world only through three protocols:
    AX notifications and frame changes instead of using fixed sleeps. Every wait is bounded.
 8. **Verify.** `done:` checks and the contract are evaluated: `file`, `value`, `style`, `color` (pixels), and `check`
    (the decision judge) only for visual facts. A run without proof ends `needs_help` with `verification: unverified`.
+   A planner cannot certify its own work. When its checks show only where the run got, the screen is asked whether it
+   shows the goal's result: a window, element or focus that exists, its own visual question, an element showing its
+   own name, or text the run typed itself (unless the goal asks for that text). A "no" leads to a replan and, at the
+   end, to `needs_help`. A judge that cannot answer leaves the run unverified. A caller's `act` program is judged by
+   its own checks.
 9. **Look again, replan or learn.** A program that ended with `next:`, or a step the app reacted to differently than
    expected, leads to a new round planned from the current screen: progress, not failure. A failed step leads to a
    replan from the new state, within a budget that grows only while each replan starts from new progress. Rounds and
-   replans that leave the screen as an earlier plan saw it count as being stuck. A verified run is stored as a skill
-   that holds the steps of every round.
+   replans that leave the screen as an earlier plan saw it count as being stuck, and so do rounds after a click or
+   press done three times in the run, whatever else changed on screen. A verified run is stored as a skill that holds
+   the steps of every round.
 
 ## An `act` call
 
@@ -182,8 +188,19 @@ Input and verification must also preserve these contracts:
   on the old value. This is pacing, like the gap between keys.
 - **Physical modifiers:** apps read the real keyboard during a drag (Shift resizes a brush, Command samples a
   colour). A background gesture waits, bounded, while the person holds a modifier.
-  Foreground pointer input is used only when the caller asks for it, where window addressing is unavailable, or after
-  background input showed no effect twice in a row; it is refused when another app's window covers the target point.
+- **Real input:** input goes to the app's window in the background however often it showed nothing. Real input (the
+  app brought to the front, the pointer moved, HID keys) is used only when the caller asks for it (`foreground: true`),
+  for a hover (what it reveals follows the real cursor), where window addressing is unavailable (SkyLight symbols
+  missing, or the window server's event record failing rcu's layout self-test), for a window on another Space or
+  minimized, and for keys to an app that is already frontmost. Frontmost means the window server's front process,
+  which gets the keys: Launch Services and NSWorkspace also name an app only marked active through accessibility, and
+  NSWorkspace goes stale in a process without a main run loop. An app is brought forward by asking it to activate, then
+  the window server, and marking it `AXFrontmost` only last, and it counts as in front once the window server says so.
+  A control wholly outside its window (scrolled out of view) is marked `out of view`. A click on it is a press where
+  it takes one; other pointer input at it fails and asks for scrolling. The desktop keeps no record of earlier deliveries and
+  never changes delivery because of what its effect probe saw; beyond these cases only the engine sends real input,
+  on evidence (see Uncertain actions). Real pointer input is refused when another app's window covers the target
+  point.
 - **Strokes:** a `draw` step is one input batch. `StrokeGeometry` maps the path data into the target's frame; every
   point is delivered as given, without the holds of a drag-and-drop, and with pen pressure when the step asks for it
   (the pen is announced before the first stroke and withdrawn after the last). Points go out no faster than an app
@@ -193,10 +210,21 @@ Input and verification must also preserve these contracts:
   element and puts the earlier content back once the app has read it, unless the person copied something else in the
   meantime. Secure fields are refused.
 - **Uncertain actions:** an accessibility error may follow a successful action. Fall back only for errors proving
-  nothing ran. A background action without an observed effect returns an uncertain receipt; the engine checks for
-  silence and an unchanged accessibility digest before retrying. A step whose expectation proves its effect is judged
+  nothing ran. A background action without an observed effect returns an uncertain receipt. It is a report: it never
+  causes input to be sent again or changes how later input is sent. The engine sends a step once more as real input
+  only on evidence that its background input was not applied: its expectation failed, the app posted no content
+  notification for 2 s, and complete snapshots from before and after (answered, not cut at a limit) digest alike; in
+  a planned run, a double or right click without an expectation that met the same silence and look; or typed or
+  pasted text whose single key left a readable field as it was (`notDelivered`), with the same silence and look, unless
+  it was to replace text a select-all selected (that select-all went the same way). When that repeat proves its
+  effect (an expectation that only the effect makes true and did not hold before, other than `changed`, `focused`,
+  `front`, `color` or a visual check; or typed text read back) outside a file panel, later input of the same kind (a
+  click by button and count, a drag, a stroke, a scroll, keys) to that app goes as real input for the rest of the
+  call. Nothing carries over to the next call; menu commands are never switched. A step whose expectation proves its effect is judged
   by that expectation: the desktop sends its input without watching for a sign of it (`DeliveryHints.effectEvidence`),
-  which saves a capture stream and up to a few hundred milliseconds per action.
+  which saves a capture stream and up to a few hundred milliseconds per action. The stream that watches for a sign
+  of input is kept per window and stops 2.5 s after its last use; the window acted on last keeps its stream for
+  `RCU_CAPTURE_WARM_MS` (20 s), so a host that thinks between calls finds it running.
 - **Waiting:** a step waits for its expectation and gives up early once the app has gone quiet for 1.2 s after
   reacting. A window expectation gets its whole timeout, since a heavy dialog can open late, unless another window
   opened and the app then went quiet. The completion check gives up after 1.5 s of quiet as well.

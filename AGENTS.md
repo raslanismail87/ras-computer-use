@@ -23,6 +23,8 @@ committed. Hosts that cache plugin files need their installed copy refreshed aft
 - `RCUModels`: model clients, provider routing, secrets and telemetry.
 - `RCUServer`: MCP transport, tool schemas and handlers.
 - `rcu`: CLI and composition of concrete implementations.
+- `RCUBench` and `rcu-bench`: the pointer benchmark ([docs/benchmark.md](docs/benchmark.md)). Seeded tasks and scoring
+  are platform-free; the executable drives the `rcu` binary from outside and never links the engine's concrete parts.
 
 ## Development rules
 
@@ -38,6 +40,8 @@ committed. Hosts that cache plugin files need their installed copy refreshed aft
   `~/Library/Logs/ras-computer-use`. Do not write into `PLUGIN_DATA` or `CLAUDE_PLUGIN_DATA`.
 - `rcu mcp` runs from a private clone of its binary (`PrivateCopy`): replayd refuses every process of an executable
   path once one of them ends beside another that captures. Keep long-lived processes that capture on their own path.
+- Read the frontmost app through `Apps.frontmostPid` (the window server's front process), never NSWorkspace or
+  `AXFrontmost`: those also name an app that only believes it is active, and NSWorkspace goes stale without a run loop.
 - Update user documentation when behavior changes. Keep agent instructions in this file, not `CLAUDE.md`.
 - Do not create or switch Git branches unless explicitly requested.
 
@@ -57,6 +61,10 @@ committed. Hosts that cache plugin files need their installed copy refreshed aft
 - A planned run never chooses an existing document the goal does not name; that refusal is not lifted by `allow`.
 - Accessibility success does not prove an effect. Retry only when there is evidence the first action was not applied;
   an uncertain receipt must never cause immediate duplicate input.
+- An uncertain receipt or a probe that saw nothing never changes how later input is sent, and the desktop keeps no
+  record of earlier deliveries. Real input after background input needs the engine's evidence (an unmet expectation, a
+  planned dclick/rclick, or unread typed text, with 2 s of silence and complete snapshots that digest alike), is one
+  repeat per step, and switches a kind of input for the rest of the call only after the repeat proved its effect.
 - A snapshot the app did not finish answering, or one cut at a limit, proves nothing absent.
 - Resolve targets against live UI. Ambiguous matches stay ambiguous unless visual grounding meets `GroundingPolicy`.
   Anchor refs to fingerprints or window IDs; refs alone are not identities across snapshots.
@@ -66,6 +74,8 @@ committed. Hosts that cache plugin files need their installed copy refreshed aft
   the requested result: fresh files, exact values, formatting, colors or the caller's criterion.
   A changed screen or an existing file alone does not prove success, and neither does the state of the control that
   was pressed: formatting is read from the text. Text in an editor still open in a table cell is not yet the table's.
+  The planner cannot certify its own work: a planned check that shows only a window, element or focus, or text the
+  run typed itself, needs the screen to show the goal's result, and a judge that cannot answer leaves it unverified.
 - Admit plans before ranking them. Reject malformed programs, unsupported expressions and unmet goal requirements.
   Plan only visible controls, except standard file panels; use continuation rounds for newly opened UI.
 - Only verified runs may teach or promote skills. Replays must guard targets against live UI and preserve the full

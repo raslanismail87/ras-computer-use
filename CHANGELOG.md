@@ -4,6 +4,10 @@
 
 ### Added
 
+- `rcu-bench`, a pointer benchmark with seeded, graded tasks: trace an outline, drag a handle onto a ring, click a
+  moving dot. Its own window scores what it received. `oracle` mode sends `act` programs written from the task's
+  geometry to one `rcu mcp` server, as a host does (input delivery and latency); `do` mode gives `rcu do` the goal
+  in words (the whole engine).
 - `act` is a first-class tool, always loaded with the plan-language grammar in its description. It takes a program
   inline or from a file (`program_file`), named `inputs`, a time budget, a step limit and an optional screenshot. A
   program file must be a regular file owned by the user; environment and key files are refused.
@@ -20,9 +24,16 @@
 - Apps are found by their localized names, through Launch Services as well as the running app.
 - Warm start: after the MCP handshake the server resolves keys and opens the model connection in the background.
 - `RCU_HANDOFF_MS`, `RCU_STRUCTURED` and `RCU_PLANNER_MODEL`.
+- Results say which kinds of input a call switched to real input and, for `act`, which steps showed no effect in the
+  background and were not sent again.
 
 ### Changed
 
+- The window acted on last keeps its low-resolution capture stream for 20 s after its last input
+  (`RCU_CAPTURE_WARM_MS`), instead of 2.5 s. A host that thinks between calls no longer waits about 150 ms or more
+  for a new stream before each input: with 4 s between calls, a click reached the app in 24–46 ms instead of
+  151–161 ms. A window's stream is also no longer restarted on its second use when ScreenCaptureKit placed the window
+  a point or two off the window server's bounds.
 - The default planner is Claude Haiku 5.5 through OpenRouter, so one OpenRouter key serves planning and visual
   questions. Mercury remains available with `RCU_PLANNER_MODEL=mercury-3` and an Inception key (OpenRouter no longer
   serves it). `rcu doctor` shows the planner model and the key it uses.
@@ -53,6 +64,10 @@
   parameter, and the store is safe to share between processes.
 - Models: rate limits are waited out within the run's budget, a refused request no longer closes the whole route, and
   the server picks up a key added after it started.
+- In `act`, a double or right click without an expectation is no longer sent again as real input when it shows
+  nothing; `dclick e5 -> exists @AXTextField` keeps that. Planned runs keep it.
+- Typing or pasting whose readable field shows nothing of the first key, while the app stays silent and unchanged, is
+  typed once more as real input instead of failing, except typing meant to replace text selected by `key cmd+a`.
 
 ### Fixed
 
@@ -89,6 +104,32 @@
   windows and in-place editors.
 - Held keys and buttons are always released, strokes never go out faster than the display, and extreme scroll
   amounts are refused.
+- Background input that showed no visible effect (a click that missed a moving target, a click on an empty or
+  already-painted canvas, a shortcut with nothing to do) no longer switches the app to the real pointer and keyboard.
+  After three such deliveries in a row the server brought the app to the front for every later input of that kind
+  until it quit. Input now stays in the background unless a step's own evidence shows it was dropped, and a repeat as
+  real input that proves its effect switches that kind of input for the rest of that call only.
+- A step goes again as real input only when complete snapshots show no change: an app that did not answer in time, or
+  a tree cut at its element limit, no longer counts as unchanged.
+- A planned run no longer reports `succeeded, verified` when its own checks show only a step on the way. In
+  macOSWorld tasks, 4 of 10 runs did that: a search field holding "System Report" passed for the System Report page,
+  and an opened Focus pane passed for blocking distractions. When the planner's checks show only a window, element or
+  focus, or text the run typed itself (unless the goal asks for that text), the screen is now asked whether it shows
+  the goal's result. A "no" leads to a replan and then to `needs_help`. If the judge cannot answer, the run is
+  unverified. A control's value, text the goal names, files, formatting and colours still prove the result without a
+  look, and `act` programs are still judged by their own checks.
+- Real input (`foreground`, and every hand-back to the person's app) reaches the app it is meant for. rcu asked an app
+  to come forward by marking it `AXFrontmost`, which on recent macOS only marks it frontmost for Launch Services: the
+  keys stayed with the app before it, and rcu, reading the front app from NSWorkspace, took it as done. Typed text and
+  shortcuts then went to that other app (Finder, in macOSWorld tasks). The front app is now the window server's front
+  process, and an app is brought forward by asking it to activate, then the window server, with `AXFrontmost` last.
+- Controls scrolled out of their window (the lower rows of a settings pane taller than its window) are marked
+  `out of view`, and a click on one is a press, where the pointer would have missed the window.
+- A run that clicks or presses the same control in three rounds counts as stuck, even when something else on screen
+  changed each time; the planner is told to reach the goal another way. System Settings runs clicked the same row up
+  to ten times.
+- Window-addressed pointer input is self-tested: when the window server's event record no longer has the layout rcu
+  writes, input goes to the front instead of to the process alone, where apps drop presses.
 
 ## 0.1.0
 

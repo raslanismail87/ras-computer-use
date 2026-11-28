@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS("15.2")],
     products: [
         .executable(name: "rcu", targets: ["rcu"]),
+        .executable(name: "rcu-bench", targets: ["rcu-bench"]),
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.5.0"),
@@ -22,7 +23,13 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ]
         ),
+        .target(name: "RCUBench", dependencies: ["RCUCore"]),
+        .executableTarget(
+            name: "rcu-bench",
+            dependencies: ["RCUBench", "RCUCore", .product(name: "ArgumentParser", package: "swift-argument-parser")]
+        ),
         .testTarget(name: "RCUCoreTests", dependencies: ["RCUCore"]),
+        .testTarget(name: "RCUBenchTests", dependencies: ["RCUBench", "RCUCore", "RCUServer"]),
         .testTarget(name: "RCUMacTests", dependencies: ["RCUMac", "RCUCore"]),
         .testTarget(name: "RCUModelsTests", dependencies: ["RCUModels", "RCUCore"]),
         .testTarget(name: "RCUServerTests", dependencies: ["RCUServer", "RCUCore"]),

@@ -315,7 +315,7 @@ public enum StrokeGeometry {
         GeometryError("the path needs more than \(limit) points: simplify it, draw it smaller or raise speed")
     }
 
-    static func distance(_ p: ScreenPoint, toSegment a: ScreenPoint, _ b: ScreenPoint) -> Double {
+    public static func distance(_ p: ScreenPoint, toSegment a: ScreenPoint, _ b: ScreenPoint) -> Double {
         let dx = b.x - a.x, dy = b.y - a.y
         let len2 = dx * dx + dy * dy
         let t = len2 > 0 ? max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0

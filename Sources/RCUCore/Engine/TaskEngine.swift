@@ -143,6 +143,13 @@ public final class TaskEngine: @unchecked Sendable {
         var confirmedRow: String?
         /// What the desktop reported about the last input it sent.
         var lastReceipt: DeliveryReceipt?
+        /// The kinds of event input the current attempt at a step sent in the background.
+        var stepBackgroundKinds: Set<InputKind> = []
+        /// The current attempt met an expectation that proves its effect.
+        var stepEffectShown = false
+        /// Per app process: the kinds of input this run proved the app does not take in the background. Later input of
+        /// such a kind in the run goes as real input; nothing of it outlives the run.
+        var realInputKinds: [Int32: Set<InputKind>] = [:]
         /// What the goal must achieve (set before planning).
         var contract: GoalContract?
         /// The focused editor whose text the last select-all is about to have replaced by typing.
@@ -187,6 +194,11 @@ public final class TaskEngine: @unchecked Sendable {
             self.start = start
             self.app = app
             self.progress = progress
+        }
+
+        /// Text the run typed, pasted or set itself, in every step that took effect.
+        var enteredTexts: [String] {
+            timeline.compactMap { [.type, .paste, .set].contains($0.step.action) ? $0.step.text : nil }
         }
 
         /// The steps that took effect, as `comparable` writes them; a step whose target cannot be identified matches nothing.
@@ -371,8 +383,12 @@ public final class TaskEngine: @unchecked Sendable {
             var t = r?.timing ?? timing
             t.totalMs = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e6
             if let ledger = OperationContext.current?.requests { t.account(ledger) }
-            return GoalResult(status: status, summary: summary, steps: r?.records ?? [], timing: t, observation: observation,
-                              pending: pending, skill: skill, app: r?.app.name)
+            let note = r.flatMap { run in
+                Self.deliveryNote(app: run.app.name, realInput: run.realInputKinds.values.reduce(into: Set<InputKind>()) { $0.formUnion($1) },
+                                  records: run.records, explicit: run.explicit, status: status)
+            }
+            return GoalResult(status: status, summary: note.map { "\(summary); \($0)" } ?? summary, steps: r?.records ?? [], timing: t,
+                              observation: observation, pending: pending, skill: skill, app: r?.app.name)
         }
         func cancelled(_ r: Run?, _ reason: String, at step: Step? = nil) -> GoalResult {
             let done = Self.performed(r?.records ?? []).count
@@ -502,7 +518,9 @@ public final class TaskEngine: @unchecked Sendable {
         func alreadyDone() -> String {
             let done = Self.readable(run.performed, fingerprints: run.fingerprints, params: program.params, now: run.planningSnapshot)
                 .enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "; ")
-            return done.isEmpty ? "" : " Already done: \(done). Do not redo these."
+            guard !done.isEmpty else { return "" }
+            let circling = Self.circling(run.comparableDone).map { " The last of these was done \($0) times without the goal getting closer: reach it another way." } ?? ""
+            return " Already done: \(done). Do not redo these.\(circling)"
         }
 
         // Execute with bounded recovery. A replan from a state no earlier plan started from follows progress (a menu or
@@ -514,7 +532,7 @@ public final class TaskEngine: @unchecked Sendable {
             guard replanBudget > 0, planner != nil, skill == nil, run.remainingMs > 1500,
                   replans < replanBudget + Self.progressReplans else { return false }
             await refreshObservation()
-            let fresh = run.planningSnapshot.map { planStates.insert(Self.digest($0)).inserted } ?? false
+            let fresh = (run.planningSnapshot.map { planStates.insert(Self.digest($0)).inserted } ?? false) && Self.circling(run.comparableDone) == nil
             if !fresh {
                 guard stuck < replanBudget else { return false }
                 stuck += 1
@@ -530,7 +548,7 @@ public final class TaskEngine: @unchecked Sendable {
         func mayContinue() async -> Bool {
             guard replanBudget > 0, planner != nil, skill == nil, run.remainingMs > 1500, continuations < Self.maxContinuations else { return false }
             await refreshObservation()
-            let fresh = run.planningSnapshot.map { planStates.insert(Self.digest($0)).inserted } ?? false
+            let fresh = (run.planningSnapshot.map { planStates.insert(Self.digest($0)).inserted } ?? false) && Self.circling(run.comparableDone) == nil
             if !fresh {
                 guard stuck < replanBudget else { return false }
                 stuck += 1
@@ -554,6 +572,10 @@ public final class TaskEngine: @unchecked Sendable {
         }
         var verified = false
         var unresolved: [String] = []
+        // Set when the planner's checks held but showed only a step on the way: the screen did not show the result
+        // (`unconfirmed`), or could not be asked (`screenUnchecked`, why).
+        var unconfirmed = false
+        var screenUnchecked: String?
         while true {
             let resolvedProgram = program.resolved(with: request.inputs)
             // What a given value turns a step into is known only now: a key that names no key, path data that is none.
@@ -690,6 +712,25 @@ public final class TaskEngine: @unchecked Sendable {
                     o.satisfied = false
                     o.detail = "\(Self.notExactly); it shows \"\(Self.quoted(String(shown.prefix(160))))\""
                 }
+                // A planner cannot certify its own work: checks it wrote that only show where the run got (a window or
+                // field that exists, text the run typed itself) are confirmed by asking the screen about the goal.
+                unconfirmed = false
+                screenUnchecked = nil
+                if o.satisfied, fixedProgram == nil, !Self.asksForInformation(request.goal), Self.provesOutcome(criterion, contract: contract),
+                   !Self.decidesOutcome(criterion, contract: contract, goal: request.goal, entered: run.enteredTexts) {
+                    let seen = await run.measureWait {
+                        await waits.wait(.check(Self.resultQuestion(request.goal)), app: run.app, timeoutMs: min(8000, max(1000, run.remainingMs)))
+                    }
+                    if let reason = Self.cancellationReason() { return cancelled(run, reason) }
+                    if !seen.satisfied, checker == nil || seen.judgeUnavailable || seen.unobserved {
+                        if seen.judgeUnavailable { run.visualUnavailable = true }
+                        screenUnchecked = seen.detail ?? "no visual check is available"
+                    } else if !seen.satisfied {
+                        o.satisfied = false
+                        o.detail = "\(Self.resultNotShown) (\(seen.detail ?? "no"))"
+                        unconfirmed = true
+                    }
+                }
                 // An information goal whose plan guessed the answer: the element it reads shows the real one.
                 if !o.satisfied, unopened == nil, let shown = await shownAnswer(criterion, run: run, contract: contract) {
                     var r = finish(run, .succeeded, "the app shows \(shown); that is the answer (read from the screen; the plan had guessed another value)",
@@ -716,20 +757,32 @@ public final class TaskEngine: @unchecked Sendable {
                     }
                     if await mayReplan() {
                         progress?("goal not verified (\(o.detail ?? "\(criterion) not met")); replanning")
-                        let failure = "All steps ran but the goal is not verified (\(criterion) → \(o.detail ?? "not met")).\(Self.unformattedHint(o.detail, contract: contract))\(Self.replacementHint(o.detail, contract: contract)) Plan the remaining work only."
+                        let failure = unconfirmed
+                            ? "All steps ran and their checks held (\(criterion)), but \(o.detail ?? Self.resultNotShown). Those checks show only a step on the way. Plan the remaining work only, and check the result itself."
+                            : "All steps ran but the goal is not verified (\(criterion) → \(o.detail ?? "not met")).\(Self.unformattedHint(o.detail, contract: contract))\(Self.replacementHint(o.detail, contract: contract)) Plan the remaining work only."
                         if let next = await plan(run, observation: observation, failure: failure, previous: Self.described(program, in: plannedOn, now: run.planningSnapshot)) {
                             program = continuing(next)
                             continue
                         }
                     }
                     if let s = skill { memory?.recordUse(s.id, app: app, success: false) }
+                    if unconfirmed {
+                        // The look at the screen is an opinion, not a reading: the run is unproven rather than failed.
+                        var r = finish(run, .needsHelp, "all \(run.records.count) step(s) ran and their checks held (\(criterion)), but \(o.detail ?? Self.resultNotShown); check what the app shows",
+                                       observation: compact(run), skill: skillUse)
+                        r.verification = .unverified
+                        r.unresolved = [Self.resultShownDescription]
+                        return r
+                    }
                     return finish(run, .failed, "the goal could not be verified: \(o.detail ?? "\(criterion) not met")", observation: compact(run), skill: skillUse)
                 }
             }
             // "Something changed", a closed dialog or a frontmost app prove no outcome (except for an activation goal):
             // such a run is reported unverified and never learned.
-            verified = criterion.map { Self.provesOutcome($0, contract: contract) } ?? false
-            if !verified {
+            verified = (criterion.map { Self.provesOutcome($0, contract: contract) } ?? false) && screenUnchecked == nil
+            if let detail = screenUnchecked {
+                unresolved = ["\(Self.resultShownDescription) (the checks held show only a step on the way, and the screen could not be checked: \(detail))"]
+            } else if !verified {
                 unresolved = contract.descriptions.isEmpty ? ["no completion check proves the goal's outcome"] : contract.descriptions
             }
             break
@@ -1084,11 +1137,20 @@ public final class TaskEngine: @unchecked Sendable {
     static func showsInputHandled(_ e: Condition, step: Step, before: Snapshot, filesBefore: [String: FileStamp],
                                   stamp: (String) -> FileStamp?) -> Bool {
         guard ![.drag, .draw].contains(step.action) else { return false }
+        return showsEffect(e, step: step, before: before, filesBefore: filesBefore, stamp: stamp)
+    }
+
+    /// Whether a met expectation shows the step's effect: some part of it that only the input's effect makes true did
+    /// not hold on `before` (typed text counts only as a part showing the whole text). Without `focusCounts`, focus
+    /// checks are left out: bringing an app to the front for real input moves its focus by itself.
+    static func showsEffect(_ e: Condition, step: Step, before: Snapshot, filesBefore: [String: FileStamp],
+                            stamp: (String) -> FileStamp?, focusCounts: Bool = true) -> Bool {
         func flat(_ s: String) -> String { WaitHub.oneLine(Resolver.fold(s)) }
         let typed: String? = [.type, .set].contains(step.action) ? flat(step.text ?? "") : nil
         if typed?.isEmpty == true { return false }
         return e.parts.contains { part in
             guard provesEffect(part) else { return false }
+            if !focusCounts, case .focused = part { return false }
             if let typed {
                 let shown: String? = {
                     switch part {
@@ -1287,6 +1349,49 @@ public final class TaskEngine: @unchecked Sendable {
         default: return true
         }
     }
+
+    /// Whether a satisfied completion check shows the goal's result by itself, not only where the run got. A file written,
+    /// formatting or a colour read, the goal's own obligations, a control's value and text the goal names are results.
+    /// A window, element or focus that exists, the planner's own visual question, a value that names its own element, and
+    /// text the run entered itself (unless the goal asks for that text to be entered) are steps on the way.
+    static func decidesOutcome(_ c: Condition, contract: GoalContract, goal: String, entered: [String]) -> Bool {
+        if contract.replacement != nil { return true }
+        func collapse(_ s: String) -> String { Resolver.fold(s).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
+        let wanted = collapse(goal)
+        func names(_ text: String, in haystack: String) -> Bool {
+            !text.isEmpty && haystack.range(of: "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: text) + "(?![\\p{L}\\p{N}])",
+                                            options: .regularExpression) != nil
+        }
+        let asksToEnter = entering.firstMatch(in: goal, range: NSRange(location: 0, length: (goal as NSString).length)) != nil
+        func ownEntry(_ value: String) -> Bool {
+            let v = collapse(value)
+            guard !v.isEmpty, entered.map(collapse).contains(where: { $0 == v || (v.count >= 4 && names(v, in: $0)) }) else { return false }
+            return !(asksToEnter && names(v, in: wanted))
+        }
+        return c.parts.contains { part in
+            switch part {
+            case .fileExists, .fileContains, .styled, .colorIs: return true
+            case .check(let q): return q == contract.criterion
+            case .frontmost: return contract.activation != nil
+            case .valueEquals(let t, let v): return !ownEntry(v) && t.label.map { collapse($0) != collapse(v) } ?? true
+            case .contains(_, let v): return names(collapse(v), in: wanted) && !ownEntry(v)
+            default: return false
+            }
+        }
+    }
+
+    /// Words of a goal that asks for text to be entered: "type …", "a new note with …".
+    static let entering = try! NSRegularExpression(
+        pattern: #"(?i)\b(type|typed|typing|enter|write|input|fill|paste|insert|put|add|set|change|rename|replace|with|tippe\w*|schreib\w*|eingeben|gib|füge\w*|trage\w*|ändere\w*|benenne\w*|ersetze\w*|mit)\b"#)
+
+    /// The question the screen is asked when the planner's checks show only a step on the way.
+    static func resultQuestion(_ goal: String) -> String {
+        let task = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "The task is: \"\(task.count > 400 ? String(task.prefix(400)) + "…" : task)\". Does this window show the result the task asks for, already achieved? A step on the way to it (a search typed, a pane or an app opened) is not the result."
+    }
+
+    static let resultNotShown = "the screen does not show the goal's result"
+    static let resultShownDescription = "the screen shows the goal's result"
 
     /// Whether a completion check compares an answer: a value the goal itself does not contain (a computed result).
     static func checksAnswer(_ done: Condition?, goal: String) -> Bool {
@@ -1523,10 +1628,19 @@ public final class TaskEngine: @unchecked Sendable {
             case .failure(let reason, let retryForeground):
                 if retryForeground {
                     run.progress?("step \(step.id): retrying in the foreground")
+                    let first = run.stepBackgroundKinds
                     let retried = Date()
                     let retry = await perform(step, run: run, preference: .foreground, key: keyBase + Self.stepKey(step.id))
                     track(retry, started: retried)
                     if case .success = retry {
+                        // The same step on the same unchanged screen worked only as real input, and proved it: that kind
+                        // of input goes as real input to this app for the rest of the call. A file panel is drawn by
+                        // another process, so a drop in it says nothing about the app's own windows.
+                        if !run.lastStepInPanel, let kind = Self.droppedKind(background: first, effectShown: run.stepEffectShown, action: step.action, receipt: run.lastReceipt),
+                           run.realInputKinds[run.app.pid, default: []].insert(kind).inserted {
+                            run.progress?("\(run.app.name) did not take background \(kind) (step \(step.id) worked only as real input); "
+                                          + "later \(kind) in this call go as real input")
+                        }
                         note(index, unverified: false)
                         index += 1
                         continue
@@ -1856,6 +1970,8 @@ public final class TaskEngine: @unchecked Sendable {
     static let needsTarget: Set<StepAction> = [.press, .click, .dclick, .rclick, .focus, .hover, .drag, .set, .draw]
 
     func perform(_ step: Step, run: Run, preference: DeliveryPreference, key: Int) async -> StepOutcome {
+        run.stepBackgroundKinds = []
+        run.stepEffectShown = false
         let t0 = DispatchTime.now()
         var resolved: ResolvedTarget?
         var destination: ResolvedTarget?
@@ -2041,7 +2157,6 @@ public final class TaskEngine: @unchecked Sendable {
         // Act.
         if let reason = Self.cancellationReason() { return .cancelled(reason) }
         let wasRunning = step.action == .launch ? (try? await desktop.resolveApp(step.text)) != nil : true
-        let before = Self.digest(snap)
         var filesBefore: [String: FileStamp] = [:]
         for path in step.expect.map({ Self.filePaths(Program(steps: [], doneWhen: $0)) }) ?? [] { filesBefore[path] = desktop.fileStamp(path) }
         let eventMark = waits.events(app)
@@ -2062,6 +2177,19 @@ public final class TaskEngine: @unchecked Sendable {
         } catch DesktopError.cancelled(let reason) {
             record("cancelled: \(reason)", mode)
             return .cancelled(reason)
+        } catch DesktopError.notDelivered(let reason) {
+            // Typed or pasted text whose single key left the field as it was is repeated as real input only after the
+            // same silence and unchanged look that prove a dropped pointer input.
+            run.stale = true
+            let silentMs = ms(tAct)
+            let reacted = silentMs < Self.dropEvidenceMs
+                ? await run.measure(\.waitMs, { await waits.contentReaction(app, since: eventMark, timeoutMs: min(Self.dropEvidenceMs - silentMs, Double(run.remainingMs))) })
+                : waits.contentChanged(app, since: eventMark)
+            var unchanged = false
+            if !reacted, let now = try? await freshSnapshot(run) { unchanged = Self.showsNoChange(snap, now) }
+            record(unchanged ? "not delivered: \(reason)" : "action failed: not delivered: \(reason)", .background)
+            if let c = Self.cancellationReason() { return .cancelled(c) }
+            return .failure(reason, retryForeground: unchanged && preference == .backgroundFirst)
         } catch {
             record("action failed: \(error)", mode)
             if let reason = Self.cancellationReason() { return .cancelled(reason) }
@@ -2092,6 +2220,7 @@ public final class TaskEngine: @unchecked Sendable {
         }()
         run.confirmedRow = nil
         var unobservedNote: String?
+        var expectationMet = false
         if let e = step.expect, !(launchNoOp && Self.onlyFrontmost(e)), !rowExpectation {
             // Typed text often shows only once the edit is committed: with a commit key next, a check that does not hold
             // after a short look waits for that key. The look comes first because the key may empty, close or rewrite
@@ -2111,6 +2240,11 @@ public final class TaskEngine: @unchecked Sendable {
             }
             if o.judgeUnavailable { run.visualUnavailable = true }
             if o.satisfied, o.unobserved { unobservedNote = o.detail }
+            expectationMet = o.satisfied && !o.unobserved
+            if expectationMet,
+               Self.showsEffect(e, step: step, before: snap, filesBefore: filesBefore, stamp: desktop.fileStamp, focusCounts: false) {
+                run.stepEffectShown = true
+            }
             // The snapshot the expectation was found to hold on is the screen the next step starts from.
             if o.satisfied, let reached = o.snapshot {
                 run.snapshot = reached
@@ -2159,25 +2293,31 @@ public final class TaskEngine: @unchecked Sendable {
                     record("unverified: the app reacted late and \(detail)", mode)
                     return .failure("the action was performed and the app reacted late, but \(detail); the expectation may be wrong", retryForeground: false)
                 }
-                let unchanged = (try? await freshSnapshot(run)).map { Self.digest($0) == before } ?? false
+                let fresh = try? await freshSnapshot(run)
+                let unchanged = fresh.map { Self.showsNoChange(snap, $0) } ?? false
+                let incomplete = fresh.map { snap.truncated || $0.truncated } ?? true
                 let repeatable = unchanged && (mode == .background || mode == .accessibility && [.press, .click].contains(step.action))
-                record(unchanged ? "expectation not met: \(detail); the app shows no change" : "unverified: \(detail)", mode)
+                record(unchanged ? "expectation not met: \(detail); the app shows no change"
+                       : "unverified: \(detail)" + (incomplete ? " (the app's accessibility tree was not read completely, so no change could be ruled out)" : ""),
+                       mode)
                 return .failure(detail, retryForeground: repeatable)
             }
         }
         // A background double or right click that shows nothing may never have reached the app (Qt opens no in-place
-        // editor for it): after the same silence and unchanged look that prove a drop, it goes again as real input.
-        if step.expect == nil, receipt == .uncertain, mode == .background, [.dclick, .rclick].contains(step.action) {
+        // editor for it): after the same silence and unchanged look that prove a drop, it goes again as real input. A
+        // caller's step without an expectation is sent as written, once.
+        if !run.explicit, step.expect == nil, receipt == .uncertain, mode == .background, [.dclick, .rclick].contains(step.action) {
             let silentMs = ms(tAct)
             let reacted = silentMs < Self.dropEvidenceMs
                 ? await run.measure(\.waitMs, { await waits.contentReaction(app, since: eventMark, timeoutMs: min(Self.dropEvidenceMs - silentMs, Double(run.remainingMs))) })
                 : waits.contentChanged(app, since: eventMark)
-            if !reacted, let now = try? await freshSnapshot(run), Self.digest(now) == before {
+            if !reacted, let now = try? await freshSnapshot(run), Self.showsNoChange(snap, now) {
                 record("no effect: the app shows no change", mode)
                 return .failure("the background \(step.action.rawValue) had no visible effect", retryForeground: true)
             }
         }
-        record(unobservedNote.map { "ok (not observable: \($0))" } ?? (receipt == .uncertain ? "ok (no effect seen yet)" : "ok"), mode)
+        // A step whose own check held is not one that showed nothing.
+        record(unobservedNote.map { "ok (not observable: \($0))" } ?? (receipt == .uncertain && !expectationMet ? "ok (no effect seen yet)" : "ok"), mode)
         return .success
     }
 
@@ -2196,6 +2336,41 @@ public final class TaskEngine: @unchecked Sendable {
 
     /// How long an app must stay silent after an action before its input counts as dropped.
     static let dropEvidenceMs = 2000.0
+
+    /// Two snapshots show no change only when both are complete: one the app did not finish answering, or one cut at a
+    /// limit, proves nothing absent, and so nothing unchanged either.
+    static func showsNoChange(_ before: Snapshot, _ after: Snapshot) -> Bool {
+        !before.truncated && !after.truncated && digest(before) == digest(after)
+    }
+
+    /// The kind of input a step's real-input repeat proved the app does not take in the background: the first attempt
+    /// sent that one kind alone in the background, and the repeat met an expectation only its effect makes true, or
+    /// typed text that read back.
+    static func droppedKind(background kinds: Set<InputKind>, effectShown: Bool, action: StepAction, receipt: DeliveryReceipt?) -> InputKind? {
+        guard kinds.count == 1, let kind = kinds.first else { return nil }
+        return effectShown || (kind == .keys && action == .type && receipt == .applied) ? kind : nil
+    }
+
+    /// What the result says about delivery: the kinds of input the call switched to real input, and for a caller's
+    /// program that did not succeed, the steps that showed no effect in the background and were not sent again.
+    static func deliveryNote(app: String, realInput: Set<InputKind>, records: [StepRecord], explicit: Bool, status: GoalStatus) -> String? {
+        var clauses: [String] = []
+        if !realInput.isEmpty {
+            let kinds = realInput.map(\.description).sorted().joined(separator: " and ")
+            clauses.append("\(app) did not take background \(kinds); later ones in this call went as real input (the app came to the front), "
+                           + "and foreground: true sends real input from the start")
+        }
+        if explicit, status != .succeeded {
+            var ids: [Int] = []
+            for r in records where r.mode == .background && r.outcome == "ok (no effect seen yet)" && !ids.contains(r.id) { ids.append(r.id) }
+            if !ids.isEmpty {
+                clauses.append("step(s) \(ids.map(String.init).joined(separator: ", ")) showed no effect in the background and were not sent again: "
+                               + "a step whose expectation fails while \(app) shows no change is sent once more as real input, "
+                               + "and foreground: true sends pointer and key input as real input from the start")
+            }
+        }
+        return clauses.isEmpty ? nil : clauses.joined(separator: "; ")
+    }
 
     /// The window input must reach: the resolved element's window, or the window under a visual or point target.
     static func windowId(of resolved: ResolvedTarget?, in snap: Snapshot, target: Target? = nil, planning: Snapshot? = nil) -> UInt32? {
@@ -2514,6 +2689,14 @@ public final class TaskEngine: @unchecked Sendable {
     /// Replans beyond `maxReplans` allowed while each one starts from a new state.
     static let progressReplans = 3
 
+    /// How often the last step was done, when that is a click or press done three times or more in the run: the goal is
+    /// not getting closer, whatever else changed on screen (a highlight, a focus ring, a clock). Nil otherwise.
+    static func circling(_ done: [String]) -> Int? {
+        guard let last = done.last, let act = last.split(separator: " ").first, ["click", "press", "dclick", "rclick"].contains(String(act)) else { return nil }
+        let n = done.filter { $0 == last }.count
+        return n >= 3 ? n : nil
+    }
+
     /// A content digest of what accessibility shows (windows and elements, their values, states and frames): equal digests
     /// before and after an action mean the action had no visible effect.
     static func digest(_ snap: Snapshot) -> Int {
@@ -2583,14 +2766,26 @@ public final class TaskEngine: @unchecked Sendable {
         let ownEvidence = step.expect.map(Self.provesEffect) ?? false
         func perform(_ a: PrimitiveAction, _ pref: DeliveryPreference = preference) async throws -> ActionOutcome {
             try OperationContext.checkLive()
-            let o = try await DeliveryHints.$effectEvidence.withValue(!ownEvidence) {
-                try await desktop.perform(a, on: app, preference: pref, window: window)
+            let kind = a.inputKind
+            // Input of a kind this run proved the app does not take in the background goes as real input.
+            let sent: DeliveryPreference = pref == .backgroundFirst && kind.map { run.realInputKinds[app.pid]?.contains($0) == true } == true ? .foreground : pref
+            do {
+                let o = try await DeliveryHints.$effectEvidence.withValue(!ownEvidence) {
+                    try await desktop.perform(a, on: app, preference: sent, window: window)
+                }
+                if o.mode == .background, let kind { run.stepBackgroundKinds.insert(kind) }
+                if o.receipt != nil { run.lastReceipt = o.receipt }
+                return o
+            } catch DesktopError.notDelivered(let r) {
+                if let kind { run.stepBackgroundKinds.insert(kind) }
+                throw DesktopError.notDelivered(r)
             }
-            if o.receipt != nil { run.lastReceipt = o.receipt }
-            return o
         }
         func point() throws -> ScreenPoint {
             guard let r = resolved else { throw DesktopError.failed("no target") }
+            if r.outsideWindow, let el = r.element {
+                throw DesktopError.failed("\(el.ref) \(el.role) lies outside the visible part of its window (scrolled out of view), so the pointer would miss it: scroll it into view first")
+            }
             return r.point
         }
         /// Gives the target the keyboard for typed or pasted text. `focused` holds only when the field verifiably has
@@ -2660,6 +2855,9 @@ public final class TaskEngine: @unchecked Sendable {
         case .click where !(step.modifiers ?? []).isEmpty:
             // A click with modifiers held (extend a selection, add to it) is that gesture, never a plain press.
             return try await perform(.click(try point(), modifiers: step.modifiers ?? [])).mode
+        case .click where resolved?.outsideWindow == true && resolved?.handle != nil && resolved?.element?.actions.contains("AXPress") == true:
+            // Scrolled out of view, a control that takes a press is pressed where the pointer cannot reach it.
+            return try await perform(.press(resolved!.handle!)).mode
         case .click:
             // A click on a value control sets it where it lands (a slider spin box); to type into it, it is focused instead.
             if let el = resolved?.element, ["AXIncrementor", "AXSlider"].contains(el.role), let h = resolved?.handle,
@@ -2857,7 +3055,14 @@ public final class TaskEngine: @unchecked Sendable {
                 }
             }
             let typed = waits.events(app)
-            let mode = try await perform(.type(value)).mode
+            let mode: DeliveryMode
+            do {
+                mode = try await perform(.type(value)).mode
+            } catch DesktopError.notDelivered(let reason) where replacing != nil {
+                // The select-all before it went the same way: typing it again as real input would add to the text instead
+                // of replacing it.
+                throw DesktopError.failed(reason)
+            }
             if let editor = replacing {
                 // Everything was selected, so the editor must now show exactly the typed text (not merely contain it).
                 _ = await waits.quiet(app, since: typed)

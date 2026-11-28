@@ -138,7 +138,7 @@ return `needs_help` when controls or outcomes cannot be verified. Read [SECURITY
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [architecture](docs/architecture.md), [configuration](docs/configuration.md),
-and the [plan language](docs/plan-language.md).
+the [plan language](docs/plan-language.md) and the [pointer benchmark](docs/benchmark.md).
 
 ## License
 

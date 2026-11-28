@@ -288,7 +288,8 @@ func dialogProgram() -> Program {
                             doneWhen: .exists(Target(role: "AXImage", label: "Bild")))
         let seen = Program(steps: [Step(id: 1, action: .press, target: Target(ref: "e5"))], doneWhen: .exists(Target(role: "AXImage", label: "Bild")))
         let planner = FakePlanner([.success(guess), .success(seen)])
-        let r = await TaskEngine(desktop: d, planner: planner).run(GoalRequest(app: "Fake", goal: "Create a new image"))
+        // An image that exists shows only where the run got: the screen confirms the result.
+        let r = await TaskEngine(desktop: d, planner: planner, checker: FakeChecker([0.95])).run(GoalRequest(app: "Fake", goal: "Create a new image"))
         #expect(r.status == .succeeded, "\(r.compactText)")
         #expect(planner.calls == 2 && planner.requests[1].failure == nil && planner.requests[1].continuation?.contains("OK|Erstellen") == true)
         #expect(planner.requests[1].observation.contains("Anlegen"), "the second plan sees the dialog's real button")
