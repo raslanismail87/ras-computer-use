@@ -19,6 +19,10 @@ final class BackgroundFocus: @unchecked Sendable {
         var activate: @Sendable (pid_t, CGWindowID) -> Void = { Background.makeActive(pid: $0, window: $1) }
         var makeKey: @Sendable (pid_t, CGWindowID) -> Void = { Background.makeKey(pid: $0, window: $1) }
         var deactivate: @Sendable (pid_t, CGWindowID) -> Void = { Background.makeInactive(pid: $0, window: $1) }
+        /// An event carrying the modifier keys as rcu holds them (mostly none), queued behind the records.
+        var restateModifiers: @Sendable (pid_t) async -> Void = { pid in
+            _ = try? await EventPoster.shared.run { try $0.idle(target: .process(pid)) }
+        }
     }
 
     static let shared = BackgroundFocus()
@@ -37,6 +41,10 @@ final class BackgroundFocus: @unchecked Sendable {
     /// the records are queued events, which an accessibility request would overtake.
     /// With `wait` false nothing is awaited: input posted next is queued behind the records anyway.
     /// Returns whether anything was sent; nothing is when the app is in front or already takes `window` for key.
+    ///
+    /// The window is made key by a click with Command held, which makes a window key without raising it. A toolkit that
+    /// reads the modifier keys from every event it gets keeps Command as held after it, and takes the next key for a
+    /// shortcut (Blender opens its New File menu for an N), so the modifiers are stated again right behind the click.
     @discardableResult
     func engage(pid: pid_t, window: CGWindowID, wait: Bool = true) async -> Bool {
         guard wiring.available(), !wiring.isFrontmost(pid) else { return false }
@@ -48,12 +56,14 @@ final class BackgroundFocus: @unchecked Sendable {
                 return false
             }
             wiring.makeKey(pid, window)
+            await wiring.restateModifiers(pid)
             lock.withLock { held[pid] = (window, known?.unlisted ?? []) }
             if wait { await until { self.wiring.focusedWindow(pid) == window } }
             return true
         }
         let unlisted = wiring.unlistedWindows(pid)
         wiring.activate(pid, window)
+        await wiring.restateModifiers(pid)
         lock.withLock { held[pid] = (window, unlisted) }
         if wait { await until { self.wiring.reportsActive(pid) } }
         return true
@@ -82,15 +92,25 @@ final class BackgroundFocus: @unchecked Sendable {
 
     /// Tells the app it is inactive again. Not while it is in front for real (the person or a foreground step put it
     /// there), and not while it shows a window of its own that is none of its listed ones: a menu or a popover.
-    func settle(pid: pid_t) {
-        guard let hold = lock.withLock({ held[pid] }) else { return }
+    /// Returns whether the app was told so (it takes that in a moment later, see `settled`).
+    @discardableResult
+    func settle(pid: pid_t) -> Bool {
+        guard let hold = lock.withLock({ held[pid] }) else { return false }
         if wiring.isFrontmost(pid) || !wiring.reportsActive(pid) {
             lock.withLock { held[pid] = nil }
-            return
+            return false
         }
-        guard wiring.unlistedWindows(pid).subtracting(hold.unlisted).isEmpty else { return }
+        guard wiring.unlistedWindows(pid).subtracting(hold.unlisted).isEmpty else { return false }
         wiring.deactivate(pid, hold.window)
         lock.withLock { held[pid] = nil }
+        return true
+    }
+
+    /// `settle`, returning once the app has taken it in (bounded): what is read of the app afterwards shows it as it
+    /// stays, in its inactive look, and not as the run had it.
+    func settled(pid: pid_t) async {
+        guard settle(pid: pid) else { return }
+        await until { !self.wiring.reportsActive(pid) }
     }
 
     func settleAll() { for pid in holds { settle(pid: pid) } }

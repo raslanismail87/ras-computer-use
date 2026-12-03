@@ -34,7 +34,10 @@ func args(_ json: String) -> [String: JSONValue] {
                          "\\t and \\n", "pasteboard is put back", "{name}", "`completed`"] {
             #expect(d.contains(addition), "addition: \(addition)")
         }
-        #expect(d.contains("Prefer `act` over `do` when you already know the steps"))
+        #expect(d.contains("Prefer `act` over `do`"))
+        for report in ["`~` changed, `+` new under unmarked lines that say where, `-` gone", "refs stay valid from one call to the next", "`observe: \"full\"`", "the number is optional"] {
+            #expect(d.contains(report), "report: \(report)")
+        }
     }
 
     /// The numbered lines and `done:` lines of the description, grouped into its example programs.
@@ -50,8 +53,11 @@ func args(_ json: String) -> [String: JSONValue] {
 
     @Test func everyExampleInTheDescriptionIsAProgramActTakes() throws {
         let examples = Self.examples(in: Self.act.description)
-        #expect(examples.count == 2)
+        #expect(examples.count == 3)
         let programs = try examples.map { try GoalArguments.act(program: $0, app: nil, inputs: ["rows": "Item\tQty\nApples\t3\nPears\t5"]).program }
+        let save = try #require(programs.first { $0.steps.contains { $0.action == .type } })
+        #expect(save.steps.map(\.expect) == [.exists(Target(role: "AXSheet")), nil, .gone(Target(role: "AXSheet"))] && save.steps[2].timeoutMs == 10_000)
+        #expect(save.doneWhen == .fileExists("/Users/me/Documents/report.rtf"))
         let draw = try #require(programs.flatMap(\.steps).first { $0.action == .draw })
         #expect(draw.target == Target(ref: "e7") && draw.text == "M 20 80 C 20 20 80 20 80 80 Z M 40 55 L 60 55")
         let paste = try #require(programs.first { $0.steps.contains { $0.action == .paste } })
@@ -74,7 +80,8 @@ func args(_ json: String) -> [String: JSONValue] {
 
     @Test func theSchemasOfferTheHostPlanParameters() {
         let act = Self.act.inputSchema["properties"]?.object ?? [:]
-        #expect(Set(act.keys) == ["program", "program_file", "app", "inputs", "allow", "foreground", "time_budget_ms", "max_steps", "image"])
+        #expect(Set(act.keys) == ["program", "program_file", "app", "inputs", "allow", "foreground", "time_budget_ms", "max_steps", "image", "observe"])
+        #expect(act["observe"]?["enum"] == ["changes", "full", "none"])
         #expect(act["time_budget_ms"]?["maximum"] == 600_000 && act["time_budget_ms"]?["minimum"] == 1000)
         #expect(act["inputs"]?["additionalProperties"]?["type"] == "string")
         #expect(Self.act.inputSchema["required"] == nil, "either program or program_file")
@@ -188,8 +195,9 @@ func args(_ json: String) -> [String: JSONValue] {
     }
 
     @Test func aLineThatIsNoStatementRejectsTheProgram() {
+        // A step may be written without its number; what is neither a step nor another statement is still named.
         let dropped = "1 menu \"Edit › Select All\"\nkey delete\n- 3 type \"x\"\ndone contains @AXTable \"Pears\""
-        #expect(problem(dropped).contains("lines 2, 3, 4: not a step"), "\(problem(dropped))")
+        #expect(problem(dropped).contains("lines 3, 4: not a step"), "\(problem(dropped))")
         let unguarded = "1 click e31\n  -> focused e31\n2 paste \"x\""
         #expect(problem(unguarded).contains("line 2: not a step") && problem(unguarded).contains("after `->`"))
         #expect(problem("Here is the program:\n1 key cmd+n").contains("line 1"))
@@ -228,9 +236,11 @@ func args(_ json: String) -> [String: JSONValue] {
         #expect(ProgramLines(rows).steps == 2)
         let tabbed = "1 paste e9 \"Item\tQty\n1\tApples\t3\n2\tPears\t5\"\ndone: contains e9 \"Pears\""
         #expect(try GoalArguments.act(program: tabbed, app: nil).program.steps.count == 1)
-        // After the rows the quote is closed: a line that is no statement is still named.
-        let unnumbered = rows.replacingOccurrences(of: "\n2 key return", with: "\nkey return")
-        #expect(problem(unnumbered).contains("line 4: not a step"), "\(problem(unnumbered))")
+        // After the rows the quote is closed: a step written without its number is the second step.
+        let unnumbered = try GoalArguments.act(program: rows.replacingOccurrences(of: "\n2 key return", with: "\nkey return"), app: nil).program
+        #expect(unnumbered.steps.map(\.id) == [1, 2] && unnumbered.steps[0].text == "Scores:\n1 Ada 90\n2 Alan 85" && unnumbered.steps[1].action == .key)
+        // A line that is no statement is still named.
+        #expect(problem(rows + "\nthen save").contains("line 5: not a step"), "\(problem(rows + "\nthen save"))")
         // A numbered line that names an act ends a quote left open.
         #expect(ProgramLines("1 type \"unterminated\n2 key return\ndone: exists e1").steps == 2)
     }

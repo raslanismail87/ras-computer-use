@@ -51,9 +51,10 @@ enum WindowServer {
     /// The windows a snapshot lists when accessibility lists none although the app shows some: on another Space (where
     /// accessibility does not reach), or on screen without an accessibility window list. They carry no elements.
     /// Windows accessibility does list are marked where they are not plainly shown (see `mark`).
-    static func unlisted(_ shown: [Window], firstRef: Int) -> [WindowInfo] {
+    /// `ref` names a window by its id where refs are kept from one snapshot to the next.
+    static func unlisted(_ shown: [Window], firstRef: Int, ref: ((CGWindowID) -> String)? = nil) -> [WindowInfo] {
         shown.filter { $0.placement == .onScreen || ($0.placement == .otherSpace && $0.layer == 0) }.enumerated().map { i, w in
-            var info = WindowInfo(ref: "w\(firstRef + i)", title: w.title, role: "AXWindow",
+            var info = WindowInfo(ref: ref?(w.id) ?? "w\(firstRef + i)", title: w.title, role: "AXWindow",
                                   frame: ScreenRect(x: w.bounds.minX, y: w.bounds.minY, width: w.bounds.width, height: w.bounds.height),
                                   windowId: w.id)
             info.walked = false

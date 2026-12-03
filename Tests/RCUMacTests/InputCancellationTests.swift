@@ -268,3 +268,36 @@ final class FakeMenus: MenuDriver, @unchecked Sendable {
     #expect(!MacDesktop.surelyNotPerformed(.cannotComplete), "a late answer may follow a press that happened")
     #expect(!MacDesktop.surelyNotPerformed(.failure))
 }
+
+@Suite struct IdleEventTests {
+    final class Seen: @unchecked Sendable {
+        private let lock = NSLock()
+        private var events: [(type: CGEventType, flags: CGEventFlags)] = []
+        func sink(_ e: CGEvent, _ t: EventPoster.Target) { lock.withLock { events.append((e.type, e.flags)) } }
+        var all: [(type: CGEventType, flags: CGEventFlags)] { lock.withLock { events } }
+    }
+
+    static let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+
+    @Test func anEventThatChangesNothingCarriesTheModifiersAsTheyAre() async throws {
+        let seen = Seen()
+        let poster = EventPoster(sink: { seen.sink($0, $1) }, label: "test.idle")
+        try await poster.run(signal: nil) { try $0.idle(target: .process(0)) }
+        #expect(seen.all.map(\.type) == [.flagsChanged])
+        #expect(seen.all.first?.flags.intersection(Self.modifiers).isEmpty == true)
+        // While a key is held across steps the event says so: it must not read as that key's release.
+        try await poster.run(signal: nil) { try $0.key(KeyCombo(key: "shift"), target: .process(0), phase: .down) }
+        try await poster.run(signal: nil) { try $0.idle(target: .process(0)) }
+        #expect(seen.all.last?.type == .flagsChanged && seen.all.last?.flags.intersection(Self.modifiers) == .maskShift)
+        try await poster.run(signal: nil) { try $0.key(KeyCombo(key: "shift"), target: .process(0), phase: .up) }
+    }
+
+    @Test func aCancelledCallSendsNone() async {
+        let seen = Seen()
+        let poster = EventPoster(sink: { seen.sink($0, $1) }, label: "test.idle.cancelled")
+        let signal = OperationSignal()
+        signal.revoke("cancelled")
+        await #expect(throws: DesktopError.self) { try await poster.run(signal: signal) { try $0.idle(target: .process(0)) } }
+        #expect(seen.all.isEmpty)
+    }
+}

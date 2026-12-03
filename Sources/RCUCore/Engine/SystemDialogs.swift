@@ -35,6 +35,20 @@ enum SystemDialogs {
         return buttons.first { $0.windowRef == focused } ?? buttons.first
     }
 
+    /// AppKit's identifier for the text field of a panel's Go-to-folder sheet.
+    static let goToFieldIdentifier = "PathTextField"
+
+    /// The button that answers a save panel's question whether to replace an existing file: one named by a word for
+    /// replacing and nothing else, in front of the panel that is still open. Nil when no such question is asked.
+    static func replaceButton(in snap: Snapshot) -> UIElement? {
+        guard snap.elements.contains(where: { $0.identifier == "saveAsNameTextField" || $0.identifier.map(savePanelIdentifiers.contains) == true }) else { return nil }
+        return snap.elements.first { el in
+            el.role == "AXButton" && el.enabled && el.names.contains { SafetyGate.replaceWords.contains(Resolver.fold($0)) }
+        }
+    }
+
+    static func isGoToField(_ el: UIElement?) -> Bool { el?.role == "AXTextField" && el?.identifier == goToFieldIdentifier }
+
     static func isPath(_ text: String) -> Bool {
         text.hasPrefix("/") || text.hasPrefix("~/")
     }
@@ -142,6 +156,9 @@ enum SystemDialogs {
     static func openGoToSheet(waits: WaitHub, app: AppRef, before: Snapshot) async throws -> (UIElement, Snapshot) {
         let desktop = waits.desktop
         let panel = try await desktop.snapshot(app, options: panelOnly)
+        // The sheet may be open already (the caller opened it): its field is the one to fill, and the key that opens
+        // it would do nothing to find.
+        if let open = panel.elements.first(where: isGoToField) { return (open, panel) }
         let known = (before.elements + panel.elements).filter { $0.role == "AXTextField" }
         let frames = Set(known.compactMap(\.frame))
         // AppKit numbers the views of each nib ("_NS:8"), so a sheet's field can carry the number of a field of the

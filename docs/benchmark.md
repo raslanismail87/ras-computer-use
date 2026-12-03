@@ -59,3 +59,117 @@ scoring changes.
 
 `rcu` needs the Accessibility and Screen Recording permissions of its host app, as for any run (`rcu doctor`). The task
 window comes to the front without taking the person's app out of the front, and input reaches it in the background.
+
+## Host-driven tasks
+
+The pointer benchmark measures input. What a person waits for when a model drives an app is something else: how many
+tool calls the model needs, and how much it has to read. That was measured by hand, when `act` began to report
+changes, with a model (Claude Opus) as the host. It was given the server's instructions, tool descriptions and the plugin's skill and nothing else,
+drove one `rcu mcp` server over MCP, and each outcome was checked on disk, not taken from what the model reported.
+The apps ran in the background on a German system.
+
+| Task | Before: calls, time | After: calls, time |
+| --- | --- | --- |
+| TextEdit: three lines, the first bold, centred and 24 pt, saved as RTF | 12 and 23 calls, 140 and 267 s | 4 calls, 23 s |
+| Finder: new folder, rename a file, move two files into the folder | 6 and 12 calls, 61 and 136 s | 8 and 8 calls, 45 and 41 s |
+| Preview: open a picture, rotate it, export it as JPEG | 24 and 10 calls, 204 and 113 s | 6 and 5 calls, 35 and 29 s |
+| Numbers: new spreadsheet, a five-row table, export as CSV | 25 and 27 calls, 168 and 185 s | 7 and 12 calls, 36 and 103 s |
+
+"Before" is the build before those changes in two runs, "after" two runs on two later builds; every run produced
+the right files. TextEdit has one "after" run: the first one hung the app, which led to the rule under "End of an
+event" in [architecture.md](architecture.md). In the second Numbers run the model also cut the table down to the
+rows and columns it had filled, and two defects cost it four calls: a number typed with Return into an inspector
+field showed there without being applied, and a check of the table by its ref failed once the table's name counted
+other rows. Both are fixed; that run was not repeated.
+
+Time is wall time from the first call to the last answer, most of it the model reading and writing: the server's own
+share was 11 to 39 s per task before and 5 to 13 s after (26 s in the long Numbers run). The text returned per task
+went from 23–76 thousand characters to 5–39 thousand (68 thousand in that run), and the pictures attached from 2–15
+per task to at most one. Two runs per cell are a small sample, and a model takes a different path each time; the
+direction held over four successive builds.
+
+What moved the numbers, in the order it mattered: results that say what changed, so the model does not look again
+after every call; refs that stay valid, so a program can use what an earlier result showed; file panels entered by
+path in one step; a first look that lists the window in use instead of every open document; steps that pace
+themselves, so programs carry no `wait` lines; and a menu path that names no command being answered with the
+commands it could have meant, so a wrong guess costs one call.
+
+### Across toolkits
+
+The four tasks above are all Apple apps. `scripts/host-bench` runs the same kind of measurement across the kinds of
+interface a general computer-use engine meets: Qt, Electron, Java Swing, a custom-drawn GPU interface, Apple's custom
+document canvas, and web pages in WebKit and Chromium. A model (Claude Opus) drives each task through one `rcu mcp`
+server, as a host does, and a script then checks on disk what the task produced.
+
+| Task | App | Interface | What it exercises |
+| --- | --- | --- | --- |
+| `krita-transform` | Krita | Qt | menus, the image size and export dialogs |
+| `krita-draw` | Krita | Qt | the new-image dialog, tools and colours, drawing on a canvas |
+| `krita-animate` (optional) | Krita | Qt | a timeline docker, keyframes, the render dialog |
+| `krita-layers` (optional) | Krita | Qt | a layer tree: drag and drop, a context menu, eye icons |
+| `textedit-scripts` (optional) | TextEdit | AppKit | text in three scripts, a right-to-left line, the system Colours panel |
+| `vscode-edit` | Visual Studio Code | Electron | editing lines in a web-based code editor, a new file, the save panel |
+| `intellij-replace` (optional) | IntelliJ IDEA | Java Swing | a find-and-replace bar with toggles, Save As |
+| `opentoonz-palette` (optional) | OpenToonz | Qt, custom-painted | the palette chip grid, style names, colour fields |
+| `opentoonz-xsheet` (optional) | OpenToonz | Qt, custom-painted | its own file browser, the timesheet grid, an export |
+| `pages-report` | Pages | AppKit with a custom canvas | the template chooser, the format inspector, a table, Word export |
+| `web-safari`, `web-chrome` | Safari, Chrome | WebKit, Chromium | a local order form: select, radio buttons, a date, a two-line message |
+| `web-advanced` (optional) | Chrome | Chromium | a 190-item list, a slider, a file upload through the system panel, drag to reorder, a button below the fold |
+| `blender-scene` | Blender | custom GPU interface without accessibility | menus, the outliner, numeric fields |
+| `blender-keys` (optional) | Blender | custom GPU interface | a timeline, keyframes, transform fields |
+
+First measurement (Opus as the host, the German UI, the person's browser in front so that every app worked in the
+background; VS Code and the browsers were left out because the computer-use grant allowed them no clicks or typing).
+All tasks passed the verifiers both times. "Server" is the time the tool calls took; the rest is the host model's.
+
+| Task | First run: calls, time, server | After the fixes it found: calls, time, server |
+| --- | --- | --- |
+| `krita-transform` | 10, 65 s, 22.4 s | 14, 85 s, 10.7 s |
+| `krita-draw` | 25, 204 s, 34.6 s | 19, 198 s, 20.4 s |
+| `blender-scene` | 25, 313 s, 64.0 s | 21, 335 s, 51.3 s |
+| `pages-report` | 15, 91 s, 15.9 s | 14, 73 s, 8.8 s |
+
+The first run found the problems the changelog lists for this release (keys read as Command shortcuts in Blender,
+Qt tool buttons that only changed their look, `changed` that could not watch, focus refused in Qt sheets, window
+targets, Pages' alignment, foreground refusals, drawn content called unchanged). In the second, Blender's window was
+on another Space, which cost calls: bringing an app to the front did not switch to its Space (fixed since).
+
+Each verifier reads the output itself: pixels through `sips`, Word files through their XML, text exactly, a form
+submission as the local server received it, and a Blender file through Blender's own headless mode
+(`--factory-startup --offline-mode`). A run, from the repository:
+
+```bash
+python3 -I scripts/host-bench/hostbench.py prepare            # --all adds the optional tasks
+python3 -I scripts/host-bench/hostbench.py serve              # keep running in the background
+python3 -I scripts/host-bench/hostbench.py preflight --launch
+python3 -I scripts/host-bench/hostbench.py workflow-args      # the arguments for scripts/host-bench/workflow.js
+python3 -I scripts/host-bench/hostbench.py verify
+python3 -I scripts/host-bench/hostbench.py report
+python3 -I scripts/host-bench/hostbench.py stop
+```
+
+`preflight --launch` starts each app as its task needs it and lists its windows, so that a splash screen, a welcome
+page or a first-run dialog is found before a task meets it. The workflow script runs in Claude Code (`Workflow` with
+`scriptPath` `scripts/host-bench/workflow.js` and the output of `workflow-args`); it drives the tasks one after
+another, since they share one desktop, and its result is saved as the run's `host-results.json` for `report`. Each
+host may approve only the confirmations its task names (a delete in its own table or scene, the submission of the
+local form) and an overwrite inside the task's output folder. Runs live under `bench/host/`, which git ignores:
+fixtures, outputs, the bridge's log of every call, and the documentation the hosts were given. `calls.jsonl` holds
+sizes, timing and a status word; `calls-full.jsonl` and the pictures hold what the apps showed, the person's own
+windows included, and are not for sharing.
+
+A run leaves the person's apps as it found them where it can. Visual Studio Code runs with a profile of the run's
+own, OpenToonz with a copy of its data folder (`-TOONZROOT`) without the person's own files, Blender as an instance
+of its own with factory settings, and IntelliJ IDEA with the file alone (no project); `preflight` refuses to start
+these while the person's own instance runs, and `workflow-args` leaves out a task whose app is not ready. The
+outputs go into the run's folder. What the apps still keep (Krita's and Blender's last-used values and recent files,
+IntelliJ's and Visual Studio Code's last folders) `prepare` backs up, and `restore-settings` puts back once the apps
+are closed, replacing their preferences domains rather than merging into them. `prepare` refuses while an earlier
+run's backup has not been put back. The browsers keep a tab and a history entry of the local page; Pages keeps the
+untitled document it autosaved until it is closed.
+
+`python3 -I scripts/host-bench/selftest.py` checks the verifiers without any app's window: for each task it writes
+what a correct run leaves and what several wrong runs leave (a square for a circle, a table with spare rows, a
+rotation keyed once), and expects one pass and the rest to fail. The Blender tasks need Blender installed, and the
+TextEdit case uses the system's own RTF writer. The Word, OpenToonz and OpenRaster cases follow the formats' published
+structure; they are not yet files exported by those apps, so a task's first real run is also a check of its verifier.

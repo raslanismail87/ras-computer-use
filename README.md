@@ -1,22 +1,24 @@
 # ras-computer-use
 
-A native macOS computer-use plugin for Claude Code and Codex. Give it a task in one call: it observes the app,
-plans the next steps, operates the UI, and verifies the result. A host that already knows the steps can run them
-itself as one program.
+A native macOS computer-use plugin for Claude Code and Codex. The host model drives the app: it looks once, then
+sends the steps it can foresee in one call, and every result says what changed in the app, so it acts again without
+looking. No model sits between the host and the app, and `look` and `act` need no API key.
 
 The engine uses accessibility, keyboard and mouse input, OCR, and window capture. Pointer and keyboard input are
 addressed to the app's window, so they reach apps in the background without moving the cursor or taking focus;
-screenshots also work on windows that are covered or in the background. The engine waits for UI events and checks the
-current screen before continuing. Verified tasks can be learned and replayed with live guards.
+screenshots also work on windows that are covered or in the background. Every step is resolved against the live UI
+and waits for the app through its events, not through fixed pauses.
 
-Planning uses Claude Haiku 5.5 and visual questions use the decision models Nace Drex Max and OpenAI GPT-6 Luna
-Decisions, all through OpenRouter, so one OpenRouter key is all it needs. `RCU_PLANNER_MODEL` selects another planner. See [configuration](docs/configuration.md).
+A task can also be handed over whole (`do`): a small planning model inside the server then observes, plans, acts and
+checks. That path needs a model key and is slower and less sure than a host that drives the app itself. Planning uses
+Claude Haiku 5.5 and visual questions use the decision models Nace Drex Max and OpenAI GPT-6 Luna Decisions, all
+through OpenRouter. `RCU_PLANNER_MODEL` selects another planner. See [configuration](docs/configuration.md).
 
 ## Requirements
 
 - macOS 15.2 or later, on Apple silicon or Intel.
 - Xcode 26 / Swift 6.2 to build.
-- An [OpenRouter API key](https://openrouter.ai/keys).
+- An [OpenRouter API key](https://openrouter.ai/keys), only for `do`, `ask`, `look` with `query`, and `mark` / `check` in programs.
 - Claude Code or Codex with plugin support.
 
 ## Setup
@@ -32,7 +34,8 @@ make plugin
 Grant **Accessibility** and **Screen & System Audio Recording** to the app that launches the plugin, such as your
 terminal, Claude Code, or Codex, in **System Settings › Privacy & Security**.
 
-Store your API key from an existing environment file, then check setup:
+`look` and `act` work from here on. For the tools that use a model, store your API key from an existing environment
+file, then check setup:
 
 ```bash
 plugin/ras-computer-use/libexec/rcu setup --from /path/to/key.env
@@ -68,28 +71,33 @@ Codex caches plugin files. After rebuilding, remove and add the plugin again to 
 
 | Tool | Purpose |
 |---|---|
-| `do` | Plan, execute, and verify a task described in words. Takes named `inputs` for bulk data. |
-| `look` | Read the app's state as text with element refs, optionally with a screenshot or a short answer. |
-| `ask` | Answer typed visual questions about the app's focused window. |
-| `act` | Run a program of [plan-language](docs/plan-language.md) steps written by the caller, without planning. Takes the program inline or from a file, named `inputs`, a time budget and a step limit, and can attach a screenshot. |
+| `look` | Read the app's windows and controls as text with element refs, in milliseconds; optionally with its menu commands or a screenshot. `find` returns only the lines and menu commands that show a text; `all_windows` also lists the documents that are not in use. |
+| `act` | Run the [plan-language](docs/plan-language.md) steps the host writes, one or many per call, and report each step's outcome and what changed in the app. Takes the program inline or from a file, named `inputs`, a time budget and a step limit, and can attach a screenshot. |
+| `do` | Hand a whole task, described in words, to the server's planning model. Takes named `inputs` for bulk data. |
+| `ask` | Have a vision model answer typed questions about the app's focused window. |
 | `job` | Wait for, inspect, or cancel long-running work. |
 
-A task returns `succeeded`, `completed`, `needs_confirmation`, `needs_help`, or `failed`. Its verification field
-distinguishes a proven outcome from an answer read from the screen or an unverified result. `completed` is the result of
-an `act` program that ran to its end without naming an outcome to verify. A run that stopped short returns a screenshot
-of the app's focused window, unless it used up its time and the screenshot could not be taken before the call had to be
-answered; every result without a screenshot also carries its status, steps and timing as structured content. A call
-is answered when its run ends; one still working about 55 seconds after it arrived returns a job ID.
-
-### Working from the host's own plan
-
-A host that can read the screen itself looks once and then runs a whole program:
+### The host's loop
 
 ```
-look(app: "Numbers")
-act(app: "Numbers", program: "1 click e31\n2 paste \"{rows}\"\ndone: contains @AXTable \"Pears\"",
-    inputs: {"rows": "Item\tQty\nApples\t3\nPears\t5"})
+look(app: "TextEdit")
+act(app: "TextEdit", program: "menu \"File › New\"\ntype \"Agenda\\nBudget review\"\nselect \"Agenda\"\nkey cmd+b\ndone: style \"Agenda\" bold")
 ```
+
+The `act` result lists each step with its outcome and then the changes since the host last saw the app: `~` for an
+element that reads differently (with what it showed before), `+` for what is new, written as `look` writes it under
+the lines that say where it is, `-` for what is gone; a new window or dialog is shown whole. The host acts again from
+that result. Refs (`e12`, `w1`) keep naming the same element for
+the life of the server, and a ref whose element is gone or is no longer what the host was shown fails its step instead
+of acting on something else. `observe: "full"` returns the whole observation, `"none"` nothing.
+
+A run returns `succeeded`, `completed`, `needs_confirmation`, `needs_help`, or `failed`. `completed` is the result of
+a program that ran to its end without naming an outcome to verify (`done:`); `succeeded` means that outcome was
+checked. A `do` run that stopped short returns a screenshot of the app's focused window; an `act` run says in words
+what the app shows and attaches the screenshot when asked (`image: true`). A call is answered when its run ends; one
+still working about 55 seconds after it arrived returns a job ID.
+
+### What a program can do
 
 - **Drawing.** Choose the tool and colour through the app's controls, then `draw T "<data>"` on the canvas element or
   window. The data is SVG path data or a point list; all strokes of a step go out as one input batch, optionally with
@@ -98,8 +106,8 @@ act(app: "Numbers", program: "1 click e31\n2 paste \"{rows}\"\ndone: contains @A
   text, `\t` and `\n` are the Tab and Return keys.
 - **Modifiers and held keys.** `click e5 with shift`, `drag e3 e9 with option+cmd`, `keydown` / `keyup`.
 - **Large programs.** `program_file` names a text file holding the program.
-- **Strict programs.** Every line is a step, an `on …` handler, the `done:` line or a `#` comment. Anything else
-  rejects the program before a step runs, so a step is never dropped silently.
+- **Strict programs.** Every line is a step (its number is optional), an `on …` handler, the `done:` line or a `#`
+  comment. Anything else rejects the program before a step runs, so a step is never dropped silently.
 
 The `act` tool description and the plugin's skill carry the grammar a host needs.
 

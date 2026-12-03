@@ -32,7 +32,9 @@ Every step has its own number, from 1 to 9999; order and gaps do not matter, and
 program. A program the caller runs with `act` stops at the first step whose expectation fails, also when the app
 reacted: the call ends `needs_help` with "step N failed: …". A scroll amount lies within ±1000 lines.
 
-With `act`, plain numbered steps are enough. `template`, `param` and `done` are optional.
+With `act`, plain steps are enough, and a step may be written without its number (`click e5`). When one step has
+none, all steps are numbered in the order written, whatever numbers some of them carry; results name the steps by
+those numbers. `template`, `param` and `done` are optional.
 
 Quoted text takes four escapes: `\"`, `\\`, `\n` and `\t`. A real line break inside a quoted text continues the text,
 unless the next line starts a statement (a step number, `on`, `done:`, `next:`, `template:` or `param`): then the quote
@@ -62,8 +64,8 @@ names, colours) are checked when the run completes, so a partial program does no
 
 | Act | Arguments | Notes |
 |---|---|---|
-| `press` | `T` | Accessibility press, with a click as fallback. |
-| `click`, `dclick`, `rclick` | `T [with <mods>]` | Real mouse click, double-click, right-click. |
+| `press` | `T` | Accessibility press, with a click as fallback. A checkable button of a Qt app (a toolbox tool, a check box) is clicked instead: Qt's accessibility press only toggles it. |
+| `click`, `dclick`, `rclick` | `T [with <mods>]` | Mouse click, double-click, right-click. In the background a click on a button may go as its accessibility press (never on a Qt checkable button); with `foreground` it is a real click. |
 | `focus`, `hover` | `T` | |
 | `type` | `[T] "text"` | Without a target, the keys go to the focused element. `\t` and `\n` inside the text are the real Tab and Return keys (next cell / commit and next row), so one `type` step can fill several cells. |
 | `paste` | `[T] "text"` | One paste for any amount of text; tab-separated columns and line-separated rows fill a table from the selected cell. The pasteboard is put back afterwards. |
@@ -71,13 +73,13 @@ names, colours) are checked when the run completes, so a partial program does no
 | `select` | `[T] "text"` | Selects that text inside a text element. |
 | `key` | `<combo>` | For example `cmd+s`, `shift+cmd+right`, `return`, `tab`. See [Keys](#keys). |
 | `keydown`, `keyup` | `<key>` | Hold a key or modifier across steps, for example `keydown shift` … `keyup shift`, or `keydown space`. See [Held keys](#held-keys). |
-| `menu` | `"A › B › C"` | Menu path, with labels as shown in the app's language. In a path without `›`, ` > ` (with spaces) divides the items; any other `>` belongs to an item's title. |
+| `menu` | `"A › B › C"` | Menu path, with labels as shown in the app's language. In a path without `›`, ` > ` (with spaces) divides the items; any other `>` belongs to an item's title. A path that names no command fails with the commands that share words with it, or with what the named menu holds. |
 | `drag` | `T T [with <mods>]` | From one target to another (for example, move a file into a folder). |
 | `draw` | `T "<data>" [key=value …] [with <mods>]` | Strokes inside target `T` (an element, or a window ref such as `w1`). One input batch, however many strokes. See [Drawing](#drawing). |
 | `scroll` | `T <dy> [<dx>] [with <mods>]` | `<dx>` is an optional horizontal amount. |
-| `wait` | `<ms>` | Discouraged: prefer an expectation. `500`, `500ms`, `500 ms` and `2s` are read; at most 600000 ms. |
+| `wait` | `<ms>` | Discouraged: prefer an expectation. Steps pace themselves (a key waits for the app's reaction to input that may move the keyboard; a command follows an edit or another command no sooner than 250 ms). `500`, `500ms`, `500 ms` and `2s` are read; at most 600000 ms. |
 | `launch` | `"app"` | |
-| `activate` | | Brings the app to the front. |
+| `activate` | | Brings the app to the front, and the person to the Space of its windows when none of them is on the one they see. |
 | `escalate` | `"reason"` | Stops for confirmation (irreversible steps). |
 | `call` | `"procedure"` | Replays a learned procedure with its placeholders filled in. |
 
@@ -156,21 +158,21 @@ drawn text for a plain target, never for a point (`text"…"@(x,y)` names a poin
 | Form | Holds when |
 |---|---|
 | `window "title regex"` / `gone window "…"` | A window with that title exists / is gone. `"^$"` names a window without a title (an alert). |
-| `exists T` / `gone T` | The target (an element) resolves / no longer resolves. |
+| `exists T` / `gone T` | The target (an element, or a window by its ref: `gone w2`) resolves / no longer resolves. A kind of window names windows: `@AXWindow"Resize"` a window by its title, `@AXDialog` the dialog in front (also one a toolkit shows without the dialog subrole, as long as it blocks the window behind it), `@AXSheet` a sheet, also where the app lists it as a window too (a save panel), `@AXWindow/Dialog` by its subrole. `exists @AXWindow` and `gone @AXWindow` without a title are refused: every open window matches. A target by role or label is looked for in the window in use, the main window, dialogs and panels; one named by its ref is found in any window. |
 | `value T "text"` | The element's value equals the text. A number must equal the shown number, not appear inside a longer one. A spreadsheet cell's value is what it shows. |
-| `contains T "text"` | The target or anything inside it (a table's cells, a list's rows) shows the text. Text still in an editor open in a cell is not yet the table's. |
-| `focused T` | The target has keyboard focus. |
-| `changed [T]` | Something changed (a reaction, never proof of an outcome). |
-| `file "path"` | The file was written during this run. |
-| `file "path" contains "text"` | …and its text contains the string (text formats). |
+| `contains T "text"` | The target or anything inside it (a table's cells, a list's rows; for a window ref, anything in the window or its title) shows the text. Text still in an editor open in a cell is not yet the table's. |
+| `focused T` | The target has keyboard focus (a window ref: it is the focused window). |
+| `changed [T]` | Something changed (a reaction, never proof of an outcome): the pixels of T; without a target the pixels of the window in use, or what the app itself reports as changed (content, a window or sheet that came or went, a window that was resized). |
+| `file "path"` | The file was written during this run. An older copy does not count, and the result says when one is there. |
+| `file "path" contains "text"` | …and its text contains the string (text formats). What an older copy holds does not count either. |
 | `front "app"` | The app is frontmost. |
-| `style [T] "text" <traits>` | The text has the traits, comma-separated without spaces, for example `bold,!italic,centered,24pt`. Traits: `bold`, `italic`, `underline`, `strikethrough`, `regular`; the alignment `left`, `centered`, `right`, `justified`; a font size `<N>pt`; a font `font=<name>`; `!` for not. A size, an alignment or a font holds when the whole text has it and the app reports it. A word that names no trait rejects the program. |
+| `style [T] "text" <traits>` | The text has the traits, comma-separated without spaces, for example `bold,!italic,centered,24pt`. Traits: `bold`, `italic`, `underline`, `strikethrough`, `regular`; the alignment `left`, `centered`, `right`, `justified`; a font size `<N>pt`; a font `font=<name>`; `!` for not. A size, an alignment or a font holds when the whole text has it and the app reports it. An alignment the app does not report is read from where it draws the paragraph's lines in their column, when that settles it; otherwise the check can be neither met nor missed, and the run ends unverified. A word that names no trait rejects the program. |
 | `color T "#RRGGBB"` | The target shows the colour (sRGB capture, ±10 per channel). On a colour well, it compares the well's stated colour. |
 | `check "question"` | The visual model answers yes (only for visual facts nothing else can read). |
 
-A window ref (`w1`, `w1@(0.5,0.5)`) is a target of `changed` and `color` only. The other checks read an element, and a
-window ref in them rejects the program: a window is checked by its title (`window "title"`, `gone window "title"`), and
-text by the element that shows it (`contains @AXTable "Ada"`).
+A window keeps its ref for as long as it is open, so `exists`, `gone`, `contains` and `focused` take a window ref as
+they take an element (`press e9 -> gone w2`). A value or a style is read from an element: `value w1 …` and
+`style w1 …` reject the program. A point in a window (`w1@(0.5,0.5)`) is a target of `changed` and `color` only.
 
 ## Drawing
 

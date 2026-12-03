@@ -121,10 +121,12 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
         let target = try await desktop.resolveApp(a["app"]?.string)
         if let refusal = AppAccess.refusal(target, safety: engine.safety) { return refusal }
         let everyWindow = a["focused_only"]?.bool != true
-        let options = SnapshotOptions(allWindows: everyWindow, walkAllWindows: everyWindow)
+        let options = SnapshotOptions(allWindows: everyWindow, walkAllWindows: a["all_windows"]?.bool == true)
         var snap = try await desktop.snapshot(target, options: options)
         // An app busy with what it was just asked (a dialog opening) may not answer at once: it is asked once more.
         if snap.unanswered, snap.windows.isEmpty, let again = try? await desktop.snapshot(target, options: options) { snap = again }
+        // As a run reads the app, so that what is recorded here compares with what a run reports.
+        snap = engine.shownForm(snap)
         var blocks: [ContentBlock] = []
         if let query = a["query"]?.string, !query.isEmpty {
             let client = try Models.client()
@@ -132,13 +134,28 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
             let full = ObservationRenderer(tokenBudget: 6000).render(snap, menu: try await desktop.menuIndex(target), language: TaskEngine.language)
             let (answer, _) = try await ModelPlanner(client: client).answer(question: query, observation: full, sessionId: client.sessionId)
             blocks.append(.text("app: \(target.name)\nanswer: \(answer)"))
+        } else if let needle = a["find"]?.string, !needle.trimmingCharacters(in: .whitespaces).isEmpty {
+            // The caller is shown the lines that match: their refs are its to use, and the next `act` reports changes
+            // against the app as it is now.
+            let menu = (try? await desktop.menuIndex(target)) ?? []
+            let found = ObservationRenderer().rendered(snap, finding: needle, menu: menu, language: TaskEngine.language)
+            blocks.append(.text(found.text))
+            engine.noteShown(snap, refs: found.refs, options: options)
         } else {
             let menu = a["menu"]?.bool == true ? try await desktop.menuIndex(target) : []
-            blocks.append(.text(ObservationRenderer(tokenBudget: a["budget"]?.int ?? 3000).render(snap, menu: menu, language: TaskEngine.language)))
+            let seen = ObservationRenderer(tokenBudget: a["budget"]?.int ?? 3000).rendered(snap, menu: menu, language: TaskEngine.language)
+            blocks.append(.text(seen.text))
+            // What the caller sees here is what its refs name and what the next `act` reports changes against.
+            engine.noteShown(snap, refs: seen.refs, options: options)
         }
         if a["image"]?.bool == true {
             let focused = (snap.windows.first(where: \.isFocused) ?? snap.windows.first)?.windowId
-            blocks.append(.image(try await windowJPEG(target, windowId: focused), mimeType: "image/jpeg"))
+            do {
+                blocks.append(.image(try await windowJPEG(target, windowId: focused), mimeType: "image/jpeg"))
+            } catch {
+                // What was read is still worth having: an app without a window has nothing to picture.
+                blocks.append(.text("(no picture: \(error))"))
+            }
         }
         return ToolResult(blocks)
     }

@@ -63,10 +63,11 @@ The engine reaches the outside world only through three protocols:
 
 ## An `act` call
 
-A host that already knows the steps writes the program itself and skips planning. `act` takes the program inline
-(`program`) or from a file (`program_file`: a regular file owned by the user, at most 8 MB, never an environment
-file or a file model keys are kept in, under whatever name), together with named `inputs`, a time budget (default
-45 s, at most 600 s) and a step limit (default 200).
+The host model drives the app itself: it looks once and then sends the steps it can foresee, call after call. No
+model of the server's takes part. `act` takes the program inline (`program`) or from a file (`program_file`: a
+regular file owned by the user, at most 8 MB, never an environment file or a file model keys are kept in, under
+whatever name), together with named `inputs`, a time budget (default 45 s, at most 600 s) and a step limit (default
+200).
 
 1. **Parse.** `GoalArguments.act` takes a caller's program strictly. `PlanDSL.parse` skips lines it does not know as
    prose around a planner's answer; a host writes no prose, so a line that is no statement, comment or continued
@@ -78,13 +79,37 @@ file or a file model keys are kept in, under whatever name), together with named
    values are part of the program (`Program.substitute` computes a `{=…}` inside one and fills in another value's
    `{name}`), and inputs are inserted the same way, so an input holding such text would be typed or pasted altered:
    `GoalArguments` refuses it, for `do` as well.
+   A step may be written without its number; when one is, all steps are numbered in the order written.
 2. **Observe.** One accessibility snapshot, for targets: no OCR, no menu index, no rendering.
-3. **Execute.** The steps run as written. Each is resolved against the live UI, passes the safety gate and is awaited
+3. **Bind.** The program's refs come from the observation the caller was last handed (a `look`, or the state an
+   earlier `act` reported; `TaskEngine.ShownStates`). Each ref is bound to what it named there: the element that
+   still carries it and still is that element, or the one its fingerprint finds. A ref whose element is gone fails
+   its step. A server refuses a program that names a ref before it has shown the app at all (the ref comes from
+   another session), and its answer shows the app.
+4. **Execute.** The steps run as written. Each is resolved against the live UI, passes the safety gate and is awaited
    through its expectation. There is no planner, no skill lookup and no replan: a reaction the program did not foresee
    fails the step.
-4. **Report.** A program whose `done:` line proves an outcome ends `succeeded` once that check holds. A program that
+5. **Report.** A program whose `done:` line proves an outcome ends `succeeded` once that check holds. A program that
    names no outcome ends `completed`: every step ran and its own checks held, and nothing else was checked. `completed`
-   is not an error and carries no picture.
+   is not an error.
+6. **Tell what changed.** Once the app has been handed back and has gone quiet (80 ms without a notification, at
+   most 600 ms), it is read again and compared with what the caller last saw (`ObservationDiff`): `~` an element that
+   reads differently, with what it showed before; `+` what is new, written as an observation writes it (a table's
+   new rows as rows) under unmarked lines that say where it is; `-` one that is gone, the outermost element standing
+   for what was in it. The windows read are the ones the caller was shown with their elements: the window in use,
+   the main window, dialogs and panels, and other documents only when the caller looked at all windows. The focused
+   window's changes come first; another window's follow its own header. A new window is shown whole, and so is one
+   read for the first time or one of which more than 40 lines changed or are new. An element the app built anew (the
+   only one of its role and name in its window, before and after) is told as one changed element with the ref it had.
+   Four or more controls that only became enabled or disabled (a sheet came or went) are told in one line, and a
+   row that was selected speaks for its cells. A window's own title-bar buttons, which come and go with its key
+   state, are left out, and so is where an element is: a moved window changes nothing an observation says. Content
+   the app draws itself is not compared, and its absence from the lines is never called no change: a window that
+   exposes nothing but its title bar while the keyboard is on the window itself (`look` flags it as a canvas drawn
+   by the app) and an element marked `[canvas]` are named in a note that points to a picture. When the
+   caller has seen nothing of the app yet, asks for it (`observe: "full"`), or the changes would not fit 3000 tokens,
+   the whole observation is given instead. What is reported becomes what the caller has seen. The result's text says each thing once (`GoalResult.briefText`) and carries no picture unless
+   asked for one: the words say what the app shows.
 
 The `do` tool takes `inputs` and a step limit too; the planner is shown the input names with a short preview and
 refers to them as `{name}` instead of copying the values.
@@ -153,7 +178,9 @@ signal:
 Input and verification must also preserve these contracts:
 
 - **Window ownership:** keys and pointer events target the observed window. Changed focus and off-screen windows
-  prevent delivery, and so does occlusion for input sent through the foreground. Sheets block the rest of their parent
+  prevent delivery, and so does occlusion for input sent through the foreground. The keyboard's window is the sheet or
+  window the focused element sits in, found through its parents (Qt names the main window for the controls of a
+  dialog it shows as a sheet); an app-modal window elsewhere takes the keys whatever has focus. Sheets block the rest of their parent
   window; floating panels use their own window IDs. A toolkit can keep naming a window focused that is not shown (a
   tool panel hides while its app is inactive): text and plain keys for a background app whose keyboard focus is in
   such a window are refused before anything is sent, since they would reach another window. Observations mark such
@@ -173,9 +200,22 @@ Input and verification must also preserve these contracts:
   chain (bold, a font size, most menu commands) changes its own state and nothing else. Before a click, keys, a menu
   command or an accessibility press or value write, the app in the background is told that it is active with the
   observed window key. Only that app is told: the window server's front app does not change, the person's app is not
-  deactivated, and their keyboard stays where it is. When the run ends the app is told that it is inactive again,
+  deactivated, and their keyboard stays where it is. The window is made key by a click with Command held (which
+  makes it key without raising it); a toolkit that reads the modifier keys from every event it gets keeps Command
+  as held after that click, so the modifier keys rcu holds (mostly none) are stated again right behind it. When the run ends the app is told that it is inactive again,
   unless the person brought it to the front meanwhile, or it shows a menu or popover (a window of its own that its
   accessibility window list does not name), which would close with it; the next run settles it.
+- **Presses that only toggle:** Qt's accessibility press of a checkable button (a toolbox tool, a check box) is its
+  toggle action: the button shows the other state and nothing a click does happens. A press or click on such a
+  control is a pointer click, also in the background, on its box when it is stretched across a row. A menu item
+  read earlier is pressed only while it still hangs in the app's menu bar: an app that builds its menus anew leaves
+  the old items alive but detached, and a press on one does nothing.
+- **Watched pixels:** `-> changed` watches the window the step acts in (by its window id, else the app's smallest
+  window on screen at the point) on a grid of about one tile per 32 points, so one changed digit in a large window
+  counts. A window the app no longer shows is never watched. Without a window, the window the input opens is the
+  change, and it gets the whole timeout. An alignment the app does not report is read from where it draws the
+  paragraph's lines in their column (`TextLayout`) when that settles it; what cannot be read ends the run
+  unverified, never failed.
 - **Order of input:** accessibility actions and queued events reach an app by different routes, and an app in the
   background may answer an accessibility request before it has read its event queue. A press that follows keys or
   clicks the app has not shown handled is therefore delivered as a click in the same queue when its control can take
@@ -186,6 +226,22 @@ Input and verification must also preserve these contracts:
   with one in front, an expectation that a window goes) is sent no sooner than 250 ms after the action before it.
   Apps apply what was just entered after a short delay of their own; a confirmation that beats it closes the dialog
   on the old value. This is pacing, like the gap between keys.
+- **End of an event:** AppKit finishes at the end of an event what the event began: only then is a change taken
+  into the document (its undo group is closed, the document counts as edited, its first edit is checked). An
+  accessibility action runs outside any event, so what it changed waits for the app's next event, however much
+  later that comes, and in a run that is the command which follows. A Save then starts while the edit before it is
+  still being taken in, waits on the main thread for the document, and the document waits for the main thread. Of 56
+  runs of "new document, type, Cmd+S" 17 hung TextEdit for good; of 30 runs without the typing, none. After an
+  accessibility action on an AppKit app, the app is therefore sent one event that changes nothing: the modifier
+  keys as they are (for an app in front, as the person holds them). It goes to that app alone. The app takes the
+  edit in at once, as after a keystroke.
+- **Command pacing:** a command on the document is sent no sooner than 250 ms after the step before it. Such a
+  command is one of the application's own menu or of the menu after it (File, in whatever language), its shortcut,
+  or a shortcut the menus do not list; formatting and editing commands are not paced. It is the margin for what an
+  app still does, partly on other threads, once an edit is taken in, which nothing reports. By itself, without the
+  event above, it left 3 hangs in 100 runs. A key that follows input which may move the keyboard (a shortcut,
+  Return, Escape, a click) also waits until the app has shown its reaction to that input, and text without a target
+  that follows a command, Return or Escape waits (at most 700 ms) until a text input has the keyboard.
 - **Physical modifiers:** apps read the real keyboard during a drag (Shift resizes a brush, Command samples a
   colour). A background gesture waits, bounded, while the person holds a modifier.
 - **Real input:** input goes to the app's window in the background however often it showed nothing. Real input (the
@@ -195,7 +251,13 @@ Input and verification must also preserve these contracts:
   minimized, and for keys to an app that is already frontmost. Frontmost means the window server's front process,
   which gets the keys: Launch Services and NSWorkspace also name an app only marked active through accessibility, and
   NSWorkspace goes stale in a process without a main run loop. An app is brought forward by asking it to activate, then
-  the window server, and marking it `AXFrontmost` only last, and it counts as in front once the window server says so.
+  the window server, and marking it `AXFrontmost` only last. The window server names it front before the app has
+  ordered its windows forward, so real pointer input waits (bounded) until the app reports itself active, owns the top
+  window at every target point and has repainted in its active look; an app slow to take the activation in gets its
+  window brought forward by the window server, as a click on it would. A program's activation leaves the app's
+  windows on their Space, so when the window input needs, or every window of the app, is on another Space, the
+  app is chosen in the Dock (`Spaces.follow`), which takes the person to that Space, and the window is waited for;
+  the hand-back at the end of a call goes back to the person's Space the same way.
   A control wholly outside its window (scrolled out of view) is marked `out of view`. A click on it is a press where
   it takes one; other pointer input at it fails and asks for scrolling. The desktop keeps no record of earlier deliveries and
   never changes delivery because of what its effect probe saw; beyond these cases only the engine sends real input,
@@ -228,13 +290,18 @@ Input and verification must also preserve these contracts:
 - **Waiting:** a step waits for its expectation and gives up early once the app has gone quiet for 1.2 s after
   reacting. A window expectation gets its whole timeout, since a heavy dialog can open late, unless another window
   opened and the app then went quiet. The completion check gives up after 1.5 s of quiet as well.
-- **Target identity:** snapshots renumber refs. Accepted plans anchor them to element fingerprints or window IDs.
+- **Target identity:** an element and a window keep the ref the first snapshot gave them for as long as the server
+  lives (`RefTable`: by the accessibility element, a window by its window-server id); a number is never given twice.
+  A ref is still no identity by itself: an app can hand out an old element for new content. Accepted plans and a
+  caller's programs anchor refs to element fingerprints or window IDs of the snapshot they were written on.
   Tied matches stay unresolved without sufficient visual evidence; list-item fingerprints include the shown name. A
   text that keeps its row and the edge it is aligned to as it grows (a calculator's readout) outranks one that does
   not. A spreadsheet cell (one that shows its own text, or nothing) is identified by its row and column instead, since what
   it shows changes as it is edited; a later round names it by its ref in the snapshot it plans on. A sheet that an
   app also lists as a window of its own does not block the controls inside it, and neither does an alert window that
-  lists itself as a sheet beside its own buttons. A window title pattern that matches no text names an untitled
+  lists itself as a sheet beside its own buttons. Such a sheet is itself no element behind that window: `exists
+  @AXSheet` finds a save panel. What the two listings share is read once, in the window reached first (the focused
+  one), so no element stands in a snapshot twice. A window title pattern that matches no text names an untitled
   window, so such a window is not taken for gone.
 - **Text focus:** reverify the intended editor before typing. A value write that a toolkit echoes without applying
   needs a committed value check. Search fields, secure fields and select-all have additional guards. Text is typed,
@@ -275,10 +342,18 @@ Input and verification must also preserve these contracts:
   and secure fields remain refused regardless of `allow`: a secure field is refused before the first write on every
   path that writes into an element, and `look`, `ask` and result pictures refuse a denied app. A "replace?" dialog
   about a file the goal saves to needs no confirmation when the dialog names that file and its folder and the file
-  did not exist when the run began: the run wrote it itself.
+  did not exist when the run began: the run wrote it itself. A save panel's own question whether to replace a file
+  is answered right after the step that confirmed the panel, before anything is waited for: the run presses its
+  button when the caller allowed `overwrite` (or the file is the run's own), and stops with `needs_confirmation`
+  otherwise, the question left open.
 - **Document choice:** a planned run does not choose an existing document. A recent-documents item or a path typed
   into an Open panel that the goal does not name is refused whatever is allowed, and the run ends asking for help.
   A program the caller wrote is not judged.
+- **File panels:** a native save or open panel is observed without its sidebar of places and its file list (a few
+  hundred lines that change with every folder), and its window says how it is used: a full path typed while it is
+  open is entered through its Go-to-folder sheet, folder first, then the name. A sheet the caller already opened is
+  filled instead of opened again, and a path aimed at the sheet's own field is entered as written. The panel belongs
+  to another process, which takes no keys addressed to the app: this goes as real input.
 - **Absence:** a snapshot the app did not finish answering (`Snapshot.unanswered`) or one cut at a limit proves
   nothing gone. `gone` checks read once more, wider; without a complete read the wait ends as not observable.
 

@@ -14,10 +14,14 @@ public final class TaskEngine: @unchecked Sendable {
     let resolver: Resolver
     let waits: WaitHub
     let visibleText = VisibleTextMemory()
+    let shown: ShownStates
 
+    /// `shown` outlives an engine that is replaced (a server makes a new one once a model key is there): what the
+    /// caller was shown is the caller's, whichever engine showed it.
     public init(desktop: DesktopIO, planner: Planner?, grounder: VisualGrounder? = nil, checker: ScreenChecker? = nil,
                 memory: SkillMemory? = nil, safety: SafetyGate = SafetyGate(), renderer: ObservationRenderer = ObservationRenderer(),
-                sessionId: String = "rcu", maxReplans: Int = 2) {
+                sessionId: String = "rcu", maxReplans: Int = 2, shown: ShownStates = ShownStates()) {
+        self.shown = shown
         self.desktop = desktop
         self.planner = planner
         self.grounder = grounder
@@ -34,6 +38,55 @@ public final class TaskEngine: @unchecked Sendable {
     }
 
     public static var language: String? { Locale.preferredLanguages.first.map { String($0.prefix(2)) } }
+
+    /// What each app showed in the observation its caller was last handed (a `look`, or the state a caller's program
+    /// reported): the snapshot a caller's refs come from, and what the next report of changes is compared with.
+    public final class ShownStates: @unchecked Sendable {
+        public struct Record: Sendable {
+            public var snapshot: Snapshot
+            /// Every ref an observation of this app has shown the caller: a ref outside it comes from somewhere else
+            /// (a server that has since restarted, another app) and names nothing here.
+            public var refs: Set<String>
+            /// How the observation was read; the next report of changes reads the app the same way.
+            public var options: SnapshotOptions
+        }
+
+        private let lock = NSLock()
+        private var states: [Int32: Record] = [:]
+        static let refLimit = 60_000
+
+        public init() {}
+
+        func last(_ app: AppRef) -> Record? { lock.withLock { states[app.pid] } }
+
+        func set(_ snap: Snapshot, refs: Set<String>, options: SnapshotOptions) {
+            lock.withLock {
+                // A pid that another app has taken starts with nothing shown.
+                let earlier = states[snap.app.pid].flatMap { $0.snapshot.app.bundleId == snap.app.bundleId && $0.snapshot.app.name == snap.app.name ? $0.refs : nil } ?? []
+                states[snap.app.pid] = Record(snapshot: snap, refs: earlier.count > Self.refLimit ? refs : earlier.union(refs), options: options)
+                // Apps that have quit since are not asked about again: the oldest observations go.
+                while states.count > 16, let oldest = states.min(by: { $0.value.snapshot.capturedAt < $1.value.snapshot.capturedAt })?.key { states[oldest] = nil }
+            }
+        }
+    }
+
+    /// Records an observation handed to the caller outside a run (`look`): the snapshot it rendered, the refs its text
+    /// showed, and how it was read. One that the app did not answer shows nothing and is not recorded.
+    public func noteShown(_ snap: Snapshot, refs: Set<String>, options: SnapshotOptions = SnapshotOptions()) {
+        guard !(snap.unanswered && snap.windows.isEmpty) else { return }
+        shown.set(snap, refs: refs, options: options)
+    }
+
+    /// A snapshot as this engine's own observations show it (with the captions it remembers for controls that state
+    /// none), so that what `look` records compares with what a run reads.
+    public func shownForm(_ snap: Snapshot) -> Snapshot {
+        var snap = snap
+        visibleText.apply(&snap)
+        return snap
+    }
+
+    /// The observation of `app` its caller was last handed, if any.
+    public func lastShown(_ app: AppRef) -> Snapshot? { shown.last(app)?.snapshot }
 
     // MARK: Observation
 
@@ -158,6 +211,13 @@ public final class TaskEngine: @unchecked Sendable {
         var replacingHandle: ElementHandle?
         /// Notification count just before the last keyboard/mouse input, so the barrier can tell whether it was processed.
         var inputEventMark = 0
+        /// The queued input still on its way may put the keyboard somewhere else (see `mayMoveKeyboard`).
+        var keyboardMayMove = false
+        /// The step before this one may open a field for what is typed next (see `awaitTextFocus`).
+        var fieldMayOpen = false
+        /// Set by an action that was carried out whole and whose own check then missed: the step took effect and is
+        /// told as unverified, never as one that failed and may be sent again.
+        var appliedUnverified: String?
         /// Execution pass (the first plan is 0, each replan adds one); fingerprint keys are unique per pass.
         var pass = 0
         /// Template steps whose action took effect, in order, with their fingerprint keys: what a learned skill replays.
@@ -315,6 +375,13 @@ public final class TaskEngine: @unchecked Sendable {
             })
         }
         if owned { ctx.signal.revoke("finished") }
+        // A host's program is answered in the brief form however it ended: with what the app shows in words where
+        // that was read, and without a picture it did not ask for.
+        if request.explicit, request.refsNeedObservation {
+            var brief = result
+            brief.reportsAfter = true
+            return brief
+        }
         return result
     }
 
@@ -343,13 +410,32 @@ public final class TaskEngine: @unchecked Sendable {
         var held: [KeyCombo] { lock.withLock { _held } }
         func hold(_ combo: KeyCombo) { lock.withLock { if !_held.contains(combo) { _held.append(combo) } } }
         func release(_ combo: KeyCombo) { lock.withLock { _held.removeAll { $0 == combo } } }
+
+        private var _shown: ShownStates.Record?
+        private var _lastActionMark: Int?
+        private var _inputPending = false
+        /// What the caller had last been shown of the app when the run began (nil: nothing yet).
+        var shownRecord: ShownStates.Record? {
+            get { lock.withLock { _shown } }
+            set { lock.withLock { _shown = newValue } }
+        }
+        var shownBefore: Snapshot? { shownRecord?.snapshot }
+        private var _showWhole = false
+        /// The caller named a ref it was never shown: the result shows the app whole, so that it has refs to go on with.
+        var showWhole: Bool {
+            get { lock.withLock { _showWhole } }
+            set { lock.withLock { _showWhole = newValue } }
+        }
+        /// The app's notification count just before the run's last action, and whether that action was queued input.
+        var lastAction: (mark: Int?, inputPending: Bool) { lock.withLock { (_lastActionMark, _inputPending) } }
+        func noteLastAction(mark: Int?, inputPending: Bool) { lock.withLock { _lastActionMark = mark; _inputPending = inputPending } }
     }
 
     private func runWithinBudget(_ request: GoalRequest, fixedProgram: Program?, progress: (@Sendable (String) -> Void)?,
                                  started: DispatchTime) async -> GoalResult {
         let previousFront = await desktop.frontmostApp()
         let box = TargetBox()
-        let result = await runCore(request, fixedProgram: fixedProgram, progress: progress, target: box, started: started)
+        var result = await runCore(request, fixedProgram: fixedProgram, progress: progress, target: box, started: started)
         // A key a `keydown` step pressed is let go however the run ended (a release is allowed after cancellation too):
         // a modifier left down would turn the person's next click into another gesture.
         if let app = box.app {
@@ -363,7 +449,67 @@ public final class TaskEngine: @unchecked Sendable {
            let now = await desktop.frontmostApp(), now.pid == app.pid {
             try? await desktop.activate(prev)
         }
+        // What the caller is told of the app is read once the app has been handed back and the person's own app is in
+        // front again: as it stays, and as the caller's next look finds it (a window that was key for the run shows
+        // other title-bar controls, and a panel that hides with its app is gone).
+        if let app = box.app, request.after != .none, result.cancellation == nil, Self.cancellationReason() == nil {
+            await observeAfter(&result, app: app, box: box, request: request, started: started)
+        }
         return result
+    }
+
+    /// How long the app must have been silent before the state a caller's program left is read, and the longest that
+    /// is waited for (views that keep arriving, an animation that keeps reporting).
+    static let afterQuietMs = 80.0
+    static let afterSettleMaxMs = 600.0
+    /// What is kept of the grace after the budget when the after-run report is read.
+    static let afterReserveMs = 1500.0
+
+    /// Adds what the app shows after a caller's program to the result: the changes since the observation the caller
+    /// last had, or the whole observation when it had none, asked for all of it, or the changes are too many to list.
+    /// What is reported becomes the observation the caller has.
+    func observeAfter(_ result: inout GoalResult, app: AppRef, box: TargetBox, request: GoalRequest, started: DispatchTime) async {
+        let t0 = DispatchTime.now()
+        // The report is part of the call: it is read only while the time the call has left allows, well before the
+        // hard stop that would replace the run's own result.
+        let left = Double(request.timeBudgetMs + Self.budgetGraceMs) - ms(started) - Self.afterReserveMs
+        guard left > 0 else { return }
+        var waited = 0.0
+        let last = box.lastAction
+        if let mark = last.mark {
+            // Input still on its way and views still arriving belong to the state the program leaves. Queued input that
+            // the app has shown nothing of yet gets longer to show it than an accessibility action, which was answered.
+            waited = await waits.quiet(app, since: mark, quietMs: Self.afterQuietMs, minMs: 30, firstEventMs: last.inputPending ? 200 : 100,
+                                       maxMs: min(Self.afterSettleMaxMs, left / 2))
+        }
+        // What the caller was shown of this app; a run that went on in another app (a `launch` step) reports that one.
+        let record = box.shownRecord.flatMap { $0.snapshot.app.pid == app.pid ? $0 : nil } ?? (box.shownRecord == nil ? nil : shown.last(app))
+        // The app is read as it was for the caller: the same windows listed, the same ones with their elements.
+        let options = record?.options ?? SnapshotOptions()
+        guard var now = try? await desktop.snapshot(app, options: options) else { return }
+        if now.unanswered, now.windows.isEmpty, let again = try? await desktop.snapshot(app, options: options) { now = again }
+        // A call that was stopped meanwhile hands nothing to its caller: nothing is recorded as shown.
+        guard Self.cancellationReason() == nil else { return }
+        visibleText.apply(&now)
+        var plain = renderer
+        plain.menuTokenBudget = 0
+        let refs: Set<String>
+        if request.after == .changes, !box.showWhole, let before = record?.snapshot,
+           let changes = ObservationDiff.report(from: before, to: now, renderer: plain, language: Self.language) {
+            result.observation = "changes since your last observation of \(app.name):\n" + changes.text
+            refs = changes.refs
+        } else {
+            let whole = plain.rendered(now, language: Self.language)
+            result.observation = request.after == .changes && record != nil && !box.showWhole
+                ? "\(app.name) as it is now (the changes are too many to list, or the last observation was not complete):\n" + whole.text : whole.text
+            refs = whole.refs
+        }
+        noteShown(now, refs: refs, options: options)
+        result.reportsAfter = true
+        let spent = ms(t0)
+        result.timing.waitMs += waited
+        result.timing.observeMs += max(0, spent - waited)
+        result.timing.totalMs = ms(started)
     }
 
     /// Lets go of every key a `keydown` step still holds; a release is allowed after cancellation too.
@@ -380,6 +526,7 @@ public final class TaskEngine: @unchecked Sendable {
         let timing = Timing()
         func finish(_ r: Run?, _ status: GoalStatus, _ summary: String, observation: String? = nil, pending: String? = nil,
                     skill: SkillUse? = nil) -> GoalResult {
+            if let r { target.noteLastAction(mark: r.lastActionEventMark, inputPending: r.pendingInput) }
             var t = r?.timing ?? timing
             t.totalMs = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e6
             if let ledger = OperationContext.current?.requests { t.account(ledger) }
@@ -445,7 +592,11 @@ public final class TaskEngine: @unchecked Sendable {
                 var snap = try await desktop.snapshot(app, options: SnapshotOptions(walkAllWindows: fixedProgram != nil))
                 visibleText.apply(&snap)
                 run.snapshot = snap
-                run.planningSnapshot = snap
+                // A caller's refs come from the observation it was last handed, which this snapshot may differ from:
+                // they are bound to what they named there, never to whatever carries them now.
+                let record = run.explicit ? shown.last(app) : nil
+                target.shownRecord = record
+                run.planningSnapshot = record?.snapshot ?? snap
                 observation = ""
             } else {
                 let (snap, text) = try await observe(app)
@@ -460,6 +611,24 @@ public final class TaskEngine: @unchecked Sendable {
             return finish(run, .needsHelp, "could not observe \(app.name): \(error)")
         }
         if contract.unformatted != nil, let first = run.initialSnapshot { run.styleBefore = await styleBefore(first, app: app) }
+        // A ref names what an observation numbered. Before this engine has shown the app, a ref a caller writes comes
+        // from somewhere else (another session, another app) and would name whatever carries that number here.
+        if let fixedProgram, run.explicit, request.refsNeedObservation {
+            let named = Self.bareRefs(fixedProgram)
+            if target.shownRecord == nil, let ref = named.first {
+                return finish(run, .needsHelp, "the program names \(ref), but \(app.name) has not been looked at in this session: refs come from "
+                              + "`look` or from an earlier result and name nothing before that. Look first, or name the target by role and label "
+                              + "(@AXButton\"Save\")")
+            }
+            // A ref no observation has shown is not this session's: taken on trust, it would name whatever carries
+            // that number now.
+            if let seen = target.shownRecord?.refs, let ref = named.first(where: { !seen.contains($0) }) {
+                target.showWhole = true
+                return finish(run, .needsHelp, "the program names \(ref), which no observation of \(app.name) in this session has shown you "
+                              + "(it may come from before the server restarted, or from another app). Use a ref from `look` or from a result, "
+                              + "or name the target by role and label (@AXButton\"Save\")")
+            }
+        }
 
         let files = OperationContext.current?.files
         for path in contract.outputs { files?.register(path, desktop.fileStamp(path)) }
@@ -700,16 +869,19 @@ public final class TaskEngine: @unchecked Sendable {
                 if let missing = unopened {
                     let earlier = o.satisfied ? nil : o.detail
                     o.satisfied = false
+                    o.unobserved = false
                     o.detail = (earlier.map { $0 + "; " } ?? "") + "no window showed \((missing as NSString).lastPathComponent) during the run, so the document worked on is not the file the goal opens (\(missing)); open that file"
                 }
                 // A saved file proves the outcome only when nothing changed the document after it was written.
                 if o.satisfied, let stale = Self.changedAfterSave(run.timeline, contract: contract, stamp: desktop.fileStamp) {
                     o.satisfied = false
+                    o.unobserved = false
                     o.detail = ("\(stale.path) was written before step \(stale.step.id) (\(PlanDSL_describe(stale.step))) changed the document, so the file misses that change; save it again after the last change")
                 }
                 // A goal that replaces a text's content is done when a text shows exactly the new lines, not merely them.
                 if o.satisfied, let lines = contract.replacement, let snap = try? await freshSnapshot(run), let shown = Self.replacementMissing(lines, in: snap) {
                     o.satisfied = false
+                    o.unobserved = false
                     o.detail = "\(Self.notExactly); it shows \"\(Self.quoted(String(shown.prefix(160))))\""
                 }
                 // A planner cannot certify its own work: checks it wrote that only show where the run got (a window or
@@ -772,6 +944,13 @@ public final class TaskEngine: @unchecked Sendable {
                                        observation: compact(run), skill: skillUse)
                         r.verification = .unverified
                         r.unresolved = [Self.resultShownDescription]
+                        return r
+                    }
+                    if o.unobserved {
+                        // What could not be read is no evidence against the outcome: the run is unproven, not failed.
+                        var r = finish(run, .needsHelp, "the goal could not be verified: \(o.detail ?? "\(criterion) not met"); check what the app shows",
+                                       observation: compact(run), skill: skillUse)
+                        r.verification = .unverified
                         return r
                     }
                     return finish(run, .failed, "the goal could not be verified: \(o.detail ?? "\(criterion) not met")", observation: compact(run), skill: skillUse)
@@ -1052,11 +1231,32 @@ public final class TaskEngine: @unchecked Sendable {
         return Target(role: fp.role, label: fp.item ?? fp.names.first { !$0.isEmpty }, relative: relative)
     }
 
+    /// The refs a program names by themselves (`e12`, `w1`, the container of `e12@(0.3,0.6)`), in the order written.
+    static func bareRefs(_ p: Program) -> [String] {
+        var out: [String] = []
+        func note(_ t: Target?) {
+            guard let t, let ref = (t.relative == nil ? t : t.container).ref, t.role == nil, t.label == nil, t.identifier == nil,
+                  !out.contains(ref) else { return }
+            out.append(ref)
+        }
+        func note(_ c: Condition?) { _ = c?.mapTargets { note($0); return $0 } }
+        func note(_ steps: [Step]) { for s in steps { note(s.target); note(s.to); note(s.expect) } }
+        note(p.steps)
+        for h in p.handlers { note(h.when); note(h.steps) }
+        note(p.doneWhen)
+        return out
+    }
+
     /// Paths of every file check in a program.
     static func filePaths(_ p: Program) -> [String] {
         func paths(_ c: Condition?) -> [String] {
             guard let c else { return [] }
-            return c.parts.compactMap { if case .fileExists(let path) = $0 { return path }; return nil }
+            return c.parts.compactMap { part in
+                switch part {
+                case .fileExists(let path), .fileContains(let path, _): return path
+                default: return nil
+                }
+            }
         }
         return paths(p.doneWhen) + p.steps.flatMap { paths($0.expect) } + p.handlers.flatMap { paths($0.when) + $0.steps.flatMap { paths($0.expect) } }
     }
@@ -1484,6 +1684,41 @@ public final class TaskEngine: @unchecked Sendable {
 
     /// Waits until the app has handled keyboard/mouse input still queued from earlier steps, so a check of where focus is
     /// sees the state that input produced (a click into a field is focused only once the app processed it).
+    /// The longest text waits for a field to take the keyboard after a step that may open one.
+    static let textFocusMs = 700.0
+
+    /// A command, Return or Escape may open the field the next text is meant for (a new folder's name, a find bar, a
+    /// cell's editor), and apps open it a moment after they report the command's first effect.
+    static func mayOpenField(_ step: Step) -> Bool {
+        if isCommand(step) { return true }
+        guard step.action == .key, let c = step.text.flatMap(KeyCombo.init(parsing:)), c.modifiers.isEmpty else { return false }
+        return ["return", "enter", "keypadenter", "escape", "f2"].contains(c.key)
+    }
+
+    /// Text without a target, typed right after a step that may open a field, waits until a text input has the
+    /// keyboard: sent sooner, its first letters go to whatever had it before (a file list, where they select by name).
+    /// Where no field comes within `textFocusMs`, the text is typed as written.
+    func awaitTextFocus(_ run: Run) async {
+        let start = DispatchTime.now()
+        await waits.listen(run.app)
+        while Self.cancellationReason() == nil {
+            let seen = waits.events(run.app)
+            if let focused = await desktop.focusedElement(run.app), Self.isTextInput(focused) { return }
+            let left = min(Self.textFocusMs, Double(run.remainingMs)) - ms(start)
+            if left <= 0 { return }
+            _ = await run.measure(\.waitMs) { await self.waits.wake(run.app, after: seen, withinMs: min(left, 120)) }
+        }
+    }
+
+    /// The app once it has taken in a file opened through a panel: what the file brings up (an import dialog) shows a
+    /// moment after the panel closes.
+    func afterOpening(_ run: Run) async -> Snapshot? {
+        if let mark = run.lastActionEventMark {
+            _ = await run.measure(\.waitMs) { await self.waits.quiet(run.app, since: mark, quietMs: 150, minMs: 150, firstEventMs: 300, maxMs: 700) }
+        }
+        return try? await freshSnapshot(run)
+    }
+
     func settleInput(_ run: Run) async {
         guard run.pendingInput else { return }
         _ = await run.measure(\.waitMs) { await waits.quiet(run.app, since: run.inputEventMark) }
@@ -1568,14 +1803,25 @@ public final class TaskEngine: @unchecked Sendable {
             // land in the opened document instead.
             if run.openedThroughPanel {
                 run.openedThroughPanel = false
-                if step.action == .key, let c = step.text.flatMap(KeyCombo.init(parsing:)), ["return", "enter", "keypadenter"].contains(c.key),
-                   c.modifiers.isEmpty, let snap = try? await freshSnapshot(run), SystemDialogs.openPanelWindow(in: snap) == nil,
-                   Resolver.blockingDialog(snap) == nil {
+                if Self.confirmsPanel(step), let snap = await afterOpening(run), SystemDialogs.openPanelWindow(in: snap) == nil,
+                   Resolver.blockingDialog(snap) == nil,
+                   // A press names its button: one that is there (a dialog the opened file brought up) is pressed.
+                   step.action == .key || step.target.map({ Resolver.candidates(for: $0, in: snap).isEmpty }) ?? true {
                     // The panel and its field are gone: a check of the typed path waiting for this key has nothing left to read.
                     run.deferredCheck = nil
-                    run.records.append(StepRecord(id: step.id, description: PlanDSL_describe(step), outcome: "skipped: the file was already opened from the panel",
-                                                  mode: nil, resolvedVia: nil, ms: 0))
+                    let t0 = DispatchTime.now()
+                    // What the step expects of the opened file (its window) is still waited for.
+                    var unmet: String?
+                    if let e = step.expect {
+                        let o = await run.measureWait { await waits.wait(e, app: run.app, timeoutMs: min(step.timeoutMs ?? 3000, max(200, run.remainingMs))) }
+                        run.stale = true
+                        if !o.satisfied { unmet = o.detail ?? "\(e) not met" }
+                    }
+                    run.records.append(StepRecord(id: step.id, description: PlanDSL_describe(step),
+                                                  outcome: "skipped: the file was already opened from the panel" + (unmet.map { "; \($0)" } ?? ""),
+                                                  mode: nil, resolvedVia: nil, ms: ms(t0)))
                     run.progress?("step \(step.id): skipped, the file was already opened from the panel")
+                    if let unmet { return .failed(step: step, reason: "the file was opened from the panel, but \(unmet)") }
                     index += 1
                     continue
                 }
@@ -1715,6 +1961,42 @@ public final class TaskEngine: @unchecked Sendable {
 
     static let maxUnverifiedContinues = 3
 
+    /// Input after which the keyboard may be somewhere else: a shortcut opens a sheet, Return starts or ends an edit,
+    /// Escape closes what is in front, a click gives a field the keyboard.
+    static func mayMoveKeyboard(_ step: Step) -> Bool {
+        switch step.action {
+        case .click, .dclick, .rclick: return true
+        case .key, .keydown:
+            guard let c = step.text.flatMap(KeyCombo.init(parsing:)) else { return false }
+            return c.modifiers.contains(.command) || c.modifiers.contains(.control) || ["return", "enter", "keypadenter", "escape"].contains(c.key)
+        // Text that ends with Return ends an edit, or confirms what is in front.
+        case .type: return step.text?.last?.isNewline == true
+        default: return false
+        }
+    }
+
+    /// Whether a step's target lies in a document that an observation lists by its title only (neither the window in
+    /// use nor the main one, and no dialog or panel): what the step expects is then looked for in every window too.
+    static func actedElsewhere(_ resolved: ResolvedTarget?, in snap: Snapshot) -> Bool {
+        guard let w = resolved?.element?.windowRef.flatMap({ snap.window($0) }) else { return false }
+        return !(w.isFocused || w.isMain || (w.subrole ?? "AXStandardWindow") != "AXStandardWindow")
+    }
+
+    /// A step that would confirm a file panel: Return or Enter, or a press or click of a button named by a confirming
+    /// word (Open, Save, OK).
+    static func confirmsPanel(_ step: Step) -> Bool {
+        switch step.action {
+        case .key:
+            guard let c = step.text.flatMap(KeyCombo.init(parsing:)) else { return false }
+            return ["return", "enter", "keypadenter"].contains(c.key) && c.modifiers.isEmpty
+        case .press, .click:
+            guard let t = step.target, t.ref == nil, t.mark == nil, let label = t.label else { return false }
+            return UIWords.confirms(label)
+        default:
+            return false
+        }
+    }
+
     static func guessedLabel(_ step: Step, reason: String) -> Bool {
         guard let t = step.target, t.ref == nil, t.mark == nil, t.label != nil else { return false }
         return reason.hasPrefix("no element matches")
@@ -1774,6 +2056,16 @@ public final class TaskEngine: @unchecked Sendable {
                                            "AXSlider", "AXLink", "AXDisclosureTriangle", "AXMenuItem", "AXSwitch"]
 
     /// "640", "-2", "1,5", "1 024": a plain number, as typed into a numeric field.
+    /// The Return and Tab keys a typed text ends with.
+    static func trailingKeys(_ text: String) -> [KeyCombo] {
+        var keys: [KeyCombo] = []
+        for c in text.reversed() {
+            guard c == "\n" || c == "\t" else { break }
+            keys.insert(KeyCombo(key: c == "\n" ? "return" : "tab"), at: 0)
+        }
+        return keys
+    }
+
     static func isNumber(_ s: String?) -> Bool {
         s?.range(of: #"^\s*[-+]?\d[\d\u00A0\u202F ]*([.,]\d+)?\s*$"#, options: .regularExpression) != nil
     }
@@ -2105,7 +2397,8 @@ public final class TaskEngine: @unchecked Sendable {
         }
         if let el = resolved?.element { intent.targetContainers = SafetyGate.containerNames(of: el, in: snap) }
         // A key may be a menu command's shortcut: the gate judges it by the command it runs.
-        if [.key, .keydown].contains(step.action) { intent.menu = (try? await desktop.menuIndex(app)) ?? [] }
+        if [.key, .keydown, .menu].contains(step.action) { intent.menu = (try? await desktop.menuIndex(app)) ?? [] }
+        let documentCommand = Self.isDocumentCommand(step, menu: intent.menu, held: intent.heldModifiers)
         if let d = safety.classify(intent), !d.isLifted(by: run.request.allow),
            !(!d.refused && d.risk == .delete && resolved?.element.map { SafetyGate.isKeypadKey($0, in: snap) } == true),
            !(!d.refused && d.risk == .overwrite && replacesOwnOutput(intent.dialogText, contract: run.contract)) {
@@ -2117,11 +2410,19 @@ public final class TaskEngine: @unchecked Sendable {
             return .failure("\(name) is on the deny list; drive it through the host's own tools", retryForeground: false)
         }
 
-        // Region watch must start before the action for "changed" expectations.
+        // Region watch must start before the action for "changed" expectations, on the window the step acts in.
         var watch: (any RegionWatch)?
+        var unwatched: WaitHub.Unwatched?
         if let e = step.expect, Self.containsRegionChanged(e) {
-            let rect = resolved?.frame ?? snap.windows.first(where: \.isFocused)?.frame ?? snap.windows.first?.frame
-            if let rect { watch = try? await desktop.watchRegion(rect, app: app) }
+            // The window the input goes to (a point, a mark or a window ref has no element to name one).
+            let id = Self.windowId(of: resolved, in: snap, target: step.target, planning: run.planningSnapshot)
+            let window = id.flatMap { id in snap.windows.first { $0.windowId == id } } ?? snap.windows.first(where: \.isFocused) ?? snap.windows.first
+            if let rect = resolved?.frame ?? window?.frame {
+                do { watch = try await desktop.watchRegion(rect, app: app, window: id ?? window?.windowId) }
+                catch { unwatched = .failed("\(error)") }
+            } else if snap.windows.isEmpty, step.action != .launch {
+                unwatched = .noWindow
+            }
         }
         defer { if let watch { Task { await watch.stop() } } }
 
@@ -2133,9 +2434,16 @@ public final class TaskEngine: @unchecked Sendable {
         // an app in the background may answer an accessibility request before it has read its event queue.
         // Not while a key is held: the click would be a modified click, which a press is not.
         // Nor in a file panel: it is drawn by another process, which takes no events addressed to the app.
-        run.pressThroughQueue = run.pendingInput && step.action == .press && (run.target?.held ?? []).isEmpty && !Self.panelInFront(snap)
+        // A control whose press only toggles it is clicked whatever came before (see `pressOnlyToggles`).
+        run.pressThroughQueue = step.action == .press && (run.target?.held ?? []).isEmpty && !Self.panelInFront(snap)
             && Self.takesAClick(resolved, in: snap)
+            && (run.pendingInput || resolved?.element.map { Self.pressOnlyToggles($0, app: app, in: snap) } == true)
         if run.pendingInput, Self.overtakesInput.contains(step.action), !run.pressThroughQueue {
+            _ = await run.measure(\.waitMs) { await waits.quiet(app, since: run.inputEventMark) }
+            run.pendingInput = false
+        } else if run.pendingInput, run.keyboardMayMove, [.key, .keydown].contains(step.action) {
+            // A key goes to whatever has the keyboard when the app reads it: behind input that opens a sheet or starts
+            // an edit, it waits until the app has shown its reaction to that input.
             _ = await run.measure(\.waitMs) { await waits.quiet(app, since: run.inputEventMark) }
             run.pendingInput = false
         } else if run.pendingInput, Self.queuedInput.contains(step.action), run.nextStep.map({ Self.overtakesInput.contains($0.action) }) ?? true {
@@ -2150,6 +2458,12 @@ public final class TaskEngine: @unchecked Sendable {
         // confirmation that beats it closes the dialog on the old value. This is pacing, like the gap between keys.
         if let last = run.lastActionAt, Self.dismisses(step, resolved: resolved, in: snap) {
             let left = Self.confirmPacingMs - WaitHub.ms(since: last)
+            if left > 0 { _ = await run.measure(\.waitMs) { await waits.quiet(app, quietMs: left, minMs: left, firstEventMs: left, maxMs: left) } }
+        }
+        // A command on the document follows the step before it no sooner than a person could issue it (see
+        // `commandPacingMs`).
+        if let last = run.lastActionAt, documentCommand {
+            let left = Self.commandPacingMs - WaitHub.ms(since: last)
             if left > 0 { _ = await run.measure(\.waitMs) { await waits.quiet(app, quietMs: left, minMs: left, firstEventMs: left, maxMs: left) } }
         }
         if traceSteps { Diagnostics.write(String(format: "steptime %d: before acting %.0f ms (resolve+barrier)\n", step.id, ms(t0), ms(tBarrier))) }
@@ -2198,13 +2512,49 @@ public final class TaskEngine: @unchecked Sendable {
         run.stale = true
         run.lastActionAt = .now()
         run.lastActionEventMark = eventMark
+        run.fieldMayOpen = Self.mayOpenField(step)
+        if let note = run.appliedUnverified {
+            run.appliedUnverified = nil
+            record("unverified: \(note)", mode)
+            return .failure("the action was performed, but \(note)", retryForeground: false)
+        }
         if mode == .foreground || mode == .background {
             run.pendingInput = true
             run.inputEventMark = eventMark
+            run.keyboardMayMove = Self.mayMoveKeyboard(step)
         }
         if step.action == .launch, safety.isDenied(run.app) {
             record("refused: \(run.app.name) is on the deny list", mode)
             return .failure("\(run.app.name) is on the deny list; no input is sent to it", retryForeground: false)
+        }
+
+        // A save panel that asks whether to replace an existing file is answered here, before anything is waited for:
+        // what the caller allowed (or a file this run wrote itself) is replaced, and anything else stops the run for
+        // confirmation. Left open, the question would only show as a file that never arrives.
+        if run.lastStepInPanel, Self.confirmsPanel(step), let look = await afterOpening(run), let button = SystemDialogs.replaceButton(in: look) {
+            let answer = Step(id: step.id, action: .press, target: Target(ref: button.ref))
+            var asked = Self.intent(of: answer, resolved: Resolver.resolved(button, look, via: "replace question"), destination: nil, in: look, app: app,
+                                    held: [], planning: nil)
+            if !run.request.explicit {
+                asked.goal = ([run.request.goal, run.request.successCriterion].compactMap { $0 } + run.request.inputs.values.sorted()).joined(separator: "\n")
+            }
+            // A refusal (a document the goal does not name) stands as it is; otherwise the question is an overwrite.
+            let found = safety.classify(asked)
+            let decision = found?.refused == true ? found! : SafetyGate.Decision(
+                risk: .overwrite,
+                reason: "the save panel asks whether to replace the file that is there and waits for the answer: press \"\(button.label ?? "Replace")\" in a call that allows it")
+            if !decision.isLifted(by: run.request.allow), !(decision.risk == .overwrite && replacesOwnOutput(asked.dialogText, contract: run.contract)) {
+                record("the panel asks whether to replace the file: gated (\(decision.risk.rawValue))", mode)
+                return .gated(decision)
+            }
+            do {
+                _ = try await desktop.perform(.press(ElementHandle(snapshotId: look.id, ref: button.ref)), on: app, preference: preference, window: nil)
+                run.stale = true
+                run.lastActionAt = .now()
+            } catch {
+                record("action failed: the panel asked whether to replace the file, and \(error)", mode)
+                return .failure("the panel asked whether to replace the file, and its \"\(button.label ?? "Replace")\" button could not be pressed: \(error)", retryForeground: false)
+            }
         }
 
         // React. Launching an app that already runs changes nothing, and in background delivery it never comes to the
@@ -2233,10 +2583,11 @@ public final class TaskEngine: @unchecked Sendable {
             let tWait = DispatchTime.now()
             // An explicit `within` is the caller's own bound: the wait is not cut short when the app settles before it.
             let o = await run.measureWait {
-                await waits.wait(e, app: run.app, timeoutMs: timeout, regionWatch: watch,
+                await waits.wait(e, app: run.app, timeoutMs: timeout, regionWatch: watch, unwatched: unwatched,
                                  settleMs: step.action == .launch && !wasRunning || Self.awaitsWindow(e) || step.timeoutMs != nil ? nil : 1200,
                                  since: eventMark, from: step.action == .launch ? nil : snap,
-                                 otherWindowSettleMs: step.timeoutMs == nil ? Self.otherWindowSettleMs : nil)
+                                 otherWindowSettleMs: step.timeoutMs == nil ? Self.otherWindowSettleMs : nil,
+                                 everyWindow: Self.actedElsewhere(resolved, in: snap))
             }
             if o.judgeUnavailable { run.visualUnavailable = true }
             if o.satisfied, o.unobserved { unobservedNote = o.detail }
@@ -2281,8 +2632,8 @@ public final class TaskEngine: @unchecked Sendable {
                 }
                 if waits.contentChanged(app, since: eventMark) || receipt == .applied {
                     record("unverified: the UI changed but \(detail)", mode)
-                    return .failure("the action was performed and the UI changed, but \(detail); the expectation may be wrong",
-                                    retryForeground: false)
+                    return .failure("the action was performed and the UI changed, but \(detail); the expectation may be wrong"
+                                    + (step.action == .drag && mode == .background ? Self.dropHint : ""), retryForeground: false)
                 }
                 // Silence is no proof the input was dropped (it may still be on its way): it is repeated with real input
                 // only after the app stayed silent for a while and looks exactly as before, so a repeat cannot duplicate
@@ -2662,6 +3013,52 @@ public final class TaskEngine: @unchecked Sendable {
     /// The shortest time between an action and the one that confirms or closes the dialog it was made in.
     static let confirmPacingMs = 250.0
 
+    /// Said of a background drag that did not do what its step expected.
+    static let dropHint = " (a drag that drops an item onto another, such as a file onto a folder, needs the real pointer: foreground: true)"
+
+    /// The least time between a step and a command on the document after it (`isDocumentCommand`: Save, Close, Print
+    /// and their like). An app takes an edit into its document at the end of the event that made it, partly on
+    /// another thread, and a save that starts before that is over waits on the main thread for the document while the
+    /// document waits for the main thread: the app hangs for good. The desktop has an edit made through accessibility
+    /// taken in when it is made (an event that changes nothing follows the action); this is the margin for what the
+    /// app does after that, which no notification reports. A person never saves this soon after a keystroke: it is
+    /// pacing, like the gap between keys. By itself, without that event, it left 3 hangs in 100 runs of "new
+    /// document, type, Cmd+S" in TextEdit.
+    static let commandPacingMs = 250.0
+
+    /// A command of the menus that hold an app's commands on its documents and on itself: by the platform's
+    /// convention the application's own menu and the one after it (File), whatever they are called in the app's
+    /// language. A shortcut no menu lists, a menu the index does not know, and any command while the menus could not
+    /// be read count too: each may act on the document.
+    static func isDocumentCommand(_ step: Step, menu: [MenuCommand], held: [Modifier] = []) -> Bool {
+        guard isCommand(step) else { return false }
+        var first: [String] = []
+        for command in menu {
+            guard let top = command.path.first.map(Resolver.fold), !first.contains(top) else { continue }
+            first.append(top)
+            if first.count == 2 { break }
+        }
+        guard first.count == 2 else { return true }
+        switch step.action {
+        case .menu:
+            guard let top = step.menu?.first.map(Resolver.fold), menu.contains(where: { $0.path.first.map(Resolver.fold) == top }) else { return true }
+            return first.contains(top)
+        default:
+            guard let combo = step.text.flatMap(KeyCombo.init(parsing:)).map({ SafetyGate.canonical($0, held: held) }) else { return true }
+            let commands = menu.filter { $0.shortcut.flatMap(KeyCombo.init(parsing:)).map { SafetyGate.canonical($0) } == combo }
+            return commands.isEmpty || commands.contains { $0.path.first.map(Resolver.fold).map(first.contains) == true }
+        }
+    }
+
+    /// A menu command or the shortcut of one.
+    static func isCommand(_ step: Step) -> Bool {
+        switch step.action {
+        case .menu: return true
+        case .key, .keydown: return step.text.flatMap(KeyCombo.init(parsing:))?.modifiers.contains(.command) == true
+        default: return false
+        }
+    }
+
     /// Whether a step ends a dialog: it expects a window to go, presses or clicks a button in a dialog or sheet, or
     /// sends Return, Enter or Escape while one is in front.
     static func dismisses(_ step: Step, resolved: ResolvedTarget?, in snap: Snapshot) -> Bool {
@@ -2740,6 +3137,29 @@ public final class TaskEngine: @unchecked Sendable {
         guard let r = resolved, let el = r.element, clickableRoles.contains(el.role), let frame = el.frame, frame.width >= 4, frame.height >= 4,
               frame.contains(r.point), let window = el.windowRef.flatMap({ snap.window($0) })?.frame, window.contains(r.point) else { return false }
         return control(at: r.point, in: snap)?.ref == el.ref
+    }
+
+    /// Qt's accessibility press of a checkable button (a toolbox tool, a check box) is its toggle action: the button shows
+    /// the other state, but it is not clicked, so what the app does on a click never happens (the tool is not chosen).
+    /// Such a control is clicked as a person clicks it.
+    /// A tab (a radio button by role) is selected by its press; the controls of a file panel are drawn by another process,
+    /// whose accessibility press is a click.
+    static func pressOnlyToggles(_ el: UIElement, app: AppRef, in snap: Snapshot?) -> Bool {
+        app.toolkit == "qt" && ["AXCheckBox", "AXRadioButton"].contains(el.role) && el.subrole != "AXTabButton"
+            && !(snap.map(panelInFront) ?? false)
+    }
+
+    /// Where a click operates `r`: its centre, except on a Qt check box or radio button stretched across a row, which
+    /// takes a click only on its box and label, at the leading end (the right one for a label in a right-to-left
+    /// script), when nothing else lies there.
+    static func clickPoint(_ r: ResolvedTarget, app: AppRef, in snap: Snapshot?) -> ScreenPoint {
+        guard let el = r.element, pressOnlyToggles(el, app: app, in: snap), let f = el.frame, f.width > 3 * f.height,
+              f.contains(r.point) else { return r.point }
+        let rightToLeft = el.label.flatMap { $0.unicodeScalars.first { $0.properties.isAlphabetic } }
+            .map { (0x0590...0x08FF).contains($0.value) || (0xFB1D...0xFDFF).contains($0.value) || (0xFE70...0xFEFF).contains($0.value) } ?? false
+        let p = ScreenPoint(x: rightToLeft ? f.x + f.width - f.height / 2 : f.x + f.height / 2, y: f.y + f.height / 2)
+        if let snap, control(at: p, in: snap)?.ref != el.ref { return r.point }
+        return p
     }
 
     static let pressRoles: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton",
@@ -2833,9 +3253,15 @@ public final class TaskEngine: @unchecked Sendable {
             return try await ColourPanel.set(well: resolved!.element!, to: Self.goalColour(run.request.goal)!, engine: self, run: run)
         case .press:
             if run.pressThroughQueue, let r = resolved {
-                let mode = try await perform(.click(r.point)).mode
+                let mode = try await perform(.click(Self.clickPoint(r, app: app, in: run.snapshot))).mode
                 try await confirmRow(resolved, run: run) { _ = try await perform(.click(try point())) }
                 return mode
+            }
+            // A press that would only toggle the control is a click also where the queue asked for none (a key held, real
+            // input); out of view it is refused, as a click is.
+            if let r = resolved, let el = r.element, Self.pressOnlyToggles(el, app: app, in: run.snapshot) {
+                _ = try point()
+                return try await perform(.click(Self.clickPoint(r, app: app, in: run.snapshot))).mode
             }
             if preference == .foreground, run.request.delivery != .foreground, let r = resolved, r.element?.frame != nil,
                let role = r.element?.role, Self.clickableRoles.contains(role) {
@@ -2856,17 +3282,30 @@ public final class TaskEngine: @unchecked Sendable {
             // A click with modifiers held (extend a selection, add to it) is that gesture, never a plain press.
             return try await perform(.click(try point(), modifiers: step.modifiers ?? [])).mode
         case .click where resolved?.outsideWindow == true && resolved?.handle != nil && resolved?.element?.actions.contains("AXPress") == true:
-            // Scrolled out of view, a control that takes a press is pressed where the pointer cannot reach it.
+            // Scrolled out of view, a control that takes a press is pressed where the pointer cannot reach it, once the
+            // input before it has been handled. A press that would only toggle it is no click.
+            if let el = resolved?.element, Self.pressOnlyToggles(el, app: app, in: run.snapshot) {
+                throw DesktopError.failed("\(el.role) \"\(el.label ?? el.ref)\" is out of view, and pressing it through accessibility would only toggle it: scroll it into view first")
+            }
+            await settleInput(run)
             return try await perform(.press(resolved!.handle!)).mode
         case .click:
             // A click on a value control sets it where it lands (a slider spin box); to type into it, it is focused instead.
             if let el = resolved?.element, ["AXIncrementor", "AXSlider"].contains(el.role), let h = resolved?.handle,
-               run.nextStep.map({ [.type, .key].contains($0.action) }) == true, try await perform(.focus(h)).honored == true {
-                return .accessibility
+               run.nextStep.map({ [.type, .key].contains($0.action) }) == true {
+                await settleInput(run)
+                if try await perform(.focus(h)).honored == true { return .accessibility }
             }
-            if preference != .foreground || run.request.delivery == .foreground,
-               let r = resolved, let h = r.handle, let el = r.element, Self.pressRoles.contains(el.role), el.actions.contains("AXPress") {
+            // In the background a button is pressed through accessibility, which reaches a window that is not key; with
+            // real input (`foreground`) a click is a click.
+            if preference != .foreground, let r = resolved, let h = r.handle, let el = r.element, Self.pressRoles.contains(el.role),
+               el.actions.contains("AXPress"), !Self.pressOnlyToggles(el, app: app, in: run.snapshot) {
+                await settleInput(run)
                 return try await perform(.press(h)).mode
+            }
+            if let r = resolved, r.element.map({ Self.pressOnlyToggles($0, app: app, in: run.snapshot) }) == true {
+                _ = try point()
+                return try await perform(.click(Self.clickPoint(r, app: app, in: run.snapshot))).mode
             }
             let mode = try await perform(.click(try point())).mode
             try await confirmRow(resolved, run: run) { _ = try await perform(.click(try point())) }
@@ -2923,9 +3362,12 @@ public final class TaskEngine: @unchecked Sendable {
                Self.windowIdentity(planned) != Self.windowIdentity(focusedNow), !SystemDialogs.isPath(step.text ?? "") {
                 throw DesktopError.refused("\(step.target?.description ?? "the target") is in a window that lost focus to \"\(focusedNow.title)\" since the plan was made, so nothing was typed")
             }
-            if SystemDialogs.isPath(step.text ?? "") {
-                let snap = try await currentSnapshot(run)
-                let field = resolved ?? snap.elements.first(where: \.focused).map { Resolver.resolved($0, snap, via: "focused") }
+            // A path a step aims at the Go-to-folder field itself is that field's text, entered as written.
+            // So is one typed while that field has the keyboard (the caller opened the sheet itself).
+            let pathSnap = SystemDialogs.isPath(step.text ?? "") && !SystemDialogs.isGoToField(resolved?.element) ? try await currentSnapshot(run) : nil
+            let pathField = pathSnap.flatMap { snap in resolved ?? snap.elements.first(where: \.focused).map { Resolver.resolved($0, snap, via: "focused") } }
+            if let snap = pathSnap, !SystemDialogs.isGoToField(pathField?.element) {
+                let field = pathField
                 if SystemDialogs.openPanelWindow(in: snap) != nil {
                     let mode = try await SystemDialogs.openPath(step.text ?? "", engine: self, run: run)
                     run.openedThroughPanel = true
@@ -2950,6 +3392,7 @@ public final class TaskEngine: @unchecked Sendable {
             }
             var selectedCell = false
             if resolved == nil, step.action == .type { await settleInput(run) }
+            if resolved == nil, step.action == .type, run.fieldMayOpen, value.contains(where: { !$0.isNewline && $0 != "\t" }) { await awaitTextFocus(run) }
             // The click before this was aimed at a text field: typing must not go into another field that kept focus.
             if resolved == nil, step.action == .type, run.typingTarget != nil, let snap = await focusProbe(),
                let reason = Self.focusMissedAimedField(run.typingTarget, in: snap) {
@@ -2977,6 +3420,40 @@ public final class TaskEngine: @unchecked Sendable {
                 let snap = resolved == nil ? await focusProbe() : run.snapshot
                 if let field = resolved?.element ?? snap.flatMap(Self.focusedElement), let snap, Self.replacesNumber(value, in: field) {
                     if resolved == nil { resolved = Resolver.resolved(field, snap, via: "focused") }
+                    // A Return or Tab written after the number is the key that follows it, not part of the value.
+                    let keys = Self.trailingKeys(value)
+                    if !keys.isEmpty {
+                        // The key commits what the field holds, and it goes to whatever has the keyboard: the field
+                        // takes the keyboard first, as it does for a person who types the number there. Written into
+                        // a field without it, the number shows and is never applied, and the key reaches the document
+                        // behind (a table moved its selection).
+                        if let r = resolved, let el = r.element, !el.focused {
+                            let known = run.snapshot.flatMap { $0.id == r.handle?.snapshotId ? Resolver.fingerprint(of: el, in: $0) : nil }
+                            guard try await takeKeyboard(r, fingerprint: known).focused else {
+                                throw DesktopError.failed("\(step.target?.description ?? "the field") did not take keyboard focus, so nothing was typed")
+                            }
+                            await settleInput(run)
+                        }
+                        var number = step
+                        number.action = .set
+                        number.text = String(value.dropLast(keys.count))
+                        let following = run.nextStep
+                        run.nextStep = Step(id: step.id, action: .key, text: keys[0].key)
+                        defer { run.nextStep = following }
+                        var mode = try await act(number, resolved: resolved, destination: destination, app: app, window: window,
+                                                 preference: preference, run: run)
+                        // The keys are queued input: the step is told as one, so what follows waits for them.
+                        for key in keys { mode = try await perform(.key(key)).mode }
+                        // The key a check of the number waited for has been sent with it. The number and the key did go
+                        // out: a check that still misses leaves the step unverified, not undone.
+                        if let check = run.deferredCheck {
+                            run.deferredCheck = nil
+                            let o = await run.measureWait { await waits.wait(check, app: run.app, timeoutMs: min(2500, max(200, run.remainingMs))) }
+                            run.stale = true
+                            if !o.satisfied { run.appliedUnverified = "after committing the typed number, \(o.detail ?? "\(check) not met")" }
+                        }
+                        return mode
+                    }
                     step.action = .set
                 }
             }
@@ -3096,6 +3573,10 @@ public final class TaskEngine: @unchecked Sendable {
             }
             return mode
         case .select:
+            // `select` marks text; a control that offers a choice takes it as its value.
+            if let el = resolved?.element, ["AXPopUpButton", "AXComboBox", "AXMenuButton", "AXRadioGroup", "AXSlider"].contains(el.role) {
+                throw DesktopError.refused("select marks text inside a text element; to choose \"\(Self.quoted(step.text ?? ""))\" in this \(el.role), use set \(step.target?.description ?? el.ref) \"\(Self.quoted(step.text ?? ""))\"")
+            }
             let o = try await perform(.selectText(resolved?.handle, step.text ?? ""))
             if o.honored == false { throw DesktopError.failed(o.note ?? "the selection did not take") }
             return o.mode
@@ -3112,7 +3593,13 @@ public final class TaskEngine: @unchecked Sendable {
             // content instead and the typing goes wherever focus happens to be.
             if combo.modifiers == [.command], combo.key.lowercased() == "a", run.nextStep?.action == .type, run.nextStep?.target == nil {
                 await settleInput(run)
-                guard let snap = try? await freshSnapshot(run), let editor = Self.focusedElement(snap), Self.isTextInput(editor) else {
+                let snap = try? await freshSnapshot(run)
+                guard let snap, let editor = Self.focusedElement(snap), Self.isTextInput(editor) else {
+                    // An app that draws its own interface exposes no text field to tell either way: the caller who wrote
+                    // the keys, and sees the app's picture, knows where they go. Typing there is not checked either.
+                    if run.explicit, let snap, let w = snap.windows.first(where: \.isFocused)?.ref, ObservationRenderer.drawnWindows(snap).contains(w) {
+                        return try await perform(.key(combo)).mode
+                    }
                     throw DesktopError.refused("cmd+a before typing needs a text field with keyboard focus, and none has it")
                 }
                 let mode = try await perform(.key(combo)).mode
@@ -3133,6 +3620,9 @@ public final class TaskEngine: @unchecked Sendable {
                 return o.mode
             } catch DesktopError.failed(let reason) where reason.hasPrefix("menu command is disabled") {
                 throw DesktopError.failed(Self.blockedMenuReason(step.menu ?? [], in: run.snapshot) ?? reason)
+            } catch DesktopError.failed(let reason) where reason.hasPrefix("menu command not found") {
+                let commands = (try? await desktop.menuIndex(run.app)) ?? []
+                throw DesktopError.failed(MenuHints.notFound(step.menu ?? [], in: commands) ?? reason)
             }
         case .drag:
             guard let a = resolved?.point, let b = destination?.point else { throw DesktopError.failed("drag needs two targets") }

@@ -10,6 +10,7 @@ public enum GoalPresentation {
     public static func note(_ r: GoalResult) -> String? { r.status == .completed ? completedNote : nil }
 
     public static func text(_ r: GoalResult) -> String {
+        if r.reportsAfter == true { return r.briefText }
         guard let note = note(r) else { return r.compactText }
         var lines = r.compactText.components(separatedBy: "\n")
         lines.insert("note: \(note)", at: min(1, lines.count))
@@ -18,7 +19,9 @@ public enum GoalPresentation {
 
     /// A run that stopped short gets a picture of what the app shows, so the host can see why. A run that finished
     /// (verified or not asked to verify) and one waiting for the user's approval need none.
-    public static func wantsScreenshot(_ r: GoalResult) -> Bool { r.status == .failed || r.status == .needsHelp }
+    /// A caller's program that reports the app's state after it says in words what the app shows: its caller asks
+    /// for the picture when it wants one.
+    public static func wantsScreenshot(_ r: GoalResult) -> Bool { (r.status == .failed || r.status == .needsHelp) && r.reportsAfter != true }
 
     /// The app whose window a result's picture shows: the one the caller named, as named (a pid or a bundle id tells
     /// two apps of one name apart, and the result carries only the name), else the one the run worked in.

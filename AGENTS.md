@@ -15,6 +15,11 @@ claude plugin validate plugin/ras-computer-use
 `make plugin` builds the universal binary in `plugin/ras-computer-use/libexec/rcu`. It is a build product and must not be
 committed. Hosts that cache plugin files need their installed copy refreshed after rebuilding.
 
+`scripts/host-bench` measures the engine across apps of different toolkits with a model as the host
+([docs/benchmark.md](docs/benchmark.md), "Across toolkits"). Its tasks must stay general: each picks a kind of
+interface, ends in files a script checks, and never needs an account, the network or a lasting change to the person's
+settings. After changing a verifier, run `python3 -I scripts/host-bench/selftest.py`.
+
 ## Module boundaries
 
 - `RCUCore`: platform-free types and task execution. Foundation only; no AppKit, ScreenCaptureKit or networking.
@@ -55,9 +60,15 @@ committed. Hosts that cache plugin files need their installed copy refreshed aft
 - Background input leaves the person's frontmost app alone: it is never deactivated, re-keyed or sent events. An app
   told it is active for a run (`BackgroundFocus`) is told otherwise when the run ends, except while it is in front
   for real or shows a menu or popover that would close.
+  The Command-click that makes its window key is followed by the modifier keys as rcu holds them: a toolkit that
+  reads modifiers from every event keeps Command held otherwise.
 - Accessibility actions must not overtake queued input: send a press through the same queue as a click where the
   control takes one, wait for quiet otherwise, and confirm a dialog no sooner than `TaskEngine.confirmPacingMs` after
-  the action before it.
+  the action before it. An accessibility action on an AppKit app is followed by an event that changes nothing
+  (`MacDesktop.endEvent`): AppKit takes a change into the document at the end of an event, and an edit left waiting
+  for the app's next event is taken in during the command that follows, where a save locks the app for good. A
+  command on the document (`TaskEngine.isDocumentCommand`: Save, Close, Print and their like) also follows the step
+  before it no sooner than `TaskEngine.commandPacingMs`.
 - A planned run never chooses an existing document the goal does not name; that refusal is not lifted by `allow`.
 - Accessibility success does not prove an effect. Retry only when there is evidence the first action was not applied;
   an uncertain receipt must never cause immediate duplicate input.
@@ -65,9 +76,17 @@ committed. Hosts that cache plugin files need their installed copy refreshed aft
   record of earlier deliveries. Real input after background input needs the engine's evidence (an unmet expectation, a
   planned dclick/rclick, or unread typed text, with 2 s of silence and complete snapshots that digest alike), is one
   repeat per step, and switches a kind of input for the rest of the call only after the repeat proved its effect.
-- A snapshot the app did not finish answering, or one cut at a limit, proves nothing absent.
+- A snapshot the app did not finish answering, or one cut at a limit, proves nothing absent, and content the app draws
+  itself (a window that exposes only its title bar, a canvas) proves nothing unchanged.
 - Resolve targets against live UI. Ambiguous matches stay ambiguous unless visual grounding meets `GroundingPolicy`.
-  Anchor refs to fingerprints or window IDs; refs alone are not identities across snapshots.
+  Anchor refs to fingerprints or window IDs; refs alone are not identities across snapshots, although `RefTable`
+  keeps them from one snapshot to the next and never gives a number twice.
+- A caller's refs name what the caller was last shown (`TaskEngine.ShownStates`): bind them there, never to whatever
+  carries the ref now, and refuse a ref no observation showed the caller (one cut by a size limit or left out by
+  `find` showed it nothing). What an `act` result reports of the app becomes what the caller was shown; report it
+  only after the app was handed back and the person's own app is in front again, read as the caller's last
+  observation was read, and never claim a change or its absence from a snapshot that was cut: nothing is gone, and
+  nothing is new against a first snapshot that was cut.
 - Reverify text focus immediately before typing. Do not send text or select-all to an unrelated field or non-text surface.
   Secure fields and denied apps remain refused. Classify risk from the resolved action, not its input transport.
 - Derive the `GoalContract` before planning and preserve it across rounds and replans. Completion needs evidence of

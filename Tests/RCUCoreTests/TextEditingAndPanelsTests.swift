@@ -663,6 +663,116 @@ extension ColourWellTests {
         #expect(d.state.elements[0].value == "640", "\(r.compactText)")
     }
 
+    @Test func aReturnTypedAfterANumberIsAKeyNotPartOfTheValue() async {
+        let d = Self.dialog()
+        let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .type, text: "640\n")]),
+                                                               request: GoalRequest(app: "Fake", goal: "make the image 640 pixels wide", explicit: true))
+        #expect(d.state.elements[0].value == "640", "\(r.compactText) \(d.performed)")
+        let keys = d.performed.compactMap { a -> String? in if case .key(let k) = a { return k.description }; return nil }
+        #expect(keys.last == "return", "\(keys)")
+        #expect(TaskEngine.trailingKeys("5\n\t").map(\.key) == ["return", "tab"] && TaskEngine.trailingKeys("5").isEmpty)
+    }
+
+    @Test func aNumberAndItsReturnGoToAFieldThatHasTheKeyboard() async {
+        // An inspector field beside a table that holds the keyboard: written without focus, the number would only
+        // show, and the Return would move the table's selection.
+        let d = FakeDesktop()
+        var table = el("e1", "AXTable", "Table 1")
+        table.focused = true
+        d.mutate { $0.elements = [table, el("e2", "AXTextField", "Columns", value: "7", frame: ScreenRect(x: 300, y: 100, width: 60, height: 22))] }
+        let focusedAtReturn = LockedFlag()
+        d.onPerform = { action in
+            if case .key(let k) = action, k.description == "return" { focusedAtReturn.set(d.state.elements.first { $0.ref == "e2" }?.focused == true) }
+        }
+        let r = await TaskEngine(desktop: d, planner: nil).run(
+            program: Program(steps: [Step(id: 1, action: .type, target: Target(ref: "e2"), text: "3\n")]),
+            request: GoalRequest(app: "Fake", goal: "act", explicit: true))
+        #expect(r.status == .completed, "\(r.compactText)")
+        #expect(d.state.elements.first { $0.ref == "e2" }?.value == "3", "\(d.performed)")
+        #expect(focusedAtReturn.get(), "the Return was sent while the field did not have the keyboard: \(d.performed)")
+        // A field that will not take the keyboard gets neither the number nor the key.
+        let refused = FakeDesktop()
+        refused.mutate { $0.elements = [table, el("e2", "AXTextField", "Columns", value: "7", frame: ScreenRect(x: 300, y: 100, width: 60, height: 22))] }
+        refused.focusRefused = ["e2"]
+        let failed = await TaskEngine(desktop: refused, planner: nil).run(
+            program: Program(steps: [Step(id: 1, action: .type, target: Target(ref: "e2"), text: "3\n")]),
+            request: GoalRequest(app: "Fake", goal: "act", explicit: true))
+        #expect(failed.status == .needsHelp && failed.summary.contains("did not take keyboard focus"), "\(failed.summary)")
+        #expect(refused.state.elements.first { $0.ref == "e2" }?.value == "7")
+        #expect(!refused.performed.contains { if case .key(let k) = $0 { return k.description == "return" }; return false })
+    }
+
+    @Test func aSaveFollowsAnEditNoSoonerThanAPersonCouldIssueIt() async {
+        let d = FakeDesktop()
+        var area = el("e1", "AXTextArea", nil, value: "")
+        area.focused = true
+        d.mutate { $0.elements = [area] }
+        let times = LockedTimes()
+        d.onPerform = { action in
+            switch action {
+            case .key(let k): times.add("key " + k.description)
+            default: break
+            }
+        }
+        _ = await TaskEngine(desktop: d, planner: nil).run(
+            program: Program(steps: [Step(id: 1, action: .key, text: "a"), Step(id: 2, action: .key, text: "cmd+s"), Step(id: 3, action: .key, text: "tab")]),
+            request: GoalRequest(app: "Fake", goal: "type and save", explicit: true))
+        let stamps = times.all
+        let save = stamps.first { $0.name == "key cmd+s" }
+        #expect(stamps.count >= 2 && save != nil, "\(stamps.map(\.name))")
+        if let first = stamps.first, let save {
+            #expect(save.ms - first.ms >= TaskEngine.commandPacingMs - 20, "the save went out \(Int(save.ms - first.ms)) ms after the key before it")
+        }
+        #expect(TaskEngine.isCommand(Step(id: 1, action: .menu, text: "File › Save")) && TaskEngine.isCommand(Step(id: 1, action: .key, text: "cmd+s")))
+        #expect(!TaskEngine.isCommand(Step(id: 1, action: .key, text: "tab")) && !TaskEngine.isCommand(Step(id: 1, action: .type, text: "x")))
+        // The commands that act on the document are those of the application's menu and the one after it, in any language.
+        let menu = [MenuCommand(path: ["Editor", "Einstellungen …"], shortcut: "cmd+,"), MenuCommand(path: ["Ablage", "Sichern …"], shortcut: "cmd+s"),
+                    MenuCommand(path: ["Ablage", "Neu"], shortcut: "cmd+n"), MenuCommand(path: ["Bearbeiten", "Alles auswählen"], shortcut: "cmd+a"),
+                    MenuCommand(path: ["Format", "Schrift", "Fett"], shortcut: "cmd+b")]
+        func document(_ s: Step) -> Bool { TaskEngine.isDocumentCommand(s, menu: menu) }
+        #expect(document(Step(id: 1, action: .key, text: "cmd+s")) && document(Step(id: 1, action: .menu, menu: ["Ablage", "Sichern …"])))
+        #expect(!document(Step(id: 1, action: .key, text: "cmd+b")) && !document(Step(id: 1, action: .key, text: "cmd+a")))
+        #expect(!document(Step(id: 1, action: .menu, menu: ["Format", "Schrift", "Fett"])) && !document(Step(id: 1, action: .type, text: "x")))
+        // What the menus do not tell may act on the document.
+        #expect(document(Step(id: 1, action: .key, text: "cmd+shift+e")) && TaskEngine.isDocumentCommand(Step(id: 1, action: .key, text: "cmd+b"), menu: []))
+    }
+
+    @Test func textTypedAfterACommandWaitsForTheFieldItOpens() async {
+        // A file list: a command adds a row whose name field takes the keyboard a moment later.
+        let d = FakeDesktop()
+        var list = el("e1", "AXOutline", "Files")
+        list.focused = true
+        d.mutate { $0.elements = [list, el("e2", "AXTextField", "Name", value: "untitled folder")] }
+        let typedInto = LockedFlag()
+        d.onPerform = { action in
+            switch action {
+            case .type:
+                typedInto.set(d.state.elements[1].focused)
+            case .key(let k) where k.description == "cmd+shift+n":
+                Task {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    d.mutate { $0.elements[0].focused = false; $0.elements[1].focused = true }
+                    d.emit(.focusedElementChanged)
+                }
+            default:
+                break
+            }
+        }
+        let r = await TaskEngine(desktop: d, planner: nil).run(
+            program: Program(steps: [Step(id: 1, action: .key, text: "cmd+shift+n"), Step(id: 2, action: .type, text: "Invoices 2026\n")]),
+            request: GoalRequest(app: "Fake", goal: "new folder", explicit: true))
+        #expect(typedInto.get(), "the text went out before the name field had the keyboard: \(d.performed) \(r.compactText)")
+        #expect(TaskEngine.mayOpenField(Step(id: 1, action: .key, text: "return")) && TaskEngine.mayOpenField(Step(id: 1, action: .menu, text: "File › New Folder")))
+        #expect(!TaskEngine.mayOpenField(Step(id: 1, action: .key, text: "tab")) && !TaskEngine.mayOpenField(Step(id: 1, action: .click, target: Target(ref: "e1"))))
+    }
+
+    @Test func keysWaitBehindInputThatMovesTheKeyboard() {
+        #expect(TaskEngine.mayMoveKeyboard(Step(id: 1, action: .key, text: "cmd+shift+g")))
+        #expect(TaskEngine.mayMoveKeyboard(Step(id: 1, action: .key, text: "return")) && TaskEngine.mayMoveKeyboard(Step(id: 1, action: .click, target: Target(ref: "e1"))))
+        #expect(!TaskEngine.mayMoveKeyboard(Step(id: 1, action: .key, text: "tab")) && !TaskEngine.mayMoveKeyboard(Step(id: 1, action: .key, text: "shift+right")))
+        #expect(!TaskEngine.mayMoveKeyboard(Step(id: 1, action: .scroll, target: Target(ref: "e1"))))
+    }
+
     @Test func aTargetedNumberReplacesToo() async {
         let d = Self.dialog()
         d.mutate { $0.elements[0].focused = false }
@@ -679,6 +789,18 @@ extension ColourWellTests {
         #expect(TaskEngine.replacesNumber("20", in: el("e1", "AXIncrementor", nil, value: "1,00 px")))
         #expect(!TaskEngine.replacesNumber("640", in: el("e1", "AXIncrementor", nil, value: "")))
     }
+}
+
+/// When each of the actions a fake desktop received arrived.
+final class LockedTimes: @unchecked Sendable {
+    private let lock = NSLock()
+    private let start = DispatchTime.now()
+    private var stamps: [(name: String, ms: Double)] = []
+    func add(_ name: String) {
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
+        lock.withLock { stamps.append((name, ms)) }
+    }
+    var all: [(name: String, ms: Double)] { lock.withLock { stamps } }
 }
 
 final class LockedFlag: @unchecked Sendable {

@@ -239,11 +239,37 @@ final class ShareableContentCache: @unchecked Sendable {
 
     func displays() async throws -> [SCDisplay] { try await current(forceRefresh: false).displays }
 
-    /// The app's smallest regular window that contains the point.
+    /// The window `id` names, else the app's window on screen that contains the point. A named window that is not on
+    /// screen (hidden, minimized, on another Space) is no window to watch: watching what covers its place would see
+    /// another app's pixels.
+    func window(pid: pid_t, id: CGWindowID?, containing point: CGPoint) async throws -> SCWindow? {
+        if let id, let w = try? await window(id: id) {
+            guard w.isOnScreen else { throw DesktopError.failed("the window is not on screen") }
+            return w
+        }
+        return try? await window(pid: pid, containing: point)
+    }
+
+    /// The window with this id, on screen or not.
+    func window(id: CGWindowID) async throws -> SCWindow? {
+        for attempt in 0..<2 {
+            let content = try await current(forceRefresh: attempt == 1)
+            if let w = content.windows.first(where: { $0.windowID == id }) {
+                if attempt == 0, Self.outdated(w) { continue }
+                return w
+            }
+        }
+        return nil
+    }
+
+    /// The app's smallest regular window on screen that contains the point. Apps keep windows they no longer show (a
+    /// dialog that closed, a panel), and a stream on one of those delivers nothing.
     func window(pid: pid_t, containing point: CGPoint) async throws -> SCWindow? {
         for attempt in 0..<2 {
             let content = try await current(forceRefresh: attempt == 1)
-            let hits = content.windows.filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.contains(point) }
+            let hits = content.windows.filter {
+                $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.isOnScreen && $0.frame.contains(point)
+            }
             if let w = hits.min(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) {
                 if attempt == 0, Self.outdated(w) { continue }
                 return w

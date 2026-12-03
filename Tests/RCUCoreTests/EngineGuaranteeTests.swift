@@ -88,6 +88,46 @@ import Testing
 
     // MARK: Refs act takes from look
 
+    @Test func aNamedElementIsLookedForWhereTheWorkIs() async {
+        let d = FakeDesktop()
+        d.lazyWindows = ["w2"]
+        d.mutate {
+            $0.windows = [Self.main, WindowInfo(ref: "w2", title: "Other", role: "AXWindow", subrole: "AXStandardWindow",
+                                                frame: ScreenRect(x: 900, y: 0, width: 400, height: 300), windowId: 2)]
+            $0.elements = [el("e1", "AXButton", "One"), el("e2", "AXTable", "Sheet 1, 5 rows", frame: ScreenRect(x: 950, y: 50, width: 80, height: 24), window: "w2")]
+        }
+        let hub = WaitHub(d)
+        let named = await hub.wait(.exists(Target(role: "AXTable", label: "Sheet 1, 5 rows")), app: d.app, timeoutMs: 300)
+        #expect(!named.satisfied, "a table of that name in another document is not the one the program made")
+        let byRef = await hub.wait(.exists(Target(ref: "e2")), app: d.app, timeoutMs: 300)
+        #expect(byRef.satisfied, "\(byRef.detail ?? "")")
+        // A step that acted in that other document has what it expects looked for there too.
+        let whereItActed = await hub.wait(.exists(Target(role: "AXTable", label: "Sheet 1, 5 rows")), app: d.app, timeoutMs: 300, everyWindow: true)
+        #expect(whereItActed.satisfied, "\(whereItActed.detail ?? "")")
+        let other = Snapshot(id: 9, app: d.app, windows: d.state.windows, elements: d.state.elements, focusedRef: nil, truncated: false, durationMs: 1)
+        #expect(TaskEngine.actedElsewhere(Resolver.resolved(d.state.elements[1], other, via: "ref"), in: other))
+        #expect(!TaskEngine.actedElsewhere(Resolver.resolved(d.state.elements[0], other, via: "ref"), in: other))
+    }
+
+    @Test func aWindowNamedByItsRefIsGoneWhenTheWindowListSaysSo() async {
+        let d = FakeDesktop()
+        d.mutate {
+            $0.windows = [Self.main, WindowInfo(ref: "w2", title: "Settings", role: "AXWindow", subrole: "AXDialog",
+                                                frame: ScreenRect(x: 900, y: 0, width: 400, height: 300), windowId: 2)]
+            $0.elements = [el("e1", "AXButton", "One"), el("e2", "AXButton", "Done", window: "w2")]
+        }
+        // Every read of elements is cut at its limit from here on: only the window list is whole.
+        d.cutAfterInput = .truncated
+        _ = try? await d.perform(.key(KeyCombo(key: "a")), on: d.app, preference: .backgroundFirst)
+        let hub = WaitHub(d)
+        let there = await hub.wait(.gone(Target(ref: "w2")), app: d.app, timeoutMs: 200)
+        #expect(!there.satisfied)
+        d.mutate { $0.windows.removeLast(); $0.elements.removeLast() }
+        let gone = await hub.wait(.gone(Target(ref: "w2")), app: d.app, timeoutMs: 400)
+        #expect(gone.satisfied && !gone.unobserved, "\(gone.detail ?? "")")
+        #expect(WaitHub.windowRef(Target(ref: "w12")) == "w12" && WaitHub.windowRef(Target(ref: "e12")) == nil && WaitHub.windowRef(Target(role: "AXButton", label: "w1")) == nil)
+    }
+
     @Test func actNumbersRefsOverEveryWindowAsLookDoes() async {
         let d = FakeDesktop()
         d.lazyWindows = ["w2"]

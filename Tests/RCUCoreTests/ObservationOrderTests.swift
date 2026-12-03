@@ -111,13 +111,61 @@ import Testing
         #expect(text.contains("omitted"), "the buttons behind the sheet are what the budget drops")
     }
 
+    @Test func aRowsIconAndAScrollBarsPartsAreNotListed() {
+        var table = el("e1", "AXOutline", "Sidebar")
+        table.frame = ScreenRect(x: 0, y: 0, width: 200, height: 400)
+        var row = el("e2", "AXRow")
+        row.parentRef = "e1"
+        row.row = 0
+        var cell = el("e3", "AXCell", value: "Recents")
+        cell.parentRef = "e2"
+        cell.row = 0
+        cell.column = 0
+        var icon = el("e4", "AXImage", "Clock")
+        icon.parentRef = "e3"
+        var bar = el("e5", "AXScrollBar", value: "0.5")
+        var arrow = UIElement(ref: "e6", role: "AXButton", subrole: "AXIncrementArrow", frame: ScreenRect(x: 0, y: 0, width: 10, height: 10), actions: ["AXPress"],
+                              depth: 2, parentRef: "e5", windowRef: "w1")
+        arrow.depth = 2
+        bar.actions = []
+        let snap = Snapshot(id: 1, app: AppRef(name: "Fake", bundleId: nil, pid: 1),
+                            windows: [WindowInfo(ref: "w1", title: "Main", role: "AXWindow", frame: ScreenRect(x: 0, y: 0, width: 800, height: 600), isMain: true, isFocused: true)],
+                            elements: [table, row, cell, icon, bar, arrow, el("e7", "AXImage", "Logo")], focusedRef: nil, truncated: false, durationMs: 1)
+        let text = ObservationRenderer().render(snap)
+        #expect(text.contains("e2 AXRow 1: e3=\"Recents\"") && !text.contains("e4 AXImage"), "\(text)")
+        #expect(text.contains("e5 AXScrollBar") && !text.contains("e6 AXButton"), "\(text)")
+        #expect(text.contains("e7 AXImage \"Logo\""), "a picture outside a row is content")
+    }
+
+    @Test func aSearchReturnsTheLinesThatShowTheTextAndWhereTheyAre() {
+        var group = el("e1", "AXGroup", "Table options")
+        group.childCount = 2
+        var rows = el("e2", "AXTextField", "Rows", value: "22")
+        rows.parentRef = "e1"
+        var columns = el("e3", "AXTextField", "Columns", value: "7")
+        columns.parentRef = "e1"
+        let snap = Snapshot(id: 1, app: AppRef(name: "Fake", bundleId: nil, pid: 1),
+                            windows: [WindowInfo(ref: "w1", title: "Sheet", role: "AXWindow", frame: ScreenRect(x: 0, y: 0, width: 800, height: 600), isMain: true, isFocused: true)],
+                            elements: [group, rows, columns] + (10...300).map { el("e\($0)", "AXButton", "Filler \($0)") },
+                            focusedRef: nil, truncated: false, durationMs: 1)
+        let menu = [MenuCommand(path: ["Table", "Add Row Above"], enabled: true), MenuCommand(path: ["File", "Save"], enabled: true)]
+        let lines = ObservationRenderer().render(snap, finding: "röws", menu: [], language: nil).components(separatedBy: "\n")
+        #expect(lines.count == 4 && lines[1] == "window w1 \"Sheet\" focused", "\(lines)")
+        #expect(lines[2].hasPrefix("  e1 AXGroup \"Table options\"") && lines[3].hasPrefix("    e2 AXTextField \"Rows\" value=\"22\""), "\(lines)")
+        let withMenu = ObservationRenderer().render(snap, finding: "row", menu: menu)
+        #expect(withMenu.contains("menu:\n  Table › Add Row Above") && !withMenu.contains("Save"), "\(withMenu)")
+        #expect(ObservationRenderer().render(snap, finding: "zebra").hasSuffix("nothing shows \"zebra\""))
+        let many = ObservationRenderer().render(snap, finding: "Filler").components(separatedBy: "\n")
+        #expect(many.count == ObservationRenderer.findLimit + 3 && many.last == "(231 more lines show it)", "\(many.suffix(2))")
+    }
+
     @Test func aWindowListedWithoutItsElementsSaysSo() {
         var s = TreeBuilder().snapshot()
         var other = WindowInfo(ref: "w2", title: "Notes", role: "AXWindow", subrole: "AXStandardWindow")
         other.walked = false
         s.windows.append(other)
         let text = ObservationRenderer().render(s)
-        #expect(text.contains("window w2 \"Notes\" (its elements were not read: bring it to the front to work in it)"))
+        #expect(text.contains("window w2 \"Notes\" (another window: its elements are not listed"))
         #expect(!text.contains("window w1 \"Main\" focused main ("))
     }
 

@@ -18,12 +18,20 @@ public struct GoalRequest: Sendable {
     /// The caller wrote the program itself (`act`): its steps are done as written, without the guards that
     /// second-guess a planner's choice of field or key.
     public var explicit: Bool
+    /// What a caller's program reports of the app once it has run (see `AfterObservation`).
+    public var after: AfterObservation
+    /// A caller's refs (`e12`, `w1`) are taken only from an observation this engine handed out (a `look`, or the
+    /// state an earlier run reported): a server sets it, since a ref from before it started names nothing it knows.
+    public var refsNeedObservation: Bool
 
     public init(app: String?, goal: String, successCriterion: String? = nil, timeBudgetMs: Int = 45_000, maxSteps: Int = 40,
                 allow: Set<RiskClass> = [], delivery: DeliveryPreference = .backgroundFirst, restoreFocus: Bool = true,
-                inputs: [String: String] = [:], explicit: Bool = false) {
+                inputs: [String: String] = [:], explicit: Bool = false, after: AfterObservation = .none,
+                refsNeedObservation: Bool = false) {
         self.inputs = inputs
         self.explicit = explicit
+        self.after = after
+        self.refsNeedObservation = refsNeedObservation
         self.app = app
         self.goal = goal
         self.successCriterion = successCriterion
@@ -33,6 +41,17 @@ public struct GoalRequest: Sendable {
         self.delivery = delivery
         self.restoreFocus = restoreFocus
     }
+}
+
+/// What the result of a caller's program says about the app as the run left it.
+public enum AfterObservation: String, Codable, Sendable, CaseIterable {
+    /// Nothing: the caller looks for itself.
+    case none
+    /// What changed since the observation the caller last had of the app; the whole observation when it had none, or
+    /// when the changes are too many to list.
+    case changes
+    /// The whole observation.
+    case full
 }
 
 public enum GoalStatus: String, Codable, Sendable {
@@ -145,6 +164,9 @@ public struct GoalResult: Codable, Sendable {
     public var verification: Verification?
     /// The goal's obligations that no check proved.
     public var unresolved: [String]?
+    /// `observation` is what the app shows after a caller's program (`AfterObservation`): the result is written for
+    /// a caller that acts on it at once.
+    public var reportsAfter: Bool?
 
     public init(status: GoalStatus, summary: String, steps: [StepRecord] = [], timing: Timing = Timing(), observation: String? = nil,
                 pending: String? = nil, skill: SkillUse? = nil, app: String? = nil) {
@@ -156,6 +178,30 @@ public struct GoalResult: Codable, Sendable {
         self.pending = pending
         self.skill = skill
         self.app = app
+    }
+
+    /// The result of a caller's program that reports the app's state after it: the status with what it means, each
+    /// step's outcome, the time taken and the observation, without the lines that say the same again.
+    public var briefText: String {
+        // `completed` and an answer read off the screen say in the run's own words what was and was not checked: a
+        // `done:` line that shows only a reaction was checked and proves no outcome, and an answer that was shown is
+        // not the value the program expected.
+        let meaning = status == .succeeded && verification != .answerShown ? "the outcome the program names was verified" : summary
+        var lines = ["status: \(status.rawValue): \(meaning)"]
+        if let pending { lines.append("pending: \(pending)") }
+        if let cancellation { lines.append("cancelled: \(cancellation)") }
+        // A step is one line: line breaks and tabs in what it types are written as the program writes them.
+        func oneLine(_ s: String) -> String { s.replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\t", with: "\\t") }
+        // What the status line says in full of the step that failed is not said a second time on the step's line.
+        func outcome(_ s: StepRecord) -> String {
+            guard let colon = s.outcome.range(of: ": ") else { return s.outcome }
+            let detail = s.outcome[colon.upperBound...]
+            return detail.count >= 40 && meaning.hasSuffix(detail) ? s.outcome[..<colon.lowerBound] + " (as the status says)" : s.outcome
+        }
+        for s in steps { lines.append("  \(s.id). \(oneLine(s.description)) → \(oneLine(outcome(s)))\(s.mode.map { " [\($0.rawValue)]" } ?? "") \(Int(s.ms)) ms") }
+        lines.append(String(format: "time: %.0f ms", timing.totalMs))
+        if let observation { lines.append(observation) }
+        return lines.joined(separator: "\n")
     }
 
     /// Compact text for agents: status, summary, step outcomes and timing in a few lines.

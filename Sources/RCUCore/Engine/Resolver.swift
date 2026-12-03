@@ -209,7 +209,7 @@ public struct Resolver: Sendable {
     /// The dialog in front of the element's window ("the dialog w2" or "the sheet e127 \"Export\"") when the element is
     /// in a window it blocks.
     static func blockedBy(_ el: UIElement, in s: Snapshot) -> String? {
-        if let dialog = blockingDialog(s), let w = el.windowRef, w != dialog, !insideSheetShownAs(dialog, el, in: s) {
+        if let dialog = blockingDialog(s), let w = el.windowRef, w != dialog, !insideSheetShownAs(dialog, el, in: s), !isSheetShownAs(dialog, el, in: s) {
             return "the dialog \(dialog)" + (s.window(dialog).map { $0.title.isEmpty ? "" : " \"\($0.title)\"" } ?? "")
         }
         guard blockedBySheet(s).contains(el.ref), let sheet = s.elements.last(where: { $0.role == "AXSheet" && $0.windowRef == el.windowRef }) else { return nil }
@@ -229,6 +229,13 @@ public struct Resolver: Sendable {
             parent = p.parentRef
         }
         return false
+    }
+
+    /// Whether `el` is the sheet that accessibility also lists as the window `dialog` (a save panel is both): it is
+    /// that dialog, not something behind it.
+    static func isSheetShownAs(_ dialog: String, _ el: UIElement, in s: Snapshot) -> Bool {
+        guard el.role == "AXSheet", let f = el.frame, let df = s.window(dialog)?.frame else { return false }
+        return abs(f.x - df.x) < 2 && abs(f.y - df.y) < 2 && abs(f.width - df.width) < 2 && abs(f.height - df.height) < 2
     }
 
     /// A sheet that takes its whole window: an alert that accessibility lists as a window and, within it, as a sheet
@@ -312,6 +319,11 @@ public struct Resolver: Sendable {
             if let planning, planning.element(ref) != nil, let anchor = Self.anchor(ref, in: planning),
                let now = Self.locate(anchor, ref: ref, in: snapshot), let el = snapshot.element(now) {
                 return (Self.resolved(el, snapshot, via: "ref→match"), [])
+            }
+            // The element that still carries the ref and still is what the ref named is that element wherever it has
+            // moved to (its window was resized, its list scrolled).
+            if let planning, let was = planning.element(ref), let el = snapshot.element(ref), Self.sameThing(was, el, then: planning, now: snapshot) {
+                return (Self.resolved(el, snapshot, via: "ref"), [])
             }
         }
         if target.role != nil || target.label != nil || target.identifier != nil {
@@ -713,6 +725,42 @@ public struct Resolver: Sendable {
         return re.firstMatch(in: "", range: NSRange(location: 0, length: 0)) != nil
     }
 
+    /// Window kinds a target can name by role. A snapshot lists windows apart from elements, so they are matched there.
+    static let windowKinds: Set<String> = ["AXWindow", "AXSheet", "AXDialog"]
+
+    /// The window kind a target names by role (`@AXWindow"Resize"`, `@AXDialog`, `@AXWindow/Dialog`), if any.
+    public static func windowKind(_ t: Target) -> String? {
+        guard t.ref == nil, t.mark == nil, t.text == nil, t.point == nil, t.identifier == nil, let role = t.role else { return nil }
+        let kind = String(role.split(separator: "/", maxSplits: 1)[0])
+        return windowKinds.contains(kind) ? kind : nil
+    }
+
+    public static func namesWindowKind(_ t: Target) -> Bool { windowKind(t) != nil }
+
+    /// The listed windows a window-kind target names, the one in front first. A kind alone names only the window in
+    /// front (the focused one, or the dialog that blocks the rest): apps keep windows of every kind nobody means (a zoom
+    /// readout, a panel). A title is read as `in "…"` reads one.
+    public static func windows(for t: Target, in s: Snapshot) -> [WindowInfo] {
+        guard let kind = windowKind(t), let role = t.role else { return [] }
+        let parts = role.split(separator: "/", maxSplits: 1).map(String.init)
+        let bare = { (x: String) in x.hasPrefix("AX") ? String(x.dropFirst(2)) : x }
+        let blocking = blockingDialog(s)
+        let titled = t.label.map(matchers.matcher)
+        let hits = s.windows.filter { w in
+            switch kind {
+            case "AXSheet": guard w.role == "AXSheet" || w.subrole == "AXSheet" else { return false }
+            case "AXDialog": guard ["AXDialog", "AXSystemDialog"].contains(w.subrole ?? "") || w.role == "AXSheet" || w.ref == blocking else { return false }
+            default: break
+            }
+            if parts.count == 2, w.subrole.map({ bare($0).caseInsensitiveCompare(bare(parts[1])) == .orderedSame }) != true { return false }
+            if let titled, let label = t.label {
+                return titled.score([w.title]) != nil || w.title.isEmpty && matchesNoText(label)
+            }
+            return w.isFocused || w.ref == blocking
+        }
+        return hits.sorted { a, b in (a.isFocused || a.ref == blocking) && !(b.isFocused || b.ref == blocking) }
+    }
+
     public static func candidates(for target: Target, in snapshot: Snapshot) -> [Candidate] {
         // One compiled pattern per target, whatever the number of elements.
         let labelled = target.label.map(matchers.matcher)
@@ -735,7 +783,7 @@ public struct Resolver: Sendable {
         var out: [Candidate] = []
         for el in snapshot.elements {
             if let windowRefs, let w = el.windowRef, !windowRefs.contains(w) { continue }
-            if let dialog, let w = el.windowRef, w != dialog { continue }
+            if let dialog, let w = el.windowRef, w != dialog, !isSheetShownAs(dialog, el, in: snapshot) { continue }
             if blocked.contains(el.ref) { continue }
             var score = 0.0
             var fullName = false
@@ -764,6 +812,12 @@ public struct Resolver: Sendable {
                 let parts = wanted.split(separator: "/", maxSplits: 1).map(String.init)
                 let r = roleScore(wanted: parts[0], actual: el.role)
                 if target.label == nil && target.identifier == nil && r < 2 { continue }
+                // A window is matched among the windows: no other control is one (a button "Open" is no open panel), and
+                // an element that is its window itself would count it twice.
+                if windowKinds.contains(parts[0]) {
+                    if r < 0 { continue }
+                    if let w = el.windowRef.flatMap({ snapshot.window($0) }), ObservationRenderer.isWindowItself(el, w) { continue }
+                }
                 // Another kind of control counts only under its full name: "Save" in a text field's identifier
                 // ("saveAsNameTextField") makes it no Save button, and "Metadaten speichern" is no Save button either.
                 if r < 0, target.label != nil, !fullName || containerRoles.contains(el.role) { continue }
@@ -869,12 +923,44 @@ public struct Resolver: Sendable {
         }
     }
 
+    /// Whether two elements that carry one ref in two snapshots are one element by what they say of themselves: the
+    /// same role and identifier and a name in common; for a list item the name it shows, for a spreadsheet cell its
+    /// place in the table. An element that states no name is not told apart this way.
+    static func sameThing(_ was: UIElement, _ el: UIElement, then: Snapshot, now: Snapshot) -> Bool {
+        guard was.role == el.role, (was.identifier ?? "") == (el.identifier ?? "") else { return false }
+        if isLastingCollection(el, in: now) { return true }
+        if isGridCell(was) || isGridCell(el) { return isGridCell(was) && isGridCell(el) && was.row == el.row && was.column == el.column }
+        if isListItem(was, in: then) || isListItem(el, in: now) {
+            let name = fold(was.value ?? "")
+            return !name.isEmpty && name == fold(el.value ?? "")
+        }
+        let names = Set(was.names.map(fold).filter { !$0.isEmpty })
+        return !names.isEmpty && !names.isDisjoint(with: el.names.map(fold))
+    }
+
+    static let collections: Set<String> = ["AXTable", "AXOutline", "AXList", "AXGrid", "AXBrowser"]
+
+    /// A table, outline or list that is not itself part of a row: under one ref it is one collection for as long as it
+    /// exists. Apps reuse the views of rows and cells for other content, not the collection that holds them, while its
+    /// name may count what it holds ("Table 1, 22 rows, 7 columns") and its size follows.
+    static func isLastingCollection(_ el: UIElement, in s: Snapshot) -> Bool {
+        guard collections.contains(el.role) else { return false }
+        var parent = el.parentRef.flatMap { s.element($0) }
+        for _ in 0..<40 {
+            guard let p = parent else { return true }
+            if ["AXRow", "AXCell", "AXOutlineRow"].contains(p.role) { return false }
+            parent = p.parentRef.flatMap { s.element($0) }
+        }
+        return false
+    }
+
     /// The element still carrying `ref` when it is the fingerprinted one renamed in place (a Play button now saying
     /// Pause): the same role at the same place in its window. A text grows or shrinks from the edge it is aligned to
     /// (a calculator's readout widens to the left): it keeps its row and that edge.
     static func samePlace(_ fp: Fingerprint, ref: String?, in s: Snapshot) -> String? {
         guard let ref, let el = s.element(ref), el.role == fp.role, let rel = fp.relativeFrame, let f = el.frame,
               let wf = el.windowRef.flatMap({ s.window($0) })?.frame else { return nil }
+        if isLastingCollection(el, in: s), (el.identifier ?? "") == (fp.identifier ?? "") { return ref }
         let x: Double = f.x - wf.x, y: Double = f.y - wf.y
         let dx: Double = abs(x - rel.x), dy: Double = abs(y - rel.y)
         let dw: Double = abs(f.width - rel.width), dh: Double = abs(f.height - rel.height)

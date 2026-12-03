@@ -155,6 +155,82 @@ struct LiveAXSource: AXSource {
     }
 }
 
+/// Keeps the ref an element or window of one app was first given, so that a ref names the same thing in every
+/// snapshot of this process: a caller can act on a ref from an earlier observation, and two snapshots can be compared
+/// ref by ref. A number is never given twice; what the app has let go of leaves its number unused.
+final class RefTable<Node: Hashable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var elements: [Node: Int] = [:]
+    private var windows: [Node: Int] = [:]
+    private var windowIds: [UInt32: Int] = [:]
+    private var seen: [Node: UInt64] = [:]
+    private var walk: UInt64 = 0
+    private var lastElement = 0
+    private var lastWindow = 0
+    /// Entries kept before those of elements not met in the latest walks are dropped.
+    private let capacity: Int
+
+    init(capacity: Int = 40_000) { self.capacity = capacity }
+
+    /// No walk has used the table yet: no ref of it has been handed to anyone.
+    var isUnused: Bool { lock.withLock { walk == 0 && lastElement == 0 && lastWindow == 0 } }
+
+    /// Starts the numbering again. Only for a table whose refs nobody was given: a first read that found an app's
+    /// tree still hollow is read again, and numbers what it then finds in reading order, as a first read does. (Two
+    /// processes that each read the app once, `rcu look` and then `rcu act`, so number alike.)
+    func reset() {
+        lock.withLock {
+            elements = [:]
+            windows = [:]
+            windowIds = [:]
+            seen = [:]
+            walk = 0
+            lastElement = 0
+            lastWindow = 0
+        }
+    }
+
+    func element(_ node: Node) -> String {
+        lock.withLock {
+            seen[node] = walk
+            if let n = elements[node] { return "e\(n)" }
+            lastElement += 1
+            elements[node] = lastElement
+            return "e\(lastElement)"
+        }
+    }
+
+    /// A window is the one the window server knows by `id`, whichever element the app hands out for it; without an
+    /// id it is its element.
+    func window(_ node: Node?, id: UInt32?) -> String {
+        lock.withLock {
+            if let n = id.flatMap({ windowIds[$0] }) ?? node.flatMap({ windows[$0] }) {
+                if let id { windowIds[id] = n }
+                if let node { windows[node] = n }
+                return "w\(n)"
+            }
+            lastWindow += 1
+            if let id { windowIds[id] = lastWindow }
+            if let node { windows[node] = lastWindow }
+            return "w\(lastWindow)"
+        }
+    }
+
+    /// A walk has ended. Elements no walk has met for a while are forgotten once the table is large; their numbers
+    /// stay unused, so a ref to one of them names nothing.
+    func endWalk() {
+        lock.withLock {
+            walk += 1
+            guard elements.count > capacity else { return }
+            let keep = walk > 12 ? walk - 12 : 0
+            for (node, last) in seen where last < keep {
+                elements[node] = nil
+                seen[node] = nil
+            }
+        }
+    }
+}
+
 /// Walks an app's windows with batched attribute reads and produces a referenced element list.
 struct AXSnapshotter {
     struct Result {
@@ -198,15 +274,32 @@ struct AXSnapshotter {
     /// Values are kept whole up to this length (checks compare against them); text for a planner is clipped on rendering.
     static let valueCap = WaitHub.shownValueLimit
 
-    /// For form fields: the closest static text to the left whose vertical centre lies within the field's row.
+    /// For form fields: the closest static text to the left whose vertical centre lies within the field's row. A text
+    /// in a table's row labels only what is in that row, and a row or cell is named by what it shows: a file list's
+    /// rows are not labelled by the sidebar that happens to stand left of them.
     static func assignRowLabels(_ elements: inout [UIElement]) {
         let texts = elements.filter { $0.role == "AXStaticText" && $0.frame != nil && ($0.value ?? $0.title)?.isEmpty == false }
         guard !texts.isEmpty else { return }
+        let position = Dictionary(elements.enumerated().map { ($1.ref, $0) }, uniquingKeysWith: { a, _ in a })
+        // The row an element lies in, else the table or list around it.
+        func place(_ el: UIElement) -> String? {
+            var ref = el.parentRef, collection: String?
+            var steps = 0
+            while let r = ref, let i = position[r], steps < 64 {
+                if elements[i].role == "AXRow" { return r }
+                if collection == nil, collectionRoles.contains(elements[i].role) { collection = r }
+                ref = elements[i].parentRef
+                steps += 1
+            }
+            return collection
+        }
+        let textPlaces = texts.map(place)
         let controls = elements.filter { $0.isInteractive && $0.role != "AXStaticText" && $0.frame != nil && $0.frame!.height < 80 }
-        for i in elements.indices where elements[i].isInteractive && elements[i].role != "AXStaticText" {
+        for i in elements.indices where elements[i].isInteractive && !["AXStaticText", "AXRow", "AXCell"].contains(elements[i].role) {
             guard let f = elements[i].frame, f.height < 80 else { continue }
+            let here = place(elements[i])
             var best: (String, Double)?
-            for t in texts where t.windowRef == elements[i].windowRef {
+            for (t, textPlace) in zip(texts, textPlaces) where t.windowRef == elements[i].windowRef && textPlace == here {
                 guard let tf = t.frame else { continue }
                 let cy = tf.minY + tf.height / 2
                 guard cy >= f.minY - 2, cy <= f.maxY + 2, tf.maxX <= f.minX + 4 else { continue }
@@ -237,8 +330,8 @@ struct AXSnapshotter {
 
     static let workers = max(1, Int(ProcessInfo.processInfo.environment["RCU_AX_WORKERS"] ?? "") ?? 2)
 
-    static func snapshot(app: AppRef, id: UInt64, options: SnapshotOptions) -> Result {
-        let walked = walk(LiveAXSource(pid: app.pid), app: app, id: id, options: options)
+    static func snapshot(app: AppRef, id: UInt64, options: SnapshotOptions, refs: RefTable<AXUIElement>? = nil) -> Result {
+        let walked = walk(LiveAXSource(pid: app.pid), app: app, id: id, options: options, refs: refs)
         return Result(snapshot: walked.snapshot, registry: walked.registry)
     }
 
@@ -334,7 +427,10 @@ struct AXSnapshotter {
         return element
     }
 
-    static func walk<S: AXSource>(_ source: S, app: AppRef, id: UInt64, options: SnapshotOptions) -> (snapshot: Snapshot, registry: [String: S.Node]) {
+    /// With `refs`, elements and windows keep the refs earlier walks gave them; without, every walk numbers them
+    /// afresh in the order it reads them.
+    static func walk<S: AXSource>(_ source: S, app: AppRef, id: UInt64, options: SnapshotOptions,
+                                  refs: RefTable<S.Node>? = nil) -> (snapshot: Snapshot, registry: [String: S.Node]) {
         let start = DispatchTime.now()
         var registry: [String: S.Node] = [:]
         var elements: [UIElement] = []
@@ -369,6 +465,9 @@ struct AXSnapshotter {
         var selectedCells = Set<S.Node>()
         if AX.debugCounters { Diagnostics.write("snapshot head: \(Int(Double(DispatchTime.now().uptimeNanoseconds - tHead.uptimeNanoseconds) / 1e6)) ms\n") }
 
+        // An app lists a panel as a window of its own and as a sheet of the window it belongs to: what is in it is
+        // reached twice. It is listed where it was reached first (the focused window comes first).
+        var reached = Set<S.Node>()
         var placedFocused = false
         // The focused element can be missing from the tree: an in-place editor (a list item being renamed) is no child
         // of anything, and a tree cut at the element limit may end before it. Plans and waits need it either way.
@@ -389,7 +488,7 @@ struct AXSnapshotter {
             let parent = holder.flatMap { ref in elements.first { $0.ref == ref } }
             let window = parent != nil ? parent?.windowRef : holder ?? (windows.first(where: \.isFocused) ?? windows.first)?.ref
             counter += 1
-            let ref = "e\(counter)"
+            let ref = refs?.element(node) ?? "e\(counter)"
             registry[ref] = node
             var element = Self.element(r, ref: ref, depth: (parent?.depth ?? 0) + 1, parentRef: parent?.ref, windowRef: window)
             element.focused = true
@@ -398,9 +497,9 @@ struct AXSnapshotter {
             placedFocused = true
         }
         for (wi, win) in windowNodes.enumerated() {
-            let wref = "w\(wi + 1)"
-            registry[wref] = win
             let record = source.window(win)
+            let wref = refs?.window(win, id: record.windowId) ?? "w\(wi + 1)"
+            registry[wref] = win
             if record.stalled { stalled = true }
             let isFocused = win == focusedWindow, isMain = win == mainWindow
             // Every window is listed. Its elements are read for the window in use, the main window, and dialogs and
@@ -448,10 +547,11 @@ struct AXSnapshotter {
                         partial.insert(wref)
                     }
                     if skippedRoles.contains(r.role) { continue }
+                    if !reached.insert(item.node).inserted { continue }
                     // The focused element was placed after its own window already: it is listed once.
                     if placedFocused, item.node == focusedNode { continue }
                     counter += 1
-                    let ref = "e\(counter)"
+                    let ref = refs?.element(item.node) ?? "e\(counter)"
                     registry[ref] = item.node
                     var children = r.children
                     var hiddenRows: Int?
@@ -505,6 +605,7 @@ struct AXSnapshotter {
             if isFocused { placeFocused() }
         }
         placeFocused()
+        refs?.endWalk()
         assignRowLabels(&elements)
         Self.nameLoneFields(&elements, windows: windows, partial: partial)
         Self.placeCells(&elements)

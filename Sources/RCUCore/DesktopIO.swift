@@ -80,6 +80,9 @@ public struct TextStyle: Sendable, Hashable, Codable {
     public var fontName: String?
     public var size: Double?
     public var alignment: Alignment?
+    /// The app reports no alignment for the text, and where its lines are drawn does not settle it either: a check of
+    /// the alignment can then be neither met nor missed.
+    public var alignmentUnreported = false
 
     public enum Alignment: String, Sendable, Hashable, Codable { case left, right, center, justified }
 
@@ -145,7 +148,19 @@ public struct TextStyle: Sendable, Hashable, Codable {
         if let alignment { parts.append(alignment == .center ? "centered" : alignment.rawValue) }
         if let size { parts.append((size == size.rounded() ? String(Int(size)) : String(size)) + "pt") }
         if let fontName { parts.append("font=\(fontName)") }
+        if alignmentUnreported { parts.append("its alignment not reported by the app") }
         return parts.joined(separator: ", ")
+    }
+
+    /// Why `traits` can be neither met nor missed: every trait but an alignment is had, and the alignment cannot be read.
+    public func unreadable(_ traits: [String]) -> String? {
+        guard alignment == nil, alignmentUnreported else { return nil }
+        var asksAlignment = false
+        for raw in traits {
+            guard let (trait, _) = Self.trait(raw) else { return nil }
+            if case .aligned = trait { asksAlignment = true } else if !matches([raw]) { return nil }
+        }
+        return asksAlignment ? "the app does not report the text's alignment, and where its lines are drawn does not settle it (the text is \(summary))" : nil
     }
 
     /// Whether the style has every trait in `traits`. A trait the app does not report (a size, an alignment) is not had.
@@ -379,6 +394,8 @@ public protocol DesktopIO: Sendable {
     func watchRegion(_ rect: ScreenRect) async throws -> any RegionWatch
     /// Watches the region inside the app's own window, so covering windows neither hide nor fake a change.
     func watchRegion(_ rect: ScreenRect, app: AppRef?) async throws -> any RegionWatch
+    /// Watches the region inside the app's window `window` (a window id from a snapshot) when it is given.
+    func watchRegion(_ rect: ScreenRect, app: AppRef?, window: UInt32?) async throws -> any RegionWatch
 
     func perform(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference) async throws -> ActionOutcome
     /// Like `perform`, with the observed window input must reach (`window` is a window id from a snapshot). The input
@@ -459,6 +476,8 @@ public extension DesktopIO {
     func focusedElement(_ app: AppRef) async -> UIElement? { nil }
 
     func watchRegion(_ rect: ScreenRect, app: AppRef?) async throws -> any RegionWatch { try await watchRegion(rect) }
+
+    func watchRegion(_ rect: ScreenRect, app: AppRef?, window: UInt32?) async throws -> any RegionWatch { try await watchRegion(rect, app: app) }
 
     func perform(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference, window: UInt32?) async throws -> ActionOutcome {
         try await perform(action, on: app, preference: preference)

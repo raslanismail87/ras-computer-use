@@ -16,8 +16,12 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
     private var lastChange = DispatchTime.now()
     private var firstFrame: CheckedContinuation<Bool, Never>?
     private var stopped = false
-    private static let grid = 16
+    /// Tiles per side: about one for every 32 points of the region, between 16 and 48. A small change in a large window
+    /// (one digit in a field) moves the mean of a tile that size, as a coarser grid would not.
+    private var grid = 16
     private static let threshold: Float = 1.5
+
+    static func grid(for rect: ScreenRect) -> Int { max(16, min(48, Int((max(rect.width, rect.height) / 32).rounded(.up)))) }
 
     static func start(_ rect: ScreenRect, displays: [SCDisplay]) async throws -> FrameWatch {
         let center = CGPoint(x: rect.center.x, y: rect.center.y)
@@ -40,6 +44,7 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
 
     private static func start(_ rect: ScreenRect, filter: SCContentFilter, sourceRect local: CGRect) async throws -> FrameWatch {
         let watch = FrameWatch()
+        watch.grid = grid(for: rect)
         let config = SCStreamConfiguration()
         config.sourceRect = local
         let maxSide = 512.0
@@ -84,7 +89,7 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let statusRaw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: statusRaw) == .complete,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let tiles = Self.tileMeans(pixelBuffer)
+        let tiles = Self.tileMeans(pixelBuffer, grid: grid)
         lock.lock()
         defer { lock.unlock() }
         if baseline == nil {
@@ -137,7 +142,7 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
         return false
     }
 
-    private static func tileMeans(_ buffer: CVPixelBuffer) -> [Float] {
+    private static func tileMeans(_ buffer: CVPixelBuffer, grid: Int) -> [Float] {
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)

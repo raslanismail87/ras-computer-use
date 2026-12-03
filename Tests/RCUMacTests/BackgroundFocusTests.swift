@@ -18,7 +18,10 @@ import Testing
         /// Runs once the app took a window for key (its window then repaints in the key look).
         var tookKey: (@Sendable () -> Void)?
 
+        private var _restated: [String] = []
         var sent: [String] { lock.withLock { _sent } }
+        /// What had been sent each time the modifier keys were stated.
+        var restatedAfter: [String] { lock.withLock { _restated } }
         var active: Bool { lock.withLock { _active } }
         func set(active: Bool? = nil, frontmost: Bool? = nil, unlisted: Set<CGWindowID>? = nil) {
             lock.withLock {
@@ -43,7 +46,8 @@ import Testing
                     self.lock.withLock { self._sent.append("key \(w)"); if self.responsive { self._focused = w } }
                     if self.responsive { self.tookKey?() }
                 },
-                deactivate: { _, w in self.lock.withLock { self._sent.append("deactivate \(w)"); self._active = false } })
+                deactivate: { _, w in self.lock.withLock { self._sent.append("deactivate \(w)"); self._active = false } },
+                restateModifiers: { _ in self.lock.withLock { self._restated.append(self._sent.last ?? "") } })
         }
     }
 
@@ -68,6 +72,17 @@ import Testing
         #expect(app.sent == ["activate 10", "key 11"])
         focus.settle(pid: 1)
         #expect(app.sent.last == "deactivate 11")
+    }
+
+    @Test func theModifierKeysAreStatedRightAfterEveryCommandClickThatMakesAWindowKey() async {
+        let app = App()
+        let focus = BackgroundFocus(wiring: app.wiring)
+        await focus.engage(pid: 1, window: 10)
+        await focus.engage(pid: 1, window: 10)
+        await focus.engage(pid: 1, window: 11, wait: false)
+        #expect(app.restatedAfter == ["activate 10", "key 11"], "nothing sent, nothing to correct: \(app.restatedAfter)")
+        focus.settle(pid: 1)
+        #expect(app.restatedAfter.count == 2, "telling the app the truth clicks nothing")
     }
 
     @Test func theAppInFrontIsNeverTold() async {

@@ -84,6 +84,7 @@ struct Look: AsyncParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Show an app as compact text (accessibility + menu).")
     @Option(help: "App name, bundle id or pid (default: frontmost).") var app: String?
     @Flag(help: "Only the focused window.") var focusedOnly = false
+    @Flag(help: "List the elements of every window, not only of the window in use, dialogs and panels.") var allWindows = false
     @Flag(help: "Include the menu command index.") var menu = false
     @Option(help: "Token budget for the text rendering.") var budget = 3000
     @Option(help: "Write a JPEG of the app window to this path.") var image: String?
@@ -91,7 +92,7 @@ struct Look: AsyncParsableCommand {
 
     func run() async throws {
         let target = try await desktop.resolveApp(app)
-        let snap = try await desktop.snapshot(target, options: SnapshotOptions(allWindows: !focusedOnly, walkAllWindows: !focusedOnly))
+        let snap = try await desktop.snapshot(target, options: SnapshotOptions(allWindows: !focusedOnly, walkAllWindows: allWindows))
         if json { printJSON(snap); return }
         let commands = menu ? try await desktop.menuIndex(target) : []
         print(ObservationRenderer(tokenBudget: budget).render(snap, menu: commands))

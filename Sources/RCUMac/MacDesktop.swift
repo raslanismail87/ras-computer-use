@@ -54,6 +54,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     public func activate(_ app: AppRef) async throws {
         try await yieldToUser()
         try await Apps.activate(app.pid)
+        try await Spaces.follow(pid: app.pid, window: nil, name: app.name)
     }
 
     // MARK: Perception
@@ -61,14 +62,18 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     public func snapshot(_ app: AppRef, options: SnapshotOptions) async throws -> Snapshot {
         try ensureAccessibility()
         let id: UInt64 = lock.withLock { snapshotCounter += 1; return snapshotCounter }
-        var result = AXSnapshotter.snapshot(app: app, id: id, options: options)
+        let refs = refTable(app.pid)
+        let first = refs.isUnused
+        var result = AXSnapshotter.snapshot(app: app, id: id, options: options, refs: refs)
         // Some apps build their document's accessibility tree only for assistive technology that announces itself (iWork
         // document views show a scroll area holding nothing but its scroll bars): announce once per process, then read again.
         if Self.hollowContent(result.snapshot), announceAssistiveClient(app.pid) {
             let deadline = Date().addingTimeInterval(1.5)
             repeat {
                 try await Task.sleep(nanoseconds: 50_000_000)
-                result = AXSnapshotter.snapshot(app: app, id: id, options: options)
+                // The hollow read's refs went to nobody: the full tree is numbered as a first read numbers it.
+                if first { refs.reset() }
+                result = AXSnapshotter.snapshot(app: app, id: id, options: options, refs: refs)
             } while Self.hollowContent(result.snapshot) && Date() < deadline
         }
         // Accessibility lists no window on another Space, and some apps list none at all: windows the app shows are still
@@ -76,7 +81,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         if !result.snapshot.unanswered {
             let shown = WindowServer.windows(pid: app.pid)
             if result.snapshot.windows.isEmpty {
-                result.snapshot.windows = WindowServer.unlisted(shown, firstRef: 1)
+                result.snapshot.windows = WindowServer.unlisted(shown, firstRef: 1, ref: { refs.window(nil, id: $0) })
             } else {
                 WindowServer.mark(&result.snapshot.windows, shown: shown)
             }
@@ -90,6 +95,20 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     private var announced: Set<pid_t> = []
+
+    /// The refs of each app's elements and windows, kept for as long as this process lives (see `RefTable`).
+    private var refTables: [pid_t: RefTable<AXUIElement>] = [:]
+
+    private func refTable(_ pid: pid_t) -> RefTable<AXUIElement> {
+        lock.withLock {
+            if let table = refTables[pid] { return table }
+            // The tables of apps that have quit go once there are many.
+            if refTables.count >= 32 { refTables = refTables.filter { kill($0.key, 0) == 0 } }
+            let table = RefTable<AXUIElement>()
+            refTables[pid] = table
+            return table
+        }
+    }
 
     /// Sets the attributes VoiceOver sets (`AXEnhancedUserInterface`; Chromium and Electron read `AXManualAccessibility`),
     /// once per process. True when this call announced it.
@@ -213,10 +232,15 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     public func watchRegion(_ rect: ScreenRect, app: AppRef?) async throws -> any RegionWatch {
+        try await watchRegion(rect, app: app, window: nil)
+    }
+
+    public func watchRegion(_ rect: ScreenRect, app: AppRef?, window id: UInt32?) async throws -> any RegionWatch {
         try ensureScreenRecording()
         let shareable = self.shareable
         return try await bounded(ms: 3000, "the screen capture", orRelease: { await $0.stop() }) {
-            if let app, let window = try? await shareable.window(pid: app.pid, containing: CGPoint(x: rect.center.x, y: rect.center.y)) {
+            if let app, let window = try await shareable.window(pid: app.pid, id: id.map { CGWindowID($0) },
+                                                                 containing: CGPoint(x: rect.center.x, y: rect.center.y)) {
                 return try await FrameWatch.start(rect, window: window)
             }
             return try await FrameWatch.start(rect, displays: try await shareable.displays())
@@ -251,7 +275,28 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         try signal?.begin()
         defer { signal?.end() }
         menuCache.noteUse(app.pid)
-        return try await act(action, on: app, preference: preference, window: window)
+        let outcome: ActionOutcome
+        do {
+            outcome = try await act(action, on: app, preference: preference, window: window)
+        } catch {
+            // An action that failed may have changed something before it did (text that went in and reads otherwise).
+            if app.toolkit == "appkit" { await endEvent(app.pid) }
+            throw error
+        }
+        if outcome.mode == .accessibility, app.toolkit == "appkit" { await endEvent(app.pid) }
+        return outcome
+    }
+
+    /// AppKit finishes at the end of an event what the event began: only then is a change taken into the document (its
+    /// undo group closed, the document marked as edited, its first edit checked). An accessibility action runs outside
+    /// any event, so what it changed waits for the app's next event, however much later that comes, and in a run that
+    /// is the command which follows: a Save then starts while the edit before it is still being taken in, waits on the
+    /// main thread for the document, and the document waits for the main thread (TextEdit hung for good in 17 of 56
+    /// runs of "new document, type, Cmd+S"). An event that changes nothing lets the app finish at once, as it does
+    /// after a keystroke. It goes to the app alone, and a call that was cancelled meanwhile sends none.
+    private func endEvent(_ pid: pid_t) async {
+        let front = Apps.isFrontmost(pid)
+        try? await EventPoster.shared.run { try $0.idle(target: .process(pid), physical: front) }
     }
 
     public func uncorrected(_ rgb: (r: Int, g: Int, b: Int)) -> (r: Int, g: Int, b: Int)? {
@@ -274,7 +319,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     public func settle(_ app: AppRef) async {
-        BackgroundFocus.shared.settle(pid: app.pid)
+        await BackgroundFocus.shared.settled(pid: app.pid)
     }
 
     private func act(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference, window: UInt32?) async throws -> ActionOutcome {
@@ -382,7 +427,8 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         case .menu(let path):
             var index = menuIndex(pid: app.pid, refresh: false)
             var found = MenuIndexer.find(path, in: index)
-            if found == nil {
+            // A cached item the app has since detached is read again; an app that does not answer keeps the cached one.
+            if found == nil || found.map({ MenuIndexer.leadsToMenuBar($0.1, read: MenuIndexer.step) == false }) == true {
                 index = menuIndex(pid: app.pid, refresh: true)
                 found = MenuIndexer.find(path, in: index)
             }
@@ -440,6 +486,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 try await yieldToUser()
                 try live()
                 try await Apps.activate(pid)
+                try await Spaces.follow(pid: pid, window: nil, name: app.name)
                 _ = await Self.waitFocusedWindow(pid: pid, window: nil, timeoutMs: 300)
             }
             if enabledNow() {
@@ -650,12 +697,48 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         }
         try await yieldToUser()
         try live()
+        let wasInFront = Apps.isFrontmost(app.pid)
+        let shownWindow = window ?? Background.focusedWindowId(pid: app.pid)
         try await Apps.activate(app.pid)
-        await Self.waitOnScreen(window ?? Background.focusedWindowId(pid: app.pid))
+        try await Spaces.follow(pid: app.pid, window: shownWindow, name: app.name)
+        await Self.waitOnScreen(shownWindow)
+        if !wasInFront { await Self.awaitInFront(pid: app.pid, window: shownWindow, at: Array(points.prefix(1))) }
         try await EventPoster.shared.run(validate: { try Self.validatePointer(points, app: app, window: window) }) { poster in
             try Self.deliver(action, poster: poster, target: .hid, windowId: nil)
         }
         return ActionOutcome(mode: .foreground, durationMs: elapsed())
+    }
+
+    /// The most the windows of an app brought to the front are waited for.
+    static let inFrontCeilingMs = 1500
+
+    /// Waits (bounded) until an app brought to the front has taken it in: the window server names it front at once, but
+    /// the app orders its windows forward only once it has handled the activation, and a press that comes first lands on
+    /// the window that was there (or is taken as the click that activates the app). So the app must report itself active
+    /// and own the top window at every point, and the window's repaint in its active look must have gone quiet.
+    static func awaitInFront(pid: pid_t, window: CGWindowID?, at points: [ScreenPoint]) async {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(inFrontCeilingMs) * 1_000_000
+        // Judged as the last check before delivery judges it: the window at the point is the app's (or none is there).
+        func ready() -> Bool {
+            guard AX.boolValue(AX.attribute(AX.app(pid), kAXFrontmostAttribute)) == true else { return false }
+            return points.allSatisfy { p in Background.topWindow(at: CGPoint(x: p.x, y: p.y)).map { $0.pid == pid } ?? true }
+        }
+        var waited = false
+        while !ready(), DispatchTime.now().uptimeNanoseconds < deadline, (try? OperationContext.checkLive()) != nil {
+            // An app slow to take the activation in (one the system let idle in the background) gets its window brought
+            // forward by the window server, as a click on it would.
+            if !waited, let window { Background.setFrontProcess(pid, window: window) }
+            waited = true
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        guard waited, let window else { return }
+        let quietEnd = DispatchTime.now().uptimeNanoseconds + UInt64(BackgroundFocus.repaintCeilingMs) * 1_000_000
+        while DispatchTime.now().uptimeNanoseconds < quietEnd, (try? OperationContext.checkLive()) != nil {
+            let probe = await EffectProbe.start(pid: pid, window: window, around: points)
+            let changed = await probe.observed(withinMs: BackgroundFocus.repaintQuietMs)
+            probe.cancel()
+            if !changed { break }
+        }
     }
 
     enum Route: Equatable { case background, frontmostHID, activate }
@@ -918,11 +1001,21 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             + "Bring \(app) to the front (activate), click the field, then type"
     }
 
+    /// The keyboard must be in `window`: the window the focused element sits in, found as a snapshot places it (Qt names
+    /// its main window as focused while a control of a dialog has the keyboard). An app-modal window elsewhere takes the
+    /// keys whatever has focus.
     static func requireFocus(in window: CGWindowID, app: AppRef) throws {
         let appEl = AX.app(app.pid)
         guard let el = AX.element(appEl, kAXFocusedUIElementAttribute) else { return }
-        let focusWindow = AX.element(el, kAXWindowAttribute).flatMap { AX.windowId($0) } ?? Background.focusedWindowId(pid: app.pid)
-        if let focusWindow, focusWindow != window {
+        let windows = AX.elements(appEl, kAXWindowsAttribute)
+        if let modal = Background.modalWindow(windows), let id = AX.windowId(modal), id != window, Background.sheet(of: window, pid: app.pid)?.id != id {
+            throw DesktopError.destinationChanged("\(AX.string(modal, kAXTitleAttribute).map { "the window \"\($0)\"" } ?? "a modal window") of \(app.name) takes the keys")
+        }
+        let holding = Background.windowsHolding(el, among: windows)
+        if holding.isEmpty, let focusWindow = Background.focusedWindowId(pid: app.pid), focusWindow != window {
+            throw DesktopError.destinationChanged("keyboard focus is in another window of \(app.name)")
+        }
+        if !holding.isEmpty, !holding.contains(window) {
             throw DesktopError.destinationChanged("keyboard focus is in another window of \(app.name)")
         }
     }
@@ -1111,6 +1204,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         let appEl = AX.app(pid)
         let intended = AX.element(appEl, kAXFocusedWindowAttribute)
         try await Apps.activate(pid)
+        try await Spaces.follow(pid: pid, window: intended.flatMap { AX.windowId($0) }, name: NSRunningApplication(processIdentifier: pid)?.localizedName ?? "the app")
         guard let intended, let id = AX.windowId(intended) else { return }
         if let now = AX.element(appEl, kAXFocusedWindowAttribute), AX.windowId(now) == id { return }
         AX.perform(intended, kAXRaiseAction)
@@ -1256,7 +1350,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
 
     public func textStyle(_ app: AppRef, element h: ElementHandle?, text: String) async throws -> TextStyle {
         try ensureAccessibility()
-        let (el, _, range) = try textRange(h, app: app, text: text)
+        let (el, ns, range) = try textRange(h, app: app, text: text)
         var cf = CFRange(location: range.location, length: range.length)
         guard let axRange = AXValueCreate(.cfRange, &cf) else { throw DesktopError.failed("could not build the range") }
         var out: CFTypeRef?
@@ -1266,6 +1360,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         }
         var style = TextStyle(bold: true, italic: true, underline: true, strikethrough: true)
         var runs = 0
+        var alignmentRuns = 0
         let string = attributed.string as NSString
         attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, r, _ in
             if string.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
@@ -1280,8 +1375,9 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             style.underline = style.underline && flag("AXUnderline")
             style.strikethrough = style.strikethrough && flag("AXStrikethrough")
             // AppKit reports the paragraph alignment with the classic constants, whatever the processor.
-            let alignment = ((attrs[NSAttributedString.Key("AXATextAlignmentValue")] ?? attrs[NSAttributedString.Key("AXTextAlignment")]) as? NSNumber)
-                .flatMap { [0: TextStyle.Alignment.left, 1: .right, 2: .center, 3: .justified][$0.intValue] }
+            let reported = (attrs[NSAttributedString.Key("AXATextAlignmentValue")] ?? attrs[NSAttributedString.Key("AXTextAlignment")]) as? NSNumber
+            if reported != nil { alignmentRuns += 1 }
+            let alignment = reported.flatMap { [0: TextStyle.Alignment.left, 1: .right, 2: .center, 3: .justified][$0.intValue] }
             if runs == 0 {
                 style.fontName = name
                 style.size = size
@@ -1294,7 +1390,67 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             }
             runs += 1
         }
-        return runs == 0 ? TextStyle() : style
+        guard runs > 0 else { return TextStyle() }
+        // An app that reports no alignment (Pages) still tells where it draws each line.
+        if alignmentRuns == 0 {
+            switch Self.layoutAlignment(el, text: ns, range: range) {
+            case .aligned(let a): style.alignment = a
+            case .mixed: style.alignment = nil
+            case .unknown: style.alignmentUnreported = true
+            }
+        }
+        return style
+    }
+
+    enum LayoutReading { case aligned(TextStyle.Alignment), mixed, unknown }
+
+    /// The alignment the paragraphs holding `range` show by where their lines are drawn in the element's frame, each
+    /// paragraph read on its own (see `TextLayout`): `mixed` when they show different ones.
+    static func layoutAlignment(_ el: AXUIElement, text: NSString, range: NSRange) -> LayoutReading {
+        guard let column = AX.frame(el), text.length > 0, NSMaxRange(range) <= text.length else { return .unknown }
+        func parameter(_ name: String, _ value: CFTypeRef) -> CFTypeRef? {
+            var out: CFTypeRef?
+            return AXUIElementCopyParameterizedAttributeValue(el, name as CFString, value, &out) == .success ? out : nil
+        }
+        func bounds(_ r: NSRange) -> ScreenRect? {
+            var cf = CFRange(location: r.location, length: r.length)
+            guard let v = AXValueCreate(.cfRange, &cf), let out = parameter("AXBoundsForRange", v) else { return nil }
+            var rect = CGRect.zero
+            guard CFGetTypeID(out) == AXValueGetTypeID(), AXValueGetValue(out as! AXValue, .cgRect, &rect) else { return nil }
+            return ScreenRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
+        }
+        func line(of index: Int) -> Int? { (parameter("AXLineForIndex", NSNumber(value: index)) as? NSNumber)?.intValue }
+        func lineRange(_ n: Int) -> NSRange? {
+            guard let out = parameter("AXRangeForLine", NSNumber(value: n)), CFGetTypeID(out) == AXValueGetTypeID() else { return nil }
+            var cf = CFRange()
+            guard AXValueGetValue(out as! AXValue, .cfRange, &cf) else { return nil }
+            return NSRange(location: cf.location, length: cf.length)
+        }
+        var found: TextStyle.Alignment?
+        var mixed = false
+        var paragraph = text.paragraphRange(for: NSRange(location: range.location, length: 0))
+        for _ in 0..<16 {
+            guard let first = line(of: paragraph.location), let last = line(of: max(paragraph.location, NSMaxRange(paragraph) - 1)),
+                  last >= first, last - first < 64 else { return .unknown }
+            var rects: [ScreenRect] = []
+            for n in first...last {
+                guard let r = lineRange(n) else { return .unknown }
+                let part = NSIntersectionRange(r, paragraph)
+                // Trailing spaces and the line break take no visible room; leading ones are part of where the text sits.
+                var length = part.length
+                while length > 0, let c = Unicode.Scalar(text.character(at: part.location + length - 1)), CharacterSet.whitespacesAndNewlines.contains(c) { length -= 1 }
+                guard length > 0 else { continue }
+                guard let b = bounds(NSRange(location: part.location, length: length)) else { return .unknown }
+                rects.append(b)
+            }
+            guard let a = TextLayout.alignment(lines: rects, column: column) else { return .unknown }
+            if let found, found != a { mixed = true }
+            found = found ?? a
+            let next = NSMaxRange(paragraph)
+            guard next < NSMaxRange(range) else { break }
+            paragraph = text.paragraphRange(for: NSRange(location: next, length: 0))
+        }
+        return mixed ? .mixed : found.map { .aligned($0) } ?? .unknown
     }
 
     private func focusedSecureField(_ app: AppRef) -> Bool? {

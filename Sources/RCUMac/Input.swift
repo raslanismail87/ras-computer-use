@@ -172,6 +172,18 @@ final class EventPoster: @unchecked Sendable {
         sink(e, target)
     }
 
+    /// An event that changes nothing: the modifier keys as they are. An app handles it as it handles any event, and
+    /// does at its end what it does at the end of every event (see `MacDesktop.endEvent`). `physical` adds the keys
+    /// the person is holding, for an app that is in front and sees the real keyboard: the event must not read there
+    /// as their release.
+    func idle(target: Target, physical: Bool = false) throws {
+        try checkpoint()
+        guard let e = CGEvent(source: source) else { return }
+        e.type = .flagsChanged
+        e.flags = KeyMap.flags(heldModifiers).union(physical ? Self.physicalModifiers() : [])
+        sink(e, target)
+    }
+
     /// Modifier keys the person is holding on the real keyboard. An app asks the system for them while it handles a
     /// click or a drag, whatever the event itself carries: a canvas takes a drag with Shift down as "resize the brush"
     /// and one with Command down as "pick a colour", so a capital letter typed elsewhere would change what a stroke does.

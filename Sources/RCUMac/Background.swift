@@ -22,11 +22,12 @@ enum Background {
     private typealias SetFrontProcessFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, CGWindowID, UInt32) -> CGError
     private static let setFront: SetFrontProcessFn? = dlsym(skyLight, "_SLPSSetFrontProcessWithOptions").map { unsafeBitCast($0, to: SetFrontProcessFn.self) }
 
-    /// Asks the window server to make the app the front process, as a click on one of its windows would.
-    static func setFrontProcess(_ pid: pid_t) {
+    /// Asks the window server to make the app the front process, as a click on one of its windows would (on `window`,
+    /// when it is given: that window comes forward with it).
+    static func setFrontProcess(_ pid: pid_t, window: CGWindowID = 0) {
         guard let setFront, var p = psn(pid) else { return }
         // kCPSUserGenerated: the request counts as the person's, which cooperative activation does not decline.
-        _ = setFront(&p, 0, 0x200)
+        _ = setFront(&p, window, 0x200)
     }
 
     private typealias GetFrontProcessFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>) -> CGError
@@ -188,27 +189,55 @@ enum Background {
 
     /// The window keyboard focus is in: a dialog holding the focused element (Qt reports its main window as focused
     /// while a dialog's control has focus), else the app's focused window (an open panel, which leaves the focused
-    /// element in the main window behind it).
+    /// element in the main window behind it). An app that names no focused window has the keyboard in the window of
+    /// its focused element (Finder names none while a file's name is being edited in a list).
     static func keyboardWindow(_ app: AXUIElement, among windows: [AXUIElement]) -> AXUIElement? {
         // An app-modal window (a save panel, an alert) takes every key while it is open, whatever the app names as
         // focused: Qt keeps reporting its document window and a control in it while a native panel runs, and keys sent
         // there would be commands to the document.
-        if let modal = windows.first(where: { w in
-            AX.boolValue(AX.attribute(w, kAXModalAttribute)) == true && AX.windowId(w).flatMap { window($0)?.onScreen } == true
-        }) { return modal }
+        if let modal = modalWindow(windows) { return modal }
         if let el = AX.element(app, kAXFocusedUIElementAttribute) {
-            // Qt gives its controls no window attribute: the first window among the parents is theirs.
-            var window = AX.element(el, kAXWindowAttribute)
-            var node: AXUIElement? = el
-            for _ in 0..<40 where window == nil {
-                guard let current = node else { break }
-                if windows.contains(where: { CFEqual($0, current) }) { window = current }
-                node = AX.element(current, kAXParentAttribute)
-            }
-            if let w = window, let listed = windows.first(where: { CFEqual($0, w) }),
-               ["AXDialog", "AXSystemDialog"].contains(AX.string(listed, kAXSubroleAttribute) ?? "") { return listed }
+            let listed = elementWindow(el, among: windows)
+            if let listed, ["AXDialog", "AXSystemDialog"].contains(AX.string(listed, kAXSubroleAttribute) ?? "") { return listed }
+            return AX.element(app, kAXFocusedWindowAttribute) ?? listed
         }
         return AX.element(app, kAXFocusedWindowAttribute)
+    }
+
+    /// The listed window an element sits in. Qt gives its controls no window attribute: the first window among the
+    /// parents is theirs.
+    static func elementWindow(_ el: AXUIElement, among windows: [AXUIElement]) -> AXUIElement? {
+        var window = AX.element(el, kAXWindowAttribute)
+        var node: AXUIElement? = el
+        for _ in 0..<40 where window == nil {
+            guard let current = node else { break }
+            if windows.contains(where: { CFEqual($0, current) }) { window = current }
+            node = AX.element(current, kAXParentAttribute)
+        }
+        return window.flatMap { w in windows.first { CFEqual($0, w) } }
+    }
+
+    /// The windows an element sits in, innermost first: a sheet it is in (whatever window its controls name: Qt names
+    /// the main window for the controls of a dialog it shows as a sheet), then the listed window.
+    static func windowsHolding(_ el: AXUIElement, among windows: [AXUIElement]) -> [CGWindowID] {
+        var ids: [CGWindowID] = []
+        var node: AXUIElement? = el
+        for _ in 0..<40 {
+            guard let current = node else { break }
+            if windows.contains(where: { CFEqual($0, current) }) {
+                if let id = AX.windowId(current) { ids.append(id) }
+                return ids
+            }
+            if AX.string(current, kAXRoleAttribute) == "AXSheet", let id = AX.windowId(current) { ids.append(id) }
+            node = AX.element(current, kAXParentAttribute)
+        }
+        if let w = AX.element(el, kAXWindowAttribute), let id = AX.windowId(w), !ids.contains(id) { ids.append(id) }
+        return ids
+    }
+
+    /// The app-modal window on screen (a save panel, an alert), which takes every key while it is open.
+    static func modalWindow(_ windows: [AXUIElement]) -> AXUIElement? {
+        windows.first { w in AX.boolValue(AX.attribute(w, kAXModalAttribute)) == true && AX.windowId(w).flatMap { window($0)?.onScreen } == true }
     }
 
     /// The sheet a window shows (a dialog attached to it, which accessibility lists inside the window while the window

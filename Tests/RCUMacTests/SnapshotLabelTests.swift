@@ -19,6 +19,23 @@ import Testing
     #expect(elements[4].rowLabel == nil)
 }
 
+@Test func aTextInAnotherListLabelsNoRowBesideIt() {
+    var elements = [
+        UIElement(ref: "e1", role: "AXOutline", frame: ScreenRect(x: 400, y: 80, width: 200, height: 400), windowRef: "w1"),
+        UIElement(ref: "e2", role: "AXRow", frame: ScreenRect(x: 400, y: 140, width: 200, height: 22), parentRef: "e1", windowRef: "w1"),
+        UIElement(ref: "e3", role: "AXStaticText", value: "Shared", frame: ScreenRect(x: 430, y: 143, width: 60, height: 16), parentRef: "e2", windowRef: "w1"),
+        UIElement(ref: "e4", role: "AXOutline", frame: ScreenRect(x: 620, y: 80, width: 600, height: 400), windowRef: "w1"),
+        UIElement(ref: "e5", role: "AXRow", frame: ScreenRect(x: 620, y: 140, width: 600, height: 22), parentRef: "e4", windowRef: "w1"),
+        UIElement(ref: "e6", role: "AXTextField", value: "draft.txt", frame: ScreenRect(x: 650, y: 141, width: 80, height: 20), actions: ["AXConfirm"],
+                  parentRef: "e5", windowRef: "w1"),
+        UIElement(ref: "e7", role: "AXStaticText", value: "Size:", frame: ScreenRect(x: 760, y: 143, width: 30, height: 16), parentRef: "e5", windowRef: "w1"),
+        UIElement(ref: "e8", role: "AXButton", frame: ScreenRect(x: 800, y: 141, width: 40, height: 20), actions: ["AXPress"], parentRef: "e5", windowRef: "w1"),
+    ]
+    AXSnapshotter.assignRowLabels(&elements)
+    #expect(elements[4].rowLabel == nil && elements[5].rowLabel == nil, "the sidebar's row names nothing in the file list")
+    #expect(elements[7].rowLabel == "Size:", "a text still labels the control beside it in its own row")
+}
+
 @Test func rowLabelNamesOnlyTheControlRightOfIt() {
     var elements = [
         UIElement(ref: "e1", role: "AXStaticText", value: "Breite:", frame: ScreenRect(x: 761, y: 382, width: 39, height: 25), windowRef: "w1"),

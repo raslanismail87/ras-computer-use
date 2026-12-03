@@ -6,6 +6,9 @@ import RCUModels
 import RCUServer
 
 enum EngineFactory {
+    /// What callers of this process were shown: kept across engines (see `TaskEngine.init`).
+    static let shown = TaskEngine.ShownStates()
+
     static func make() -> TaskEngine {
         let client = Models.warmClient()
         let judge = client.map { DecisionJudge(client: $0) }
@@ -13,7 +16,7 @@ enum EngineFactory {
         return TaskEngine(desktop: desktop, planner: client.map { ModelPlanner(client: $0) },
                           grounder: judge.map { MarkGrounder(desktop: desktop, judge: $0, sessionId: session) },
                           checker: judge.map { DecisionScreenChecker(desktop: desktop, judge: $0, sessionId: session) },
-                          memory: SkillMemory(directory: SkillMemory.defaultDirectory), sessionId: session)
+                          memory: SkillMemory(directory: SkillMemory.defaultDirectory), sessionId: session, shown: shown)
     }
 }
 
@@ -76,6 +79,7 @@ struct Act: AsyncParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Run a program written in the plan language (no planning).")
     @Option(help: "Program text (plan language); use \\n between lines.") var program: String?
     @Option(help: "Read the program from a file.") var file: String?
+    @Option(help: "What to print of the app after the run: none, changes or full (one command has no earlier observation to compare with, so changes prints all of it).") var observe = AfterObservation.none.rawValue
     @OptionGroup var options: RunOptions
 
     func run() async throws {
@@ -86,7 +90,8 @@ struct Act: AsyncParsableCommand {
         do {
             call = try GoalArguments.act(program: text, app: options.app, timeBudgetMs: options.budgetMs,
                                          maxSteps: options.maxSteps ?? GoalArguments.defaultActSteps, allow: try parseAllow(options.allow),
-                                         delivery: options.delivery, inputs: try options.inputValues())
+                                         delivery: options.delivery, inputs: try options.inputValues(),
+                                         after: try GoalArguments.after(["observe": .string(observe)]))
         } catch let problem as GoalArguments.Problem {
             throw ValidationError(problem.description)
         }

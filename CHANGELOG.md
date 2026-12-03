@@ -4,6 +4,30 @@
 
 ### Added
 
+- The host drives the app without looking between calls. An `act` result now says what changed in the app since the
+  caller last saw it: `~` an element that reads differently (with what it showed before), `+` a new one, `-` one that
+  is gone; a new window or dialog is shown whole. `observe: "full"` returns the whole observation, `"none"` nothing.
+  Measured with a model driving four tasks (a formatted document saved as RTF, a Finder reorganisation, an image
+  rotated and exported, a spreadsheet filled and exported), see "Host-driven tasks" in docs/benchmark.md.
+- Refs keep naming the same element and window for the life of the server, instead of being renumbered by every
+  `look`. A caller's refs are bound to what the caller was last shown: a ref whose element is gone, or is no longer
+  that element, fails its step instead of acting on whatever carries the number. A program that names a ref before
+  the server has shown the app is refused, and the refusal shows the app.
+- A step may be written without its number (`click e5`).
+- `scripts/host-bench`: a model drives tasks in apps of different toolkits (Qt, Electron, Java Swing, a custom GPU
+  interface, Apple's document canvas, WebKit and Chromium pages) through one `rcu mcp` server, and scripts check on
+  disk what each task produced. It backs up and restores the apps' settings it touches. See "Across toolkits" in
+  docs/benchmark.md.
+- An `act` result says why a step failed once, on its status line; the step's own line no longer repeats it.
+- A `menu` step whose path names no command fails with the commands it most likely meant (those that share words
+  with it, with their shortcuts), or with what the named menu holds: the next call can name one without reading the
+  menus first.
+- `look` takes `find: "text"`: only the lines that show the text (a label, a value, a role), each under the lines that
+  say where it is, and the menu commands that show it. A control in a crowded window, which the size limit would
+  cut, is found by what it is called, without a model call.
+- `look` lists the window in use, dialogs and panels with their controls and the app's other documents by their
+  titles; `all_windows: true` (`rcu look --all-windows`) lists every window's controls. A first look at an app with
+  several documents open is a fraction of what it was.
 - `rcu-bench`, a pointer benchmark with seeded, graded tasks: trace an outline, drag a handle onto a ring, click a
   moving dot. Its own window scores what it received. `oracle` mode sends `act` programs written from the task's
   geometry to one `rcu mcp` server, as a host does (input delivery and latency); `do` mode gives `rcu do` the goal
@@ -29,6 +53,27 @@
 
 ### Changed
 
+- The tool descriptions, the server instructions and the plugin's skill lead with `look` and `act`: the host model
+  plans better than the server's small planner, sees every result and knows what the user wants. `do`, `ask`,
+  `look` with `query`, and `mark` / `check` in programs say that they need a model key; `look` and `act` need none.
+- An `act` result says each thing once (status with its meaning, the steps, the time, the changes) and attaches a
+  picture only when asked with `image: true`; it used to attach one to every run that stopped short.
+- The change report reads like a diff of the observation: what is new is written as `look` writes it (a table's new
+  rows as rows) under the lines that say where it is, the focused window comes first and another window's changes
+  follow its header, controls that all became enabled or disabled are one line, and a window of which too much
+  changed is shown as it is now instead of the whole app. Windows the caller was not shown with their elements are
+  compared by their titles only.
+- Observations no longer list the icon beside a row's text or the arrow and page parts of a scroll bar, and a text
+  labels a control beside it only within the same row or list (a file list's rows were named after the sidebar
+  entries left of them).
+- A key that follows input which may move the keyboard (a shortcut, Return, Escape, a click) waits until the app has
+  shown its reaction to that input, so programs need no `wait` lines between a shortcut and the keys for what it
+  opens.
+- An expectation that names an element by role or label is looked for in the window in use, its dialogs and panels.
+  A table of the same name in another open document no longer satisfies `exists`; an element or window named by its
+  ref is still found wherever it is.
+- The app is read for a result only after it was handed back (told it is inactive again) and has taken that in, so a
+  result and the next `look` show the same title bar.
 - The window acted on last keeps its low-resolution capture stream for 20 s after its last input
   (`RCU_CAPTURE_WARM_MS`), instead of 2.5 s. A host that thinks between calls no longer waits about 150 ms or more
   for a new stream before each input: with 4 s between calls, a click reached the app in 24–46 ms instead of
@@ -71,6 +116,133 @@
 
 ### Fixed
 
+- Bringing an app forward did not take the person to the Space its window is on: an app activated by a program keeps
+  its window on a Space nobody sees (also when it is already the front app), so `activate` reported ok and the next
+  click failed with "not on screen". When the window input needs, or every window of the app, is on another Space,
+  the app is now chosen in the Dock as a person chooses it, which switches to that Space, and the window is waited
+  for (bounded). The end of a call goes back the same way to the Space of the person's own app. Where Mission
+  Control's setting to switch to a Space with the app's windows is off, the step says so.
+- Keys sent to a background app that reads the modifier keys from every event it gets (Blender) arrived as Command
+  shortcuts: the window is made key by a click with Command held, and such an app kept Command as held afterwards,
+  so an N opened its New File menu and typed letters became Cmd+A. The modifier keys are now stated again right
+  behind that click. Found with the cross-toolkit benchmark (scripts/host-bench).
+- A press or click on a checkable button of a Qt app (a toolbox tool, a check box) only toggled how it looks: Qt's
+  accessibility press of such a button is its toggle action, which runs nothing a click runs. It is now clicked as a
+  person clicks it, in the background too, on its box when it is stretched across a row (at the right end for a
+  label in a right-to-left script). Tabs, which Qt also reports as radio buttons, and the controls of a file panel
+  keep their accessibility press. A `click` with `foreground`
+  is a pointer click on every control, and an accessibility press that stands in for a background click now waits for
+  the input before it to be handled.
+- `-> changed` often could not watch the app ("no pixel watch could be started"): the watch was started on the app's
+  smallest window at the point, also on one it no longer shows (a closed dialog), whose stream never delivers a frame.
+  It now watches the window the step acts in, only windows on screen, on a finer grid (one digit changed in a large
+  window counts). An app without a window gets the whole timeout for the window its input opens, and a failure says
+  why the pixels were not watched.
+- `set`, `type` and `paste` on a field in a Qt dialog shown as a sheet were refused ("keyboard focus is in another
+  window"): Qt names the main window for the dialog's controls. The check now places the focused element by the sheet
+  and window it sits in, and refuses keys an app-modal window elsewhere would take.
+- A menu command of a Qt app could be pressed on a menu item the app had replaced (Qt builds its menus anew when a
+  document opens): the press was taken and did nothing. A cached item that no longer hangs in the menu bar is read
+  again before it is pressed.
+- `-> exists @AXWindow` and `@AXDialog` never matched a window: windows were looked for among elements only, and a
+  button named like the window could pass for it. Window kinds (`@AXWindow"Title"`, `@AXDialog`, `@AXSheet`,
+  `@AXWindow/Dialog`) now name windows, a kind alone the window in front; `exists @AXWindow` and `gone @AXWindow`
+  without a title are refused, since every open window would match.
+- A foreground click on an app that another app covered was refused ("a window of … is in front"): the window server
+  names an app front before the app has ordered its windows forward. Real pointer input now waits (bounded) until the
+  app reports itself active, owns the top window at the target and has repainted (not when it was in front already),
+  and asks the window server for the window itself.
+- An app that draws its own interface (Blender exposes only its title bar) was reported as showing "no change" after
+  every step. Such a window is flagged in `look` as a canvas drawn by the app, and a result says that its content was
+  not compared ("no change in what the app exposes to accessibility") instead of claiming that nothing changed. An
+  explicit `key cmd+a` before typing is no longer refused there, as typing was not.
+- A style check for an alignment the app does not report (Pages) failed although the text was aligned. The alignment
+  is now read from where the app draws the paragraph's lines in its column when that settles it (equal room on both
+  sides, a common edge, lines flush on both sides); when it does not, the check says the alignment cannot be read and
+  the run ends unverified instead of failed. Any outcome that could not be read now ends that way.
+
+- A save that followed text typed through accessibility (or any other change made that way) could hang the app for
+  good. AppKit takes a change into the document at the end of an event; an accessibility action runs outside any
+  event, so the edit waited for the app's next one, which was the Cmd+S itself, and the save then waited on the main
+  thread for bookkeeping that needs the main thread. "New document, type, Cmd+S" hung TextEdit in 17 of 56 runs; a
+  pause before the save made it rarer, not impossible (3 of 100 runs with 250 ms). After an accessibility action the
+  app is now sent an event that changes nothing, so it takes the edit in at once, and a command on the document (the
+  application's menu and the File menu, in any language, and shortcuts no menu lists) follows the step before it no
+  sooner than 250 ms. 130 runs of that sequence have not hung since.
+- A number typed with Return or Tab into a field that did not have the keyboard (`type T "5\n"` on a count in an
+  inspector) was written into the field and never applied, the key went to the document behind it, and the step
+  reported success. The field takes the keyboard first, and the step fails when it does not.
+- A step or check that names a table, outline or list by its ref failed once the collection's name or size had
+  changed (a table whose name counts its rows and columns, resized by the run itself). Under its ref it stays that
+  collection; rows and cells, whose views an app reuses, are still told apart by what they show.
+- Typing a file's new name in Finder brought Finder to the front for a moment: Finder names no focused window while a
+  name is being edited, so the keys had no background window to go to. The window that holds the focused field takes
+  them, in the background.
+- A save panel that asked whether to replace an existing file was left open: the run went on to wait for a file
+  that never came and timed out, with or without `allow`. The question is now answered where it comes up: a call
+  that allows `overwrite` (or a file the same run wrote) replaces the file, and any other stops with
+  `needs_confirmation`.
+- `-> changed` failed with "the UI settled with no visible change" when the step opened a new window or changed
+  the window's size (a rotated picture): only the pixels of the frame the window had were watched. A window or
+  sheet that came or went, and a window that was resized, now count.
+- `-> changed` without a target failed although the step had worked when the watched pixels did not show it (a
+  window that another app covers, a picture that was rotated). It asks for a reaction and proves no outcome, so
+  what the app itself reports as changed content now counts too; `changed T` still asks for the pixels of T.
+- A change report could tell what a cut snapshot does not show. Read after an app that did not finish answering, it
+  listed what was not read as gone and windows as closed; against a first snapshot that was cut it called everything
+  else new. Nothing is reported gone or closed from a cut read now, and the whole observation is shown instead of
+  changes against a cut one.
+- A change report missed a text that was cleared (it has no line of its own any more), a text inside a table cell
+  that changed, and told an existing row with a rebuilt cell as a new row. It also reported elements gone that no
+  observation had ever listed (the rows of a file panel's hidden file list), and called a new control the
+  replacement of a gone one while others of the same name were still there.
+- A ref no observation had shown the caller was taken on trust: after a server restart, or after a `look` with
+  `find` or one cut to its size limit, an old ref named whatever carried that number now. Such a ref is refused, and
+  the refusal shows the app.
+- After `look` with `focused_only`, the next `act` reported every other window of the app as newly opened. The app
+  is read again the way the caller's last observation was read.
+- The state after a run was read before the person's own app was back in front: a panel that hides with its app
+  was reported and then gone. It is read afterwards.
+- An `act` result said "the program names no outcome (no `done:`)" of a program whose `done:` line was checked and
+  held but proves nothing (`changed`), and "the outcome was verified" of an answer read off the screen after the
+  program's own check had failed. Both now say what was checked. A run with `observe: "none"`, or one that ran out
+  of time, came back in the long form with a picture nobody asked for; every `act` result is the brief one.
+- A quote left open in a program written without step numbers took the steps after it for text, and a quote mark
+  in a trailing comment (`# the 15" option`) opened one. A line that reads as a step by itself starts a step, and a
+  comment opens nothing. A problem with a line names the line as the caller wrote it (a code fence or a quoted
+  line break used to shift the numbers).
+- `gone w2` failed as "could not be observed" when the app's tree was too large to read whole; a window named by
+  its ref is now looked up in the window list. An expectation of a step that acted in another document is looked
+  for there too. A path typed while the Go-to-folder field already has the keyboard is entered as written. A
+  Return typed after a number (`type e5 "640\n"`) counts as queued input for the step after it. A press written
+  after a file was opened through an open panel is carried out when its button is there (an import dialog).
+- What `look` records is kept when the server makes a new engine (once a model key is available), and it is
+  recorded in the form a run reads the app in, so the next report shows no spurious changes.
+- Text typed right after a command that opens its field (New Folder, Return on a file's name, a find bar) lost its
+  first letters to whatever had the keyboard before. Text without a target now waits, for at most 700 ms, until
+  a text input has the keyboard when the step before it was a command, Return or Escape.
+- `select` on a pop-up or slider failed with a note about accessibility; it now says to use `set`, which chooses
+  the item. A background drag whose expectation did not hold says that dropping one item onto another needs
+  `foreground: true`.
+- `type "5\n"` into a field that shows a number wrote the line break into the value instead of pressing Return. The
+  number replaces the old one and the keys written after it are sent as keys.
+- After `type "/path/file"` had opened a file through an open panel, a following press of the panel's Open button
+  failed with "no element matches". It is skipped like a following Return, and its expectation is still checked.
+
+- `exists @AXSheet` after a Save or Export command could never hold: the app lists a save panel as a sheet of the
+  document's window and as a window of its own, and the sheet counted as lying behind that window. Hosts then waited
+  out the timeout and went looking for the panel. The sheet is now the dialog it is, and what both listings hold is
+  listed once instead of twice.
+- A save or open panel is shown without its places and file list and says that a full path can be typed. A model
+  driving the baseline build spent up to 17 calls per save on the panel (the Go-to-folder shortcut in the background,
+  the column browser); typing the path and pressing the default button is one call.
+- A path typed while the Go-to-folder sheet was already open failed with "the Go-to-folder sheet did not open": the
+  sheet is filled instead of opened again, and a path aimed at its own field is entered as written.
+- `file "path" contains "text"` held for an older copy of the file, so an export stopped by a "replace?" dialog was
+  reported `succeeded`. The file must have been written by the call, as for `file "path"`, and a check that fails
+  on an older copy says so.
+- `exists`, `gone`, `contains` and `focused` take a window ref (`gone w2`); they used to reject the program.
+- `look` with `image: true` returns what it read when the app has no window to picture, instead of failing.
 - Signals and a closed stdin stop input cleanly before the process exits; a host that has gone away no longer stops
   the server.
 - Screen capture no longer stops working for every session at once. macOS's capture service takes all processes of

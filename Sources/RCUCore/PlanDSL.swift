@@ -485,6 +485,36 @@ public enum PlanDSL {
         s.components(separatedBy: s.contains("›") ? "›" : " > ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
+    /// A caller's program with every step numbered. A step may be written without its number (`click e5`); when one
+    /// is, all steps are numbered in the order written, whatever numbers some of them carry. A program that numbers
+    /// every step is returned as it is.
+    public static func numbered(_ text: String) -> String {
+        func isAct(_ word: Substring) -> Bool {
+            let w = word.lowercased()
+            return StepAction(rawValue: w) != nil || alias(w) != nil
+        }
+        /// The statement without its number when it is a numbered step, as it is when it is a step without one.
+        func step(_ statement: String) -> (body: String, bare: Bool)? {
+            let line = statement.trimmingCharacters(in: .whitespaces)
+            let words = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard let first = words.first else { return nil }
+            if isAct(first) { return (line, true) }
+            guard words.count == 2, Int(first.trimmingCharacters(in: CharacterSet(charactersIn: ".):"))) != nil,
+                  let act = words[1].split(maxSplits: 1, whereSeparator: \.isWhitespace).first, isAct(act) else { return nil }
+            return (String(words[1]), false)
+        }
+        let statements = statements(text)
+        let steps = statements.map { step($0.text) }
+        guard steps.contains(where: { $0?.bare == true }) else { return text }
+        var n = 0
+        return zip(statements, steps).map { statement, step -> String in
+            guard let step else { return statement.text }
+            n += 1
+            return "\(n) \(step.body)"
+        }.joined(separator: "\n")
+    }
+
+
     // MARK: Line breaks inside quotes
 
     /// A line break inside a quoted string (the model sometimes writes one instead of \n) continues the string, unless
@@ -494,14 +524,45 @@ public enum PlanDSL {
 
     /// The statements of a program as `parse` reads them, each with the number (from 1) of the line it starts on:
     /// fence lines are dropped and a line break inside a quoted text is joined into its statement.
+    ///
+    /// A program whose first step is written without a number is read as one written that way throughout: there a
+    /// line that reads as a step by itself (`key return`) starts one, as a numbered line does in a numbered program,
+    /// so a quote left open never takes the steps after it for text. A line of quoted text that merely begins with
+    /// an act's name ("click here to go on") reads as no step and stays text.
     public static func statements(_ text: String) -> [(line: Int, text: String)] {
         let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated()
             .filter { !$0.element.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
-        return joinedStatements(lines.map { String($0.element) }).map { (line: lines[$0.first].offset + 1, text: $0.text) }
+        let written = lines.map { String($0.element) }
+        return joinedStatements(written, bare: firstStepIsBare(written)).map { (line: lines[$0.first].offset + 1, text: $0.text) }
     }
 
-    /// `joinQuotedLineBreaks` with the index in `lines` of each statement's first line.
-    static func joinedStatements(_ lines: [String]) -> [(first: Int, text: String)] {
+    /// Whether a line starts with an act (`click e5`), as a step written without its number does.
+    public static func startsBareStep(_ line: String) -> Bool {
+        guard let first = line.split(maxSplits: 1, whereSeparator: \.isWhitespace).first else { return false }
+        let word = first.lowercased()
+        return StepAction(rawValue: word) != nil || alias(word) != nil
+    }
+
+    /// Whether a line is a whole step written without its number.
+    static func isBareStep(_ line: String) -> Bool {
+        startsBareStep(line) && (try? parse("1 " + line.trimmingCharacters(in: .whitespaces)))?.steps.count == 1
+    }
+
+    /// Whether the first step of a program carries no number.
+    static func firstStepIsBare(_ lines: [String]) -> Bool {
+        for line in lines {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty || t.hasPrefix("#") || t.hasPrefix("//") { continue }
+            if startsBareStep(t) { return true }
+            // Lines that are no step (a handler, `template:`, `param`) come before the first step in either form.
+            if t.first?.isNumber == true { return false }
+        }
+        return false
+    }
+
+    /// `joinQuotedLineBreaks` with the index in `lines` of each statement's first line. `bare`: see `statements`.
+    static func joinedStatements(_ lines: [String], bare: Bool = false) -> [(first: Int, text: String)] {
+        func startsStatement(_ line: String) -> Bool { Self.startsStatement(line) || (bare && isBareStep(line)) }
         var out: [(first: Int, text: String)] = []
         var open = false
         var rowsEnd = -1
@@ -559,7 +620,8 @@ public enum PlanDSL {
             guard let close else { return true }
             rest = line[line.index(after: close)...]
         }
-        var tokenizer = Tokenizer(String(rest))
+        // A quote mark in a trailing comment (`# the 15" option`) opens nothing.
+        var tokenizer = Tokenizer(withoutComment(String(rest)))
         _ = try? tokenizer.tokens()
         return tokenizer.unterminated
     }
@@ -584,22 +646,32 @@ public enum PlanDSL {
             tokens.removeFirst()
             return true
         }
-        /// The element a check reads. A window ref names none: such a check could never hold, and `gone` would hold at once.
+        /// The element a check reads. A window ref names none: a value or a style is read from an element.
         func element(_ t: Target, _ instead: String) throws -> Target {
             guard let ref = t.ref, ref.hasPrefix("w") else { return t }
             throw LineError("\(w0.lowercased()) takes an element, not the window \(ref): \(instead)")
         }
-        let byTitle = "a window is checked by its title (window \"title\", gone window \"title\")"
         let shown = "name the element that shows it (a table, a list, a text area)"
+        /// What a check of presence, content or focus reads: an element or a window. A point in a window is neither.
+        func subject(_ t: Target) throws -> Target {
+            // A kind of window alone names every open window of that kind, the one in use too: never the one a step opens.
+            if ["exists", "gone", "focused"].contains(w0.lowercased()), Resolver.namesWindowKind(t), t.label == nil, t.role?.contains("/") != true,
+               Resolver.windowKind(t) == "AXWindow" {
+                throw LineError("\(w0.lowercased()) @AXWindow names every open window, the one in use too: name the window by its title (\(w0.lowercased()) @AXWindow\"Resize\", window \"Resize\"), by its kind (\(w0.lowercased()) @AXDialog, \(w0.lowercased()) @AXSheet), or wait for changed")
+            }
+            guard let ref = t.ref, ref.hasPrefix("w"), t.relative != nil else { return t }
+            throw LineError("\(w0.lowercased()) takes an element or a window, not a point in the window \(ref)")
+        }
         let condition: Condition?
         switch w0.lowercased() {
         case "window":
             condition = .windowAppears(text(&tokens) ?? ".*")
         case "gone":
-            if isWindow(&tokens) { condition = .windowGone(text(&tokens) ?? ".*") } else { condition = .gone(try element(target(&tokens, required: true)!, byTitle)) }
+            // A window ref (`gone w2`) names that window, as an element ref names its element.
+            if isWindow(&tokens) { condition = .windowGone(text(&tokens) ?? ".*") } else { condition = .gone(try subject(target(&tokens, required: true)!)) }
         case "exists":
             // `exists window "X"` reads as the window check, like `gone window "X"`.
-            if isWindow(&tokens) { condition = .windowAppears(text(&tokens) ?? ".*") } else { condition = .exists(try element(target(&tokens, required: true)!, byTitle)) }
+            if isWindow(&tokens) { condition = .windowAppears(text(&tokens) ?? ".*") } else { condition = .exists(try subject(target(&tokens, required: true)!)) }
         case "value":
             var t = try element(target(&tokens, required: true)!, shown)
             var wanted = string(&tokens) ?? word(&tokens)
@@ -607,11 +679,12 @@ public enum PlanDSL {
             if wanted == nil, let label = t.label, t.role != nil { wanted = label; t.label = nil }
             condition = .valueEquals(t, wanted ?? "")
         case "contains", "shows":
-            let t = try element(target(&tokens, required: true)!, shown)
+            // A window shows a text when anything in it, or its title, does.
+            let t = try subject(target(&tokens, required: true)!)
             guard let text = string(&tokens), !text.isEmpty else { throw LineError("contains needs a quoted text") }
             condition = .contains(t, text)
         case "focused":
-            condition = .focused(try element(target(&tokens, required: true)!, "name the element that takes the focus"))
+            condition = .focused(try subject(target(&tokens, required: true)!))
         case "changed":
             // `changed window` is how `changed` without a target is written out.
             if isWindow(&tokens) { condition = .regionChanged(nil) } else { condition = .regionChanged(try target(&tokens, required: false)) }

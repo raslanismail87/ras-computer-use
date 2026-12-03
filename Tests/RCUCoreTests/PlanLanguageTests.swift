@@ -142,18 +142,31 @@ func parseIssue(_ text: String) -> String? {
             #expect(try PlanDSL.parse(PlanDSL.serialize(p)) == p)
         }
 
-        /// No check of an element can be read from a window ref: `gone w1` would hold at once, the others never.
+        /// A value or a style is read from an element, and a point in a window is neither an element nor a window.
         @Test(arguments: [
-            ("exists w1", "window \"title\""), ("gone w1", "gone window \"title\""), ("contains w1 \"Ada\"", "the element that shows it"),
-            ("value w1 \"Ada\"", "the element that shows it"), ("focused w2", "takes the focus"), ("style w1 \"Ada\" bold", "the element that shows it"),
-            ("exists w1@(0.5,0.5)", "window \"title\""), ("gone w12@(0.1, 0.2)", "not the window w12"),
+            ("value w1 \"Ada\"", "takes an element, not the window w1: name the element that shows it"),
+            ("style w1 \"Ada\" bold", "takes an element, not the window w1: name the element that shows it"),
+            ("exists w1@(0.5,0.5)", "takes an element or a window, not a point in the window w1"),
+            ("gone w12@(0.1, 0.2)", "takes an element or a window, not a point in the window w12"),
+            ("contains w1@(0.5,0.5) \"Ada\"", "not a point in the window w1"), ("focused w2@(0.5,0.5)", "not a point in the window w2"),
         ])
-        func aWindowRefIsNoElementToCheck(_ check: String, _ advice: String) throws {
+        func aWindowRefIsNoElementToRead(_ check: String, _ advice: String) throws {
             for text in ["1 key cmd+w -> \(check)", "1 press e1\ndone: \(check)", "1 press e1\non \(check) : press e2"] {
                 let issue = try #require(parseIssue(text), "\(text) was accepted")
-                #expect(issue.contains("takes an element, not the window w") && issue.contains(advice), "\(issue)")
+                #expect(issue.contains(advice), "\(issue)")
             }
-            #expect(parseIssue("1 key cmd+w -> " + check.replacingOccurrences(of: "w1", with: "e1").replacingOccurrences(of: "w2", with: "e2")) == nil)
+        }
+
+        /// A window keeps its ref for as long as it is open, so a check can name it as it names an element.
+        @Test func aWindowRefNamesAWindowToCheck() throws {
+            let p = try PlanDSL.parse("""
+                1 press e9 -> gone w2
+                2 key cmd+n -> exists w3
+                done: contains w1 "Ada" and focused w1
+                """)
+            #expect(p.steps.map(\.expect) == [.gone(Target(ref: "w2")), .exists(Target(ref: "w3"))])
+            #expect(p.doneWhen == .all([.contains(Target(ref: "w1"), "Ada"), .focused(Target(ref: "w1"))]))
+            #expect(try PlanDSL.parse(PlanDSL.serialize(p)) == p)
         }
 
         @Test func containsNamesATargetAndAText() throws {

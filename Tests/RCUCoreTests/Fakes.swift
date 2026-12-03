@@ -39,6 +39,7 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
     /// Called for every action; mutate the state to simulate the app.
     var react: (@Sendable (PrimitiveAction, inout State) -> UIEventKind?)?
     var failActions: Set<String> = []
+    var strictMenus = false
     /// Elements that never take keyboard focus (spreadsheet cells).
     var focusRefused: Set<String> = []
     /// The element the keyboard stays in although a focus write elsewhere is accepted (a field in a window that is not key).
@@ -63,7 +64,9 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
 
     func mutate(_ f: (inout State) -> Void) { lock.withLock { f(&_state) } }
 
-    func frontmostApp() async -> AppRef? { app }
+    /// Another app is in front: this one's windows may be covered.
+    var inBackground = false
+    func frontmostApp() async -> AppRef? { inBackground ? AppRef(name: "Other", bundleId: "com.example.other", pid: app.pid + 1) : app }
     /// The app is not running until it is launched; the launch takes `launchDelayMs`.
     var running = true
     var launchDelayMs = 0
@@ -101,13 +104,19 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
             snapshotOptions.append(options)
             var windows = _state.windows
             var elements = options.maxElements == 0 ? [] : _state.elements
+            if !options.allWindows {
+                windows = windows.filter(\.isFocused)
+                let listed = Set(windows.map(\.ref))
+                elements.removeAll { $0.windowRef.map { !listed.contains($0) } == true }
+            }
             if !options.walkAllWindows, !lazyWindows.isEmpty {
                 for i in windows.indices where lazyWindows.contains(windows[i].ref) { windows[i].walked = false }
                 elements.removeAll { $0.windowRef.map(lazyWindows.contains) == true }
             }
             let cut = inputSeen ? cutAfterInput : nil
             return Snapshot(id: counter, app: app, windows: windows, elements: elements,
-                            focusedRef: elements.first(where: \.focused)?.ref, truncated: cut != nil, unanswered: cut == .unanswered, durationMs: 0.1)
+                            focusedRef: elements.first(where: \.focused)?.ref, truncated: cut != nil && options.maxElements != 0,
+                            unanswered: cut == .unanswered, durationMs: 0.1)
         }
     }
 
@@ -150,6 +159,8 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
     }
     func watchStopped() { lock.withLock { watchesStopped += 1 } }
 
+    func focusedElement(_ app: AppRef) async -> UIElement? { lock.withLock { _state.elements.first(where: \.focused) } }
+
     /// Runs synchronously inside `perform`, before the simulated app reacts.
     var onPerform: (@Sendable (PrimitiveAction) -> Void)?
 
@@ -164,6 +175,9 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
             throw DesktopError.notDelivered("simulated: the field still reads as before")
         }
         onPerform?(action)
+        if strictMenus, case .menu(let path) = action, !state.menu.contains(where: { $0.path == path }) {
+            throw DesktopError.failed("menu command not found: \(path.joined(separator: " › "))")
+        }
         if case .menu(let path) = action, let i = state.menu.firstIndex(where: { $0.path == path }) {
             // Like the native layer: a command that is still disabled gets a short wait to become enabled.
             for _ in 0..<50 where !state.menu[i].enabled { try? await Task.sleep(nanoseconds: 30_000_000) }
@@ -351,4 +365,11 @@ func el(_ ref: String, _ role: String, _ title: String? = nil, value: String? = 
     UIElement(ref: ref, role: role, title: title, value: value, identifier: id,
               frame: frame ?? ScreenRect(x: 10, y: (Double(ref.dropFirst()) ?? 0) * 30, width: 80, height: 24),
               actions: actions.isEmpty && UIElement.interactiveRoles.contains(role) ? ["AXPress"] : actions, depth: 1, windowRef: window)
+}
+
+extension TaskEngine {
+    /// Records `snap` as a `look` does: with the refs its text shows.
+    func noteLooked(_ snap: Snapshot, options: SnapshotOptions = SnapshotOptions()) {
+        noteShown(snap, refs: ObservationRenderer(tokenBudget: 20_000).rendered(snap).refs, options: options)
+    }
 }

@@ -204,8 +204,45 @@ private final class GrowingFile: @unchecked Sendable {
         let mark = hub.events(d.app)
         d.emit(.valueChanged)
         let start = DispatchTime.now()
-        let o = await hub.wait(.regionChanged(nil), app: d.app, timeoutMs: 3000, regionWatch: UnchangingWatch(), settleMs: 150, since: mark)
+        let o = await hub.wait(.regionChanged(Target(ref: "e1")), app: d.app, timeoutMs: 3000, regionWatch: UnchangingWatch(), settleMs: 150, since: mark)
         #expect(!o.satisfied && o.detail?.contains("settled") == true, "\(o.detail ?? "")")
         #expect(elapsedMs(start) < 1000)
+    }
+
+    @Test func aChangeAnywhereIsWhatTheAppReportsOrThePixelsShow() async {
+        let d = FakeDesktop()
+        let hub = WaitHub(d)
+        await hub.listen(d.app)
+        let mark = hub.events(d.app)
+        d.emit(.valueChanged)
+        // `changed` without a target asks for a reaction: the app's own report of changed content is one, also where
+        // the watched pixels (a covered window's, which is not drawn anew) stay as they were.
+        let anywhere = await hub.wait(.regionChanged(nil), app: d.app, timeoutMs: 3000, regionWatch: UnchangingWatch(), settleMs: 150, since: mark)
+        #expect(anywhere.satisfied && !anywhere.unobserved, "\(anywhere.detail ?? "")")
+        // `changed T` asks for the pixels of T.
+        let ofOne = await hub.wait(.regionChanged(Target(ref: "e1")), app: d.app, timeoutMs: 3000, regionWatch: UnchangingWatch(), settleMs: 150, since: mark)
+        #expect(!ofOne.satisfied && ofOne.detail?.contains("settled") == true, "\(ofOne.detail ?? "")")
+        let silent = await hub.wait(.regionChanged(nil), app: d.app, timeoutMs: 300, regionWatch: UnchangingWatch(), settleMs: 150, since: hub.events(d.app))
+        #expect(!silent.satisfied, "an app that reported nothing changed nothing")
+    }
+
+    @Test func aWindowThatCameIsAChangeWhateverTheWatchedPixelsShow() async {
+        let d = FakeDesktop()
+        let hub = WaitHub(d)
+        await hub.listen(d.app)
+        let mark = hub.events(d.app)
+        after(30) { d.emit(.windowCreated) }
+        let anywhere = await hub.wait(.regionChanged(nil), app: d.app, timeoutMs: 3000, regionWatch: UnchangingWatch(), settleMs: 150, since: mark)
+        #expect(anywhere.satisfied, "\(anywhere.detail ?? "")")
+        let ofOneElement = await hub.wait(.regionChanged(Target(ref: "e1")), app: d.app, timeoutMs: 3000, regionWatch: UnchangingWatch(), settleMs: 150, since: mark)
+        #expect(!ofOneElement.satisfied, "a new window is no change of the element that was named")
+        let later = hub.events(d.app)
+        d.emit(.focusedWindowChanged)
+        let focusOnly = await hub.wait(.regionChanged(nil), app: d.app, timeoutMs: 3000, regionWatch: UnchangingWatch(), settleMs: 150, since: later)
+        #expect(!focusOnly.satisfied, "a change of the focused window follows from delivering the input")
+        let before = hub.events(d.app)
+        after(30) { d.emit(.windowResized) }
+        let resized = await hub.wait(.regionChanged(nil), app: d.app, timeoutMs: 3000, regionWatch: UnchangingWatch(), settleMs: 150, since: before)
+        #expect(resized.satisfied, "a window that changed its size shows something else than before")
     }
 }

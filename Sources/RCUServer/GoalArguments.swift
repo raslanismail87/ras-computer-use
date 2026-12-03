@@ -23,6 +23,16 @@ public enum GoalArguments {
         public var image: Bool
     }
 
+    /// What a tool call's result says of the app after the run (`observe`); a tool call reports the changes unless
+    /// told otherwise.
+    public static func after(_ a: [String: JSONValue]) throws -> AfterObservation {
+        guard let value = a["observe"] else { return .changes }
+        guard let name = value.string, let after = AfterObservation(rawValue: name) else {
+            throw Problem("`observe` must be one of \(AfterObservation.allCases.map(\.rawValue).joined(separator: ", ")) (got \(value.debugText))")
+        }
+        return after
+    }
+
     public static func allow(_ a: [String: JSONValue]) throws -> Set<RiskClass> {
         try Set((a["allow"]?.array ?? []).map { item in
             guard let s = item.string, let r = RiskClass(rawValue: s) else {
@@ -83,13 +93,15 @@ public enum GoalArguments {
         }
         return try act(program: text, app: a["app"]?.string, timeBudgetMs: a["time_budget_ms"]?.int ?? defaultBudgetMs,
                        maxSteps: a["max_steps"]?.int ?? defaultActSteps, allow: try allow(a), delivery: delivery(a),
-                       inputs: try inputs(a), image: a["image"]?.bool == true)
+                       inputs: try inputs(a), image: a["image"]?.bool == true, after: try after(a), refsNeedObservation: true)
     }
 
-    public static func act(program text: String, app: String?, timeBudgetMs: Int = defaultBudgetMs, maxSteps: Int = defaultActSteps,
+    public static func act(program written: String, app: String?, timeBudgetMs: Int = defaultBudgetMs, maxSteps: Int = defaultActSteps,
                            allow: Set<RiskClass> = [], delivery: DeliveryPreference = .backgroundFirst, inputs: [String: String] = [:],
-                           image: Bool = false) throws -> Act {
-        let lines = ProgramLines(text)
+                           image: Bool = false, after: AfterObservation = .none, refsNeedObservation: Bool = false) throws -> Act {
+        // The lines are judged as the caller wrote them, so that a problem names the caller's own line.
+        let lines = ProgramLines(written)
+        let text = PlanDSL.numbered(written)
         if let problem = lines.problem { throw Problem("the program does not parse: \(problem)") }
         // The parser checks every `{=…}` against the values it knows, so a number given as an input is declared to it.
         // The declarations come last: an input wins over the program's own `param` line.
@@ -110,7 +122,8 @@ public enum GoalArguments {
         // A program the caller wrote is carried out as written: the checks that guard against a planner's mistakes
         // (a key on a surface that takes no text, a field the goal does not name) do not second-guess it.
         let request = GoalRequest(app: app, goal: program.template ?? "act", timeBudgetMs: timeBudgetMs, maxSteps: maxSteps,
-                                  allow: allow, delivery: delivery, inputs: inputs, explicit: true)
+                                  allow: allow, delivery: delivery, inputs: inputs, explicit: true, after: after,
+                                  refsNeedObservation: refsNeedObservation)
         return Act(program: program, request: request, image: image)
     }
 
@@ -136,7 +149,7 @@ struct ProgramLines: Equatable {
             let line = statement.trimmingCharacters(in: .whitespaces)
             let lower = line.prefix(9).lowercased()
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
-            if line.first?.isNumber == true {
+            if line.first?.isNumber == true || PlanDSL.startsBareStep(line) {
                 steps += 1
             } else if lower.hasPrefix("on ") {
                 handlers += 1
@@ -156,7 +169,7 @@ struct ProgramLines: Equatable {
         if !stray.isEmpty {
             let named = stray.prefix(5).map(String.init).joined(separator: ", ") + (stray.count > 5 ? " and \(stray.count - 5) more" : "")
             return "line\(stray.count == 1 ? "" : "s") \(named): not a step, a handler, `done:`, `param`, `template:` or a # comment "
-                + "(a step starts with its number; an expectation follows its step on the same line after `->`)"
+                + "(a step starts with its act, or with a number before it; an expectation follows its step on the same line after `->`)"
         }
         if outcomes > 1 { return "\(outcomes) `done:` lines; write one and join its checks with `and`" }
         return nil

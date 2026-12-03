@@ -159,16 +159,17 @@ public enum ToolCatalog {
         ToolDefinition(
             name: "do", title: "Do a task in a Mac app",
             description: """
-            Carry out a whole task in a macOS app and verify it, in ONE call: planning, clicking, typing, menus, dialogs, \
-            waiting and checking all happen inside. Put the entire task in `goal` (e.g. "Create a new document, type the \
-            title, make it bold and save it as RTF to ~/Desktop/a.rtf") instead of single clicks. Pass bulk data (table \
-            rows, long text) in `inputs` and name it in the goal as {name}. Works in the background where possible. \
-            Repeated tasks replay from memory without model calls. When you already know the exact steps, or supply a \
-            drawing or a table yourself, use `act` instead. Returns status, the steps taken and \
-            timing: `succeeded` means the outcome was verified (`verification: answer_shown` for a question: the answer is what the \
-            app shows, read from the screen and not checked); `needs_help` with `verification: unverified` means the steps \
-            ran but nothing proved the outcome; `needs_confirmation` means an irreversible step (delete, overwrite, send, buy) \
-            needs the user's approval via `allow`. A call still working after about 55 s returns a job id for `job`.
+            Hand a whole task to the server's own small planning model: it observes, plans, acts and checks inside ONE \
+            call (it needs a model key; `rcu doctor` says whether one is set). You plan better than it does and you \
+            know what the user wants: prefer `look` and `act`, and keep `do` for a short, self-contained routine task \
+            whose steps you do not care about. Put the entire task in `goal` with every value it needs; pass bulk data \
+            (table rows, long text) in `inputs` and name it in the goal as {name}. Repeated tasks with the same wording \
+            replay from memory without model calls. Returns status, the steps taken and timing: `succeeded` means the \
+            checks its plan wrote held (`verification: answer_shown` for a question: the answer is what the app shows, \
+            read from the screen and not checked), not that you have seen the result: confirm what matters with `look`. \
+            `needs_help` with `verification: unverified` means the steps ran but nothing proved the outcome; \
+            `needs_confirmation` means an irreversible step (delete, overwrite, send, buy) needs the user's approval \
+            via `allow`. A call still working after about 55 s returns a job id for `job`.
             """,
             inputSchema: [
                 "type": "object",
@@ -190,10 +191,17 @@ public enum ToolCatalog {
         ToolDefinition(
             name: "look", title: "Look at a Mac app",
             description: """
-            Read a macOS app's current state as compact text (windows, controls with labels and values, optionally its \
-            menu commands) in milliseconds, without screenshots or model calls. Pass `query` to get a short answer \
-            extracted from that text, or `image: true` for a JPEG of the window (it works for windows in the background). \
-            Look once before writing an `act` program; `do` observes by itself.
+            Read a macOS app's windows and controls as compact text, in milliseconds, without screenshots or model \
+            calls: one line per control with its ref (e12), role, label, value and state; windows are w1, w2. The \
+            window in use, dialogs and panels are listed with their controls, the app's other documents by their \
+            titles (`all_windows: true` lists those too). `find: "text"` returns only the lines that show the text \
+            (a label, a value, a role), with where they are, and the menu commands that show it: the quick way to a \
+            control in a crowded window. A ref \
+            keeps naming the same element for the whole session, so use refs in `act` and go on using them: every \
+            `act` result reports what changed, and you rarely need to look twice at one app. `menu: true` adds the \
+            app's menu commands by the names it shows (for `menu` steps). `image: true` adds a JPEG of the focused \
+            window (it works for windows in the background), for what text cannot tell: a canvas, a colour, a layout. \
+            `query` has a small model answer a question from the text instead (it needs a model key).
             """,
             inputSchema: [
                 "type": "object",
@@ -203,6 +211,8 @@ public enum ToolCatalog {
                     "image": ["type": "boolean", "description": "Also return a JPEG of the app's focused window."],
                     "menu": ["type": "boolean", "description": "Include the app's menu commands."],
                     "focused_only": ["type": "boolean", "description": "Only the focused window."],
+                    "all_windows": ["type": "boolean", "description": "List the controls of every window, including documents that are not in use."],
+                    "find": ["type": "string", "description": "Return only the lines (and menu commands) that show this text, each under the lines that say where it is. No model call."],
                     "budget": ["type": "integer", "minimum": 200, "maximum": 20000, "description": "Token budget for the text (default 3000)."],
                 ],
                 "additionalProperties": false,
@@ -211,9 +221,10 @@ public enum ToolCatalog {
         ToolDefinition(
             name: "ask", title: "Ask about what a Mac app shows",
             description: """
-            Answer typed questions about what an app's focused window visibly shows (yes/no, choose one option, or a \
-            score on a scale), from one screenshot in about a second. All questions go in one call. Use it for visual \
-            facts that text cannot give (colours, layout, visual state); prefer `look` for text and values.
+            Have a small vision model answer typed questions about what an app's focused window visibly shows (yes/no, \
+            choose one option, or a score on a scale), from one screenshot in about a second (it needs a model key). \
+            All questions go in one call. It can be wrong about fine detail: for text, values and formatting use \
+            `look`, and to see for yourself use `look` with `image: true`.
             """,
             inputSchema: [
                 "type": "object",
@@ -255,6 +266,8 @@ public enum ToolCatalog {
                     "max_steps": ["type": "integer", "minimum": 1, "maximum": .number(Double(GoalArguments.maxSteps)),
                                   "description": .string("Most steps the run may execute (default \(GoalArguments.defaultActSteps)); a draw or paste is one step whatever its size.")],
                     "image": ["type": "boolean", "description": "Attach a JPEG of the app's focused window after the run."],
+                    "observe": ["type": "string", "enum": ["changes", "full", "none"],
+                                "description": "What the result says of the app after the run: `changes` since your last observation (default), the `full` observation, or `none`."],
                 ],
                 "additionalProperties": false,
             ],
@@ -277,15 +290,22 @@ public enum ToolCatalog {
     /// The plan language as a host needs it to write a program: every act, target and expectation, with one drawing and
     /// one bulk-entry example. docs/plan-language.md is the full reference; the two must say the same.
     static let actDescription = """
-    Run a program you wrote in the plan language, in ONE call: no planning model, every step is guarded and waits for \
-    the app. Prefer `act` over `do` when you already know the steps (for example from `look`), or when you supply the \
-    content yourself: a drawing as path data, table rows, long text. Use `do` when the steps still have to be found \
-    on the screen.
+    Run steps you write in a macOS app, in ONE call, and get back what changed. No planning model: you decide, and \
+    the server carries each step out against the live UI (it finds the target again, checks the window and the field \
+    that has the keyboard, waits for the app) and stops at the first step that fails. Write as many steps as you can \
+    foresee. The result gives each step's outcome and then the changes in the app since your last observation of it \
+    (`~` changed, `+` new under unmarked lines that say where, `-` gone; a new window or dialog is shown whole), so \
+    act again from the result without looking: refs stay valid from one call to the next. `observe: "full"` returns \
+    the whole observation instead, `"none"` nothing. Steps pace themselves (a key or text waits until the app has \
+    reacted to the input before it); give a step an expectation where the next one needs what it opens, and keep \
+    `wait` for what the app does in its own time. Prefer `act` over `do`: you see what every call did and you know \
+    what the user wants.
 
-    One step per line: `<n> <act> <args> [-> <expectation>]` (the expectation stays on its step's line). An optional \
-    last line `done: <expectation> [and <expectation> …]` names the outcome to verify. Lines starting with # are \
-    comments. The whole program is rejected before anything runs when a line is none of these (nor an `on …` handler, \
-    below), names an unknown act, or has an expectation that does not parse.
+    One step per line: `[<n>] <act> <args> [-> <expectation>]` (the number is optional; the expectation stays on its \
+    step's line, and the step waits for it and fails when it does not come). An optional last line `done: \
+    <expectation> [and <expectation> …]` names the outcome to verify. Lines starting with # are comments. The whole \
+    program is rejected before anything runs when a line is none of these (nor an `on …` handler, below), names an \
+    unknown act, or has an expectation that does not parse.
 
     Acts (T is a target):
     press T · click T · dclick T · rclick T · hover T · focus T
@@ -294,20 +314,25 @@ public enum ToolCatalog {
     from the selected cell; the pasteboard is put back afterwards)
     set T "value" · select [T] "text" · key <combo> (cmd+s, shift+tab, return) · keydown <key> · keyup <key> (hold a \
     key or modifier across steps)
-    menu "File › Export…" · drag T T · scroll T <dy> [<dx>] · wait <ms> · launch "app" · activate
+    menu "File › Export…" (by the names the app shows; `look` with menu: true lists them) · drag T T · \
+    scroll T <dy> [<dx>] · wait <ms> · launch "app" · activate
     draw T "<data>" [box=minx,miny,width,height] [fit=stretch] [pressure=taper|<0..1>] [speed=<points per second>]
     click, dclick, rclick, drag, scroll and draw take `with <mods>`: `click e5 with shift`, `drag e3 e9 with option+cmd`.
     escalate "reason" (stop and ask the user) · call "learned procedure" · a line `on <expectation> : <act> <args>` is \
     a handler that runs when the expectation becomes true during the run (a dialog appears).
 
-    Targets: e12 (a ref from `look`) · w1 (a window; a click goes to its centre) · @AXButton"Save" (role and label) · \
-    @"label" · @AXTable (a role alone) · text"visible text" · mark"description" (an unlabeled control, found visually) · \
-    e42@(0.3,0.6) or w1@(0.5,0.5) (a point as fractions of the element or window) · (x,y) (screen points).
+    Targets: e12 (a ref from `look` or from a result) · w1 (a window; a click goes to its centre) · @AXButton"Save" \
+    (role and label) · @"label" · @AXTable (a role alone) · text"visible text" · mark"description" (an unlabeled \
+    control, found visually; needs a model key) · e42@(0.3,0.6) or w1@(0.5,0.5) (a point as fractions of the element \
+    or window) · (x,y) (screen points).
 
     Expectations: window "title" · gone window "title" · exists T · gone T · value T "text" · contains T "text" (T or \
-    anything inside it, such as a table's cells or a list's rows, shows the text) · focused T · changed [T] · \
-    file "path" [contains "text"] · front "app" · style [T] "text" bold,!italic · color T "#RRGGBB" · \
-    check "visual question". "{=12*3}" is computed exactly.
+    anything inside it, such as a table's cells or a list's rows, shows the text) · focused T · changed [T] (the \
+    pixels of T; without T anything the app shows or reports as changed, a reaction and no proof) · file "path" \
+    [contains "text"] · \
+    front "app" · style [T] "text" bold,!italic · color T "#RRGGBB" · check "visual question" (needs a model key). \
+    "{=12*3}" is computed exactly. A target by role or label is looked for in the window in use, its dialogs and \
+    panels; name something in another document by its ref (`contains w2 "text"`).
 
     draw makes strokes inside T (an element, or a window ref such as w1), all in one input batch. <data> is SVG path \
     data (M L H V C S Q T A Z, absolute and relative; each subpath is one stroke) or a point list "x,y x,y …; x,y …" \
@@ -325,12 +350,22 @@ public enum ToolCatalog {
     with inputs {"rows": "Item\\tQty\\nApples\\t3\\nPears\\t5"}. Values passed in `inputs` are used as {name}; put \
     large data there instead of inside the program.
 
-    Result: `completed` means every step ran and its own checks held, but the program named no outcome (no `done:`), \
-    so none was checked; `succeeded` means the `done:` outcome was verified; `needs_confirmation`, `needs_help` and \
-    `failed` are as for `do`. Pointer and keyboard input reach windows in the background without moving the cursor \
-    or taking focus. Input that shows no effect stays in the background and is not sent again; a step whose \
-    expectation fails while the app shows no change, or typed or pasted text its readable field did not show after \
-    the first key, is sent once more as real input. A call still working after about 55 s returns a job id for `job`.
+    Save and open panels: once the panel is there, type the full path; the server enters the folder and the name \
+    through the panel (this step brings the app to the front for a moment). In an open panel that opens the file. \
+    In a save panel, `press @AXButton"Save"` is the panel's default button whatever the app calls it:
+    1 key cmd+s -> exists @AXSheet
+    2 type "/Users/me/Documents/report.rtf"
+    3 press @AXButton"Save" -> gone @AXSheet within 10s
+    done: file "/Users/me/Documents/report.rtf"
+
+    Result: `completed` means every step ran and its own checks held, and no outcome was proven: the program names \
+    none (no `done:`), or one that shows only a reaction (`changed`, a window that went). Judge it from the changes \
+    reported. `succeeded` means the `done:` outcome was verified; \
+    `needs_confirmation`, `needs_help` and `failed` are as for `do`. Pointer and keyboard input reach windows in the \
+    background without moving the cursor or taking focus. Input that shows no effect stays in the background and is \
+    not sent again; a step whose expectation fails while the app shows no change, or typed or pasted text its \
+    readable field did not show after the first key, is sent once more as real input. A call still working after \
+    about 55 s returns a job id for `job`.
     """
 
     public static func named(_ name: String) -> ToolDefinition? { all.first { $0.name == name } }

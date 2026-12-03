@@ -10,12 +10,15 @@ public actor MCPServer {
     public static let version = "0.1.0"
 
     static let instructions = """
-    Controls macOS apps. Hand over a whole UI task with `do` (one call plans, acts, waits and verifies; repeated tasks \
-    replay from memory). When you already know the steps, or supply the content yourself (a drawing as path data, table \
-    rows, long text), `look` once and run your own program with `act`: no planning, one call. `look` reads an app's state \
-    as text, `ask` answers visual questions, `job` follows long work. Input and screenshots work on windows in the \
-    background. Irreversible steps (delete, overwrite, send, buy, quit) stop with needs_confirmation until the user \
-    approves them via `allow`.
+    Drives macOS apps through accessibility, keyboard and pointer, in the background: the user's cursor and front \
+    app are left alone. You are the one who decides. `look` shows an app's windows and controls as text with refs; \
+    `act` runs the steps you write, one or many per call, and answers with each step's outcome and what changed in \
+    the app, so you seldom need to look again. Refs (e12, w1) keep naming the same element for the whole session. \
+    Write several steps per `act` when you can foresee them; the run stops at the first step that fails and shows \
+    you what the app shows then. Read the result before you say a task is done: `completed` only says the steps ran. \
+    Irreversible steps (delete, overwrite, send, buy, quit) stop with needs_confirmation until the user approves \
+    them via `allow`. `job` follows long work. `do` and `ask` hand the work to small models of the server's own \
+    (they need a model key): slower and less sure than driving the app yourself.
     """
 
     private let backend: ToolBackend

@@ -33,9 +33,93 @@ public struct ObservationRenderer: Sendable {
     /// states its menus had when it was last active).
     public enum MenuState: Sendable { case current, stale }
 
+    /// Said of a window that is listed without its elements (another document of the app).
+    static let unreadNote = "(another window: its elements are not listed until it is in front, or all windows are looked at)"
+    /// The parts of a scroll bar: the bar itself tells where it stands and takes a value.
+    static let scrollBarParts: Set<String> = ["AXIncrementArrow", "AXDecrementArrow", "AXIncrementPage", "AXDecrementPage"]
+
+    /// One line of an observation: its text, the elements it stands for (a row's line stands for the row and its
+    /// cells) and the line it is listed under.
+    struct Line {
+        var text: String
+        var refs: [String]
+        var parent: Int?
+        /// A table's row, told with its cells.
+        var row = false
+    }
+
+    /// The lines an observation lists for one window, in reading order and without a budget.
+    func lines(of window: WindowInfo, in snapshot: Snapshot) -> [Line] {
+        var pass = Pass(renderer: self, snapshot: snapshot, blocking: Resolver.blockingDialog(snapshot))
+        pass.window(window, order: 0)
+        return pass.entries.map { Line(text: $0.text, refs: $0.refs, parent: $0.parent, row: $0.row) }
+    }
+
+    /// Most lines a search of the observation returns.
+    static let findLimit = 60
+
+    /// The lines of the observation that show `needle` (case and accents aside; in a label, a value, a role or a
+    /// ref), each under the lines that say where it is, without a budget: what a crowded window's budget would cut
+    /// is found by what it is called. Menu commands that show it follow.
+    public func render(_ snapshot: Snapshot, finding needle: String, menu: [MenuCommand] = [], language: String? = nil) -> String {
+        rendered(snapshot, finding: needle, menu: menu, language: language).text
+    }
+
+    public func rendered(_ snapshot: Snapshot, finding needle: String, menu: [MenuCommand] = [], language: String? = nil) -> Rendered {
+        let wanted = Resolver.fold(needle)
+        var shown = Set<String>()
+        var out = ["app: \(snapshot.app.name)" + (snapshot.app.bundleId.map { " (\($0))" } ?? "") + (language.map { " language: \($0)" } ?? "")]
+        var found = 0, more = 0
+        for window in snapshot.windows {
+            let lines = self.lines(of: window, in: snapshot)
+            var chosen = [Bool](repeating: false, count: lines.count)
+            var hits = Set<Int>()
+            for (i, line) in lines.enumerated() where Resolver.fold(line.text).contains(wanted) {
+                guard found < Self.findLimit else { more += 1; continue }
+                found += 1
+                hits.insert(i)
+                var above: Int? = i
+                while let a = above, !chosen[a] {
+                    chosen[a] = true
+                    above = lines[a].parent
+                }
+            }
+            let titled = Resolver.fold(window.title).contains(wanted)
+            guard !hits.isEmpty || titled else { continue }
+            out.append("window \(window.ref) \"\(window.title)\"" + (window.isFocused ? " focused" : "") + (window.walked ? "" : " " + Self.unreadNote))
+            out.append(contentsOf: lines.indices.filter { chosen[$0] }.map { lines[$0].text })
+            shown.insert(window.ref)
+            for i in lines.indices where chosen[i] { shown.formUnion(lines[i].refs) }
+        }
+        let commands = menu.filter { Resolver.fold($0.displayPath).contains(wanted) }
+        if !commands.isEmpty {
+            out.append("menu:")
+            out.append(contentsOf: commands.prefix(Self.findLimit).map { "  " + $0.displayPath + ($0.shortcut.map { " (\($0))" } ?? "") + ($0.checked ? " ✓" : "") })
+        }
+        if out.count == 1 {
+            out.append("nothing shows \"\(needle)\"" + (snapshot.windows.contains { !$0.walked } ? " in the windows listed with their elements" : "")
+                       + (snapshot.truncated ? " (the app's tree was read up to a limit)" : ""))
+        }
+        if more > 0 { out.append("(\(more) more lines show it)") }
+        return Rendered(text: out.joined(separator: "\n"), refs: shown)
+    }
+
+    /// An observation as text, with the refs it shows its reader: every window's, and those of the elements its
+    /// lines stand for (a line the budget dropped shows none).
+    public struct Rendered: Sendable {
+        public var text: String
+        public var refs: Set<String>
+    }
+
     public func render(_ snapshot: Snapshot, menu: [MenuCommand] = [], ocr: [TextBox] = [], language: String? = nil,
                        menuState: MenuState = .current) -> String {
+        rendered(snapshot, menu: menu, ocr: ocr, language: language, menuState: menuState).text
+    }
+
+    public func rendered(_ snapshot: Snapshot, menu: [MenuCommand] = [], ocr: [TextBox] = [], language: String? = nil,
+                         menuState: MenuState = .current) -> Rendered {
         var lines: [String] = []
+        var shown = Set(snapshot.windows.map(\.ref))
         let appLine = "app: \(snapshot.app.name)" + (snapshot.app.bundleId.map { " (\($0))" } ?? "")
             + (snapshot.app.toolkit.map { " toolkit: \($0)" } ?? "") + (language.map { " language: \($0)" } ?? "")
             + (Self.showsWebPage(snapshot) ? " content: web page" : "")
@@ -51,6 +135,7 @@ public struct ObservationRenderer: Sendable {
         var omittedByWindow: [String: Int] = [:]
 
         let blocking = Resolver.blockingDialog(snapshot)
+        let drawn = Set(Self.drawnWindows(snapshot))
         var pass = Pass(renderer: self, snapshot: snapshot, blocking: blocking)
         var headers: [String] = []
         for (order, window) in snapshot.windows.enumerated() {
@@ -72,8 +157,10 @@ public struct ObservationRenderer: Sendable {
             case .hidden?:
                 flags.append("(not shown: hidden while its app is in the background, or minimized; it takes no input until the app is brought to the front with activate)")
             case nil:
-                if !window.walked { flags.append("(its elements were not read: bring it to the front to work in it)") }
+                if !window.walked { flags.append(Self.unreadNote) }
             }
+            if let hint = pass.panelHints[window.ref] { flags.append(hint) }
+            if drawn.contains(window.ref) { flags.append("[canvas: drawn by the app; nothing in it is exposed to accessibility, so a picture shows it]") }
             let header = "window \(window.ref) \"\(window.title)\"" + (flags.isEmpty ? "" : " " + flags.joined(separator: " "))
                 + (includeFrames ? (window.frame.map { " @\($0.compact)" } ?? "") : "")
             headers.append(header)
@@ -112,6 +199,7 @@ public struct ObservationRenderer: Sendable {
             for i in entries.indices where entries[i].window == window.ref {
                 if chosen[i] {
                     lines.append(entries[i].text)
+                    shown.formUnion(entries[i].refs)
                 } else {
                     omitted += 1
                     omittedByWindow[window.ref, default: 0] += 1
@@ -146,11 +234,13 @@ public struct ObservationRenderer: Sendable {
                 : snapshot.truncated ? "; tree truncated" : ""
             lines.append("(omitted \(omitted) lines to fit the budget\(per.isEmpty ? "" : "; " + per)\(cut))")
         }
-        return lines.joined(separator: "\n")
+        return Rendered(text: lines.joined(separator: "\n"), refs: shown)
     }
 
     func keep(_ el: UIElement, canvas: Bool = false) -> Bool {
-        if canvas || el.isInteractive { return true }
+        if canvas { return true }
+        if let sub = el.subrole, Self.scrollBarParts.contains(sub) { return false }
+        if el.isInteractive { return true }
         if el.label != nil && el.role == "AXStaticText" { return true }
         if let v = el.value, !v.isEmpty, el.role == "AXStaticText" || el.role == "AXTextArea" { return true }
         // A live scroll bar tells how far its area is scrolled, and setting its value scrolls there.
@@ -294,6 +384,27 @@ public struct ObservationRenderer: Sendable {
 
     /// Drawing surfaces: large areas most of which holds no control, text or other content, so a plan can draw there.
     /// Of a surface nested in bare containers, the innermost one counts.
+    /// Windows whose content the app draws itself and exposes nothing of to accessibility (an OpenGL or Metal interface):
+    /// walked, on screen and large, with the keyboard on the window itself and nothing in it but title-bar controls.
+    /// Only a snapshot the app finished answering, and that no limit cut, can show that, as it can show nothing absent
+    /// otherwise.
+    public static func drawnWindows(_ s: Snapshot) -> [String] {
+        guard !s.truncated, !s.unanswered else { return [] }
+        return s.windows.filter { w in
+            guard w.walked, w.placement == nil, let f = w.frame, f.width >= 150, f.height >= 194 else { return false }
+            let inside = s.elements.filter { $0.windowRef == w.ref }
+            // The title bar's buttons, title and what they hold (a button's own groups) lie in its strip.
+            func titleBar(_ el: UIElement) -> Bool { ObservationDiff.isWindowControl(el, in: s) || el.frame.map { $0.y + $0.height <= f.y + 44 } == true }
+            return inside.contains { isWindowItself($0, w) } && inside.allSatisfy { titleBar($0) || isWindowItself($0, w) }
+        }.map(\.ref)
+    }
+
+    /// An element that is the window: an app whose focused element is the window itself lists it among its elements.
+    static func isWindowItself(_ el: UIElement, _ w: WindowInfo) -> Bool {
+        guard el.role == "AXWindow", el.parentRef == nil, let f = el.frame, let wf = w.frame else { return false }
+        return abs(f.x - wf.x) <= 2 && abs(f.y - wf.y) <= 2 && abs(f.width - wf.width) <= 2 && abs(f.height - wf.height) <= 2
+    }
+
     public static func canvases(_ snapshot: Snapshot) -> Set<String> {
         let tree = Tree(snapshot)
         return Set(canvases(tree, windows: snapshot.windows).map { tree.elements[$0].ref })
@@ -532,6 +643,9 @@ public struct ObservationRenderer: Sendable {
         var distance: Double
         /// The line this one is listed under.
         var parent: Int?
+        /// The elements the line stands for.
+        var refs: [String] = []
+        var row = false
     }
 
     /// One rendering: walks each window's tree in reading order and collects its lines with their importance.
@@ -547,6 +661,9 @@ public struct ObservationRenderer: Sendable {
         /// The focused element and everything it is in.
         let focusPath: Set<Int>
         let focusFrame: (window: String, frame: ScreenRect)?
+        /// The places and file lists of native file panels, which are not listed, and what is said instead, by window.
+        let panelBrowsers: Set<Int>
+        let panelHints: [String: String]
         var entries: [Entry] = []
         private var window = ""
         private var windowOrder = 0
@@ -570,6 +687,7 @@ public struct ObservationRenderer: Sendable {
                 guard let w = tree.elements[i].windowRef, let f = tree.elements[i].frame else { return nil }
                 return (w, f)
             }
+            (panelBrowsers, panelHints) = ObservationRenderer.filePanels(tree, snapshot: snapshot)
         }
 
         mutating func window(_ info: WindowInfo, order: Int) {
@@ -583,27 +701,33 @@ public struct ObservationRenderer: Sendable {
             for i in roots { walk(i, indent: 1, inContent: false, under: nil) }
         }
 
-        /// `under` is the line the element's own line, or those of what it holds, are listed under.
-        private mutating func walk(_ i: Int, indent: Int, inContent: Bool, under: Int?) {
+        /// `under` is the line the element's own line, or those of what it holds, are listed under. `inRow`: inside a
+        /// table's row, whose line already tells what the row shows.
+        private mutating func walk(_ i: Int, indent: Int, inContent: Bool, under: Int?, inRow: Bool = false) {
             guard !deferred.contains(i), done.insert(i).inserted else { return }
+            // A file panel's places and file list are not listed (see `filePanels`), nor anything in them.
+            if panelBrowsers.contains(i) { return }
             let el = tree.elements[i]
             var indent = indent, inContent = inContent, under = under
             if !consumed.contains(i) {
                 if gridRoles.contains(el.role), let grid = Grid(table: i, tree: tree) { return table(grid, at: i, indent: indent, under: under) }
                 let canvas = canvases.contains(i)
-                if renderer.keep(el, canvas: canvas) {
+                // The icon beside a row's text is no control and tells nothing the row's line does not.
+                let icon = inRow && el.role == "AXImage" && !el.isInteractive && !canvas
+                if !icon, renderer.keep(el, canvas: canvas) {
                     let line = renderer.describe(el, browser: browser.contains(el.ref), canvas: canvas, outOfView: outOfView(i))
                     under = add(line, at: i, indent: indent, content: inContent || canvas || contentRoles.contains(el.role), under: under)
                     indent += 1
                     inContent = inContent || el.role == "AXWebArea"
                 }
             }
-            for c in tree.children[i] { walk(c, indent: indent, inContent: inContent, under: under) }
+            for c in tree.children[i] { walk(c, indent: indent, inContent: inContent, under: under, inRow: inRow) }
         }
 
-        /// Adds a line and returns its place among the entries.
+        /// Adds a line and returns its place among the entries. `standsFor`: the elements a line tells besides `i`.
         @discardableResult
-        private mutating func add(_ line: String, at i: Int, indent: Int, content: Bool, front: Bool = false, under: Int?) -> Int {
+        private mutating func add(_ line: String, at i: Int, indent: Int, content: Bool, front: Bool = false, under: Int?,
+                                  standsFor: [Int]? = nil) -> Int {
             let el = tree.elements[i]
             var rank = front || focusPath.contains(i) ? 0 : content ? 1 : 2
             if behindSheet.contains(el.ref) || (blocking != nil && blocking != window) {
@@ -619,7 +743,7 @@ public struct ObservationRenderer: Sendable {
                 distance = (dx * dx + dy * dy).squareRoot()
             }
             entries.append(Entry(text: String(repeating: "  ", count: min(indent, 8)) + line, window: window, windowOrder: windowOrder,
-                                 rank: rank, distance: distance, parent: under))
+                                 rank: rank, distance: distance, parent: under, refs: (standsFor ?? [i]).map { tree.elements[$0].ref }))
             return entries.count - 1
         }
 
@@ -660,7 +784,8 @@ public struct ObservationRenderer: Sendable {
                 var end = k
                 while end < grid.rows.count, blank(grid.rows[end]), end == k || grid.rows[end].index == grid.rows[end - 1].index + 1 { end += 1 }
                 if end - k >= 2 {
-                    add(blankRows(Array(grid.rows[k..<end])), at: i, indent: indent + 1, content: true, under: line)
+                    add(blankRows(Array(grid.rows[k..<end])), at: i, indent: indent + 1, content: true, under: line,
+                        standsFor: grid.rows[k..<end].flatMap { elements(of: $0, in: grid) })
                     k = end
                     continue
                 }
@@ -672,14 +797,27 @@ public struct ObservationRenderer: Sendable {
                 let cells = self.cells(row.cells)
                 if !cells.isEmpty { text += ": " + cells }
                 let rowLine = add(text, at: row.element ?? row.cells.first?.position ?? i, indent: indent + 1, content: true,
-                                  front: selected || row.cells.contains { $0.selected || $0.focused }, under: line)
+                                  front: selected || row.cells.contains { $0.selected || $0.focused }, under: line, standsFor: elements(of: row, in: grid))
+                entries[rowLine].row = true
                 deferred.subtract(row.cells.map(\.position))
                 if let element = row.element { deferred.remove(element) }
-                for root in roots(of: row) { walk(root, indent: indent + 2, inContent: true, under: rowLine) }
+                for root in roots(of: row) { walk(root, indent: indent + 2, inContent: true, under: rowLine, inRow: true) }
                 k += 1
             }
             // Whatever a row's line did not reach (a control in a cell of a row told as empty) still gets its line.
             for owned in grid.owned.sorted() where deferred.remove(owned) != nil { walk(owned, indent: indent + 1, inContent: true, under: line) }
+        }
+
+        /// The row's element, its cells, what stands for them, and the texts inside a cell that its text is read from:
+        /// the row's line tells them all. The row's element comes first, where there is one.
+        private func elements(of row: Grid.Row, in grid: Grid) -> [Int] {
+            var out = row.element.map { [$0] } ?? []
+            for cell in row.cells {
+                out.append(cell.position)
+                if cell.shown != cell.position { out.append(cell.shown) }
+                out.append(contentsOf: tree.descendants(of: cell.position).filter { grid.consumed.contains($0) && $0 != cell.shown })
+            }
+            return out
         }
 
         /// Where a row's own elements start: its row element, and the cells that are not inside it.
@@ -787,6 +925,36 @@ public struct ObservationRenderer: Sendable {
         return Set(snapshot.elements.filter {
             $0.windowRef == window && $0.isInteractive && !windowButtons.contains($0.subrole ?? "") && !excluded($0)
         }.map(\.ref))
+    }
+
+    /// What a native file panel lists of folders and files: its sidebar of places, its file browser and their scroll bars.
+    static let panelBrowsingRoles: Set<String> = ["AXOutline", "AXBrowser", "AXTable", "AXList", "AXGrid", "AXScrollBar"]
+
+    /// The native save and open panels of a snapshot. A full path typed into one chooses its folder and name (or its
+    /// file) through the panel itself, so its places and file list, a few hundred lines that change with every folder,
+    /// are left out of an observation and the window says how the panel is used instead. Returns the elements left
+    /// out and that word, by the window the panel's controls are listed in.
+    static func filePanels(_ tree: Tree, snapshot: Snapshot) -> (browsers: Set<Int>, hints: [String: String]) {
+        var browsers = Set<Int>()
+        var hints: [String: String] = [:]
+        let open = SystemDialogs.openPanelWindow(in: snapshot)
+        for w in snapshot.windows {
+            let inside = tree.elements.indices.filter { tree.elements[$0].windowRef == w.ref }
+            let saves = inside.contains { tree.elements[$0].identifier == "saveAsNameTextField" }
+            guard saves || open == w.ref else { continue }
+            // The panel is an element of the window (a sheet over the document) or the window itself.
+            let panel = inside.first { i in
+                tree.elements[i].identifier.map(SystemDialogs.savePanelIdentifiers.contains) == true && !tree.children[i].isEmpty
+            }
+            let scope = panel.map { tree.descendants(of: $0) } ?? inside
+            let found = scope.filter { panelBrowsingRoles.contains(tree.elements[$0].role) }
+            guard !found.isEmpty else { continue }
+            browsers.formUnion(found)
+            hints[w.ref] = saves
+                ? "(a file panel: `type \"/folder/name.ext\"` enters the folder and the name through the panel, then press its default button; its places and file list are not listed)"
+                : "(a file panel: `type \"/folder/file\"` opens that file and closes the panel; its places and file list are not listed)"
+        }
+        return (browsers, hints)
     }
 
     static func clip(_ s: String, _ n: Int) -> String {
