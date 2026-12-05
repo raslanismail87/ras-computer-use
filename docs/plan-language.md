@@ -180,6 +180,7 @@ drawn text for a plain target, never for a point (`text"…"@(x,y)` names a poin
 | `color T "#RRGGBB"` | The target shows the colour (sRGB capture, ±10 per channel). On a colour well, it compares the well's stated colour. |
 | `ocr_contains [T] "text"` | Local Apple Vision OCR inside target `T` (or the focused window) contains the text (zero API key). |
 | `region_color T "#RRGGBB"` | Local sRGB pixel colour check inside target `T` (zero API key). |
+| `visual_match [T] "/abs/path.png" [min=0.80]` | Local on-device visual fidelity check (`128×128` 8×8 SSIM + Sobel edge F1 + `3×3` regional CIELAB ΔE2000; zero API key) against a reference image inside `T` (or the bound canvas / focused window), holding when composite score `>= min` (default `0.80`). Refuses credential files and tainted `read` variables in paths. |
 | `check "question"` | The visual model answers yes (only for visual facts nothing else can read). |
 
 Conditions combine with `and`, `or` (lower precedence than `and`), and prefix `!` (`!exists`, `!ocr_contains`, `!value`, …).
@@ -206,6 +207,7 @@ The data is either
   start; a subpath of one point is a dot.
 - a point list: `"x,y x,y …; x,y …"`. `;` starts a new stroke, and an optional third number per point is pen pressure
   from 0 to 1.
+- shape primitives (`rect`, `circle`, `ellipse`, `line`, `arrow`, `poly`, `star`, `grid`, `hatch`, `spline`) or zero-token-echo `StrokeBank` tokens from `decompose_image` (`$refN:ink[a..b]`, `$refN:layer_k[a..b]`, `$refN:layer_k:fill[a..b]`).
 
 Coordinates live in a box (default `0 0 100 100`) that is mapped into `T`'s frame keeping proportions and centred.
 
@@ -213,6 +215,7 @@ Coordinates live in a box (default `0 0 100 100`) that is mapped into `T`'s fram
 |---|---|
 | `box=minx,miny,width,height` | The coordinate box of the data. |
 | `fit=stretch` | Map the box onto the whole frame instead of keeping proportions. |
+| `fill=<diameter>` | Compiles closed shapes/subpaths (even-odd hole-preserving) into inset perimeter strokes, pressure-tapered acute-corner medial spines, and connected serpentine (boustrophedon) interior scanlines sized for a round brush of `<diameter>` screen points (zero outward bloat). `$refN:layer_k:fill` enables this automatically on a decomposed color layer. |
 | `pressure=taper` or `pressure=<0..1>` | Draw as a pen (`taper` = light at both ends). The default is the plain pointer. Pressures written in a point list win. |
 | `speed=<points per second>` | Fastest pointer travel (default 2400). Points never go out faster than the app receives every one, so a 60 Hz display draws about half as fast as a 120 Hz one. |
 

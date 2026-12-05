@@ -495,8 +495,14 @@ public protocol DesktopIO: Sendable {
     func detectCanvasFrame(windowId: UInt32, axFrames: [ScreenRect], explicitRect: ScreenRect?) async throws -> CanvasFrame?
     /// Live border fingerprint guard for an active `CanvasFrame` (returns `false` if panned/zoomed/resized).
     func verifyCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> Bool
+    /// Refreshes a `CanvasFrame`'s live border fingerprint after an intentional canvas mutation.
+    func refreshCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> CanvasFrame
     /// Read-only canvas topology analysis: distance-transform region seeds, lineart gap leaks, and optional flood-fill preview (`previewFill` in canvas-normalized `0..1`).
     func analyzeCanvasTopology(windowId: UInt32, frame: CanvasFrame, gapPx: Int, previewFill: ScreenPoint?) async throws -> CanvasTopologyResult?
+    /// Zero-key structural and perceptual comparison of `windowId` (or `normalizedRect`) against a local reference image.
+    func compareImage(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String]) async throws -> VisualComparison
+    /// On-device Vision OCR lookup for an item label inside an open popup window (`windowId`), returning its screen-space center.
+    func locatePopupItem(windowId: UInt32, text: String) async -> ScreenPoint?
 }
 
 extension DesktopIO {
@@ -554,7 +560,15 @@ extension DesktopIO {
 
     public func verifyCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> Bool { true }
 
+    public func refreshCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> CanvasFrame { frame }
+
     public func analyzeCanvasTopology(windowId: UInt32, frame: CanvasFrame, gapPx: Int, previewFill: ScreenPoint?) async throws -> CanvasTopologyResult? { nil }
+
+    public func compareImage(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String]) async throws -> VisualComparison {
+        throw DesktopError.unsupported("visual image comparison is not available on this desktop")
+    }
+
+    public func locatePopupItem(windowId: UInt32, text: String) async -> ScreenPoint? { nil }
 
     public func textStyle(_ app: AppRef, element: ElementHandle?, text: String) async throws -> TextStyle {
         throw DesktopError.unsupported("text styles are not available on this desktop")

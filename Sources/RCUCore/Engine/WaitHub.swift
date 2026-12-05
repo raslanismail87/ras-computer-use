@@ -311,7 +311,7 @@ public final class WaitHub: @unchecked Sendable {
         case .windowAppears, .windowGone, .frontmost, .fileExists, .fileContains, .check, .regionChanged: return false
         case .all(let cs), .any(let cs): return cs.contains(where: needsElements)
         case .not(let inner): return needsElements(inner)
-        case .ocrContains, .regionColor: return true
+        case .ocrContains, .regionColor, .visualMatch: return true
         default: return true
         }
     }
@@ -605,6 +605,9 @@ public final class WaitHub: @unchecked Sendable {
         case .ocrContains(let target, let text):
             let ocr = await checkOCRContains(target, text, in: snap, app: app, canvas: canvas)
             return PartOutcome(holds: ocr.matched, unreadable: ocr.unreadable)
+        case .visualMatch(let target, let path, let minScore):
+            let vm = await checkVisualMatch(target, path: path, minScore: minScore, in: snap, app: app, canvas: canvas)
+            return PartOutcome(holds: vm.matched, unreadable: vm.unreadable, note: vm.note)
         case .styled(let target, let text, let traits):
             if let target {
                 if let el = Self.styleSubject(target, text: text, snap),
@@ -936,6 +939,41 @@ public final class WaitHub: @unchecked Sendable {
         return (Self.mentions(joined, text) || Resolver.drawn(joined).contains(wanted), nil)
     }
 
+    private func checkVisualMatch(_ target: Target?, path: String, minScore: Double, in snap: Snapshot, app: AppRef, canvas: CanvasFrame? = nil) async -> (matched: Bool, note: String?, unreadable: String?) {
+        let resolvedCanvas = canvas ?? activeCanvas?(app)
+        let wid: UInt32?
+        let norm: ScreenRect?
+        if let target {
+            if let info = Self.colourRegionInfo(target, snap, canvas: resolvedCanvas) {
+                wid = info.windowId
+                norm = info.normalizedRect
+            } else if let w = Self.window(target, snap) {
+                wid = w.windowId
+                norm = nil
+            } else {
+                return (false, nil, "no readable target region for visual_match")
+            }
+        } else if let c = resolvedCanvas {
+            wid = c.windowId
+            norm = c.normalizedRect
+        } else {
+            wid = (snap.windows.first(where: \.isFocused) ?? snap.windows.first)?.windowId
+            norm = nil
+        }
+        guard let wid else {
+            return (false, nil, "no readable window for visual_match")
+        }
+        do {
+            let cmp = try await desktop.compareImage(windowId: wid, normalizedRect: norm, referencePath: path, keyFiles: [])
+            if cmp.score >= minScore {
+                return (true, cmp.summaryLine, nil)
+            }
+            return (false, "\(cmp.summaryLine) (need >= \(PlanDSL.number(minScore)))", nil)
+        } catch {
+            return (false, nil, "visual_match failed: \(error)")
+        }
+    }
+
     /// Screen rect, windowId, and window-normalized `0..1` rect (when available) for pixel/color sampling.
     static func colourRegionInfo(_ t: Target, _ s: Snapshot, canvas: CanvasFrame? = nil) -> (rect: ScreenRect, windowId: UInt32?, normalizedRect: ScreenRect?)? {
         func normalize(_ rect: ScreenRect, in winFrame: ScreenRect?) -> ScreenRect? {
@@ -1249,7 +1287,7 @@ public final class WaitHub: @unchecked Sendable {
         case .regionChanged: return .pixels
         case .check: return .visual
         case .exists(let t), .gone(let t), .colorIs(let t, _), .regionColor(let t, _): return t.hasNoVisualQuery ? .state : .visual
-        case .ocrContains(let t, _): return (t?.hasNoVisualQuery ?? true) ? .state : .visual
+        case .ocrContains(let t, _), .visualMatch(let t, _, _): return (t?.hasNoVisualQuery ?? true) ? .state : .visual
         case .any(let cs):
             if cs.contains(where: { stage($0) == .visual }) { return .visual }
             if cs.contains(where: { stage($0) == .pixels }) { return .pixels }

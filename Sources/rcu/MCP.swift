@@ -572,6 +572,26 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
         }
 
         var probeLines: [String] = []
+        if let comparePath = lookOpts.compare {
+            if let focusedId = focused {
+                let compareNorm = windowRegionRect ?? activeCanvas?.normalizedRect
+                do {
+                    let cmp = try await desktop.compareImage(
+                        windowId: focusedId,
+                        normalizedRect: compareNorm,
+                        referencePath: comparePath,
+                        keyFiles: Models.keyFiles()
+                    )
+                    probeLines.append(GoalPresentation.compareLine(cmp))
+                } catch let DesktopError.permissionMissing(detail) {
+                    throw DesktopError.permissionMissing(detail)
+                } catch {
+                    extraNotes.append("(compare unavailable: \(error))")
+                }
+            } else {
+                extraNotes.append("(compare unavailable: no visible window)")
+            }
+        }
         if !lookOpts.probes.isEmpty {
             for spec in lookOpts.probes {
                 let probeWindowId: UInt32? = spec.windowRef.flatMap { snap.window($0)?.windowId } ?? focused

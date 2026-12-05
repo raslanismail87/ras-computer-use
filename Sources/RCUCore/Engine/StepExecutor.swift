@@ -138,14 +138,43 @@ extension TaskEngine {
                     if case .constant(let p) = options.pressure { return p }
                     return nil
                 }()
-                strokes = CurveFitter.toStrokes(
-                    decomposed,
+                let validDecomposed = decomposed.filter { $0.points.count >= 2 }
+                let baseStrokes = CurveFitter.toStrokes(
+                    validDecomposed,
                     in: frame,
                     viewBox: refBox,
                     preserveAspect: !options.stretch && refBox != nil,
                     defaultPressure: defaultPressure,
                     dwellEndTicks: options.dwellEndTicks ?? 0
                 )
+                if options.fill != nil || StrokeBank.isLayerFillToken(rawData) {
+                    let rawFill = options.fill ?? 10.0
+                    let scale: Double = {
+                        guard let vb = refBox, vb.width > 0, vb.height > 0 else { return 1.0 }
+                        return options.stretch
+                            ? 0.5 * (frame.width / vb.width + frame.height / vb.height)
+                            : min(frame.width / vb.width, frame.height / vb.height)
+                    }()
+                    var rings: [[ScreenPoint]] = []
+                    var openList: [Stroke] = []
+                    for (idx, s) in baseStrokes.enumerated() {
+                        let isClosed = (idx < validDecomposed.count && validDecomposed[idx].closed)
+                            || (s.points.count >= 4 && s.points.first!.distance(to: s.points.last!) <= 3.0)
+                        if isClosed, s.points.count >= 3 {
+                            rings.append(s.points)
+                        } else {
+                            openList.append(s)
+                        }
+                    }
+                    strokes = try StrokeGeometry.filledStrokes(
+                        rings: rings,
+                        brushDiameter: max(1.0, rawFill * scale),
+                        openStrokes: openList,
+                        options: options
+                    )
+                } else {
+                    strokes = baseStrokes
+                }
             } else {
                 strokes = try StrokeGeometry.strokes(step.text ?? "", in: frame, options: options)
             }
@@ -1046,7 +1075,6 @@ extension TaskEngine {
                     return false
                 }()
                 if resolved == nil, !panelPath, isNotFound, !isMarkRef, !isCanvasRef,
-                   let healer,
                    HealPolicy.canHeal(mode: run.request.heal, step: step, attemptsUsed: 0, isUncertainReceipt: false, isDoneCheck: false) {
                     let liveSnap = run.snapshot ?? snap
                     let behindSheet = Resolver.blockedBySheet(liveSnap)
@@ -1065,9 +1093,12 @@ extension TaskEngine {
                     )
                     if !candidates.isEmpty {
                         let query = target.label ?? target.identifier ?? target.text ?? target.description
-                        let deadline = min(HealPolicy.defaultDeadlineMs, max(200, run.remainingMs))
-                        let picked = await run.measure(\.judgeMs) {
-                            await healer.pickCandidate(query: query, roleHint: target.role, candidates: candidates, deadlineMs: deadline)
+                        var picked = HealPolicy.deterministicMatch(query: query, roleHint: target.role, candidates: candidates)
+                        if picked == nil, let healer {
+                            let deadline = min(HealPolicy.defaultDeadlineMs, max(200, run.remainingMs))
+                            picked = await run.measure(\.judgeMs) {
+                                await healer.pickCandidate(query: query, roleHint: target.role, candidates: candidates, deadlineMs: deadline)
+                            }
                         }
                         if HealPolicy.accepts(picked, candidateCount: candidates.count), let picked {
                             let chosen = candidates[picked.candidateIndex]
@@ -1274,6 +1305,12 @@ extension TaskEngine {
         run.lastActionAt = .now()
         run.lastActionEventMark = eventMark
         run.lastActionMode = mode
+        if step.target?.canvasTarget != nil, [.draw, .click, .drag].contains(step.action),
+           let active = run.activeCanvas ?? shown.canvas(for: app) {
+            let refreshed = await desktop.refreshCanvasBorder(windowId: active.windowId, frame: active)
+            run.activeCanvas = refreshed
+            shown.setCanvas(refreshed, for: app)
+        }
         // A background menu shortcut whose `EffectProbe` already returned `.applied` has been processed and settled
         // by the app: do not force a redundant 200 ms input barrier or 120 ms `observeAfter` wait on top of it.
         let menuShortcutApplied = step.action == .menu && mode == .background && receipt == .applied
@@ -1637,9 +1674,9 @@ extension TaskEngine {
             }
             let chooseMark = waits.events(app)
             let chooseMode: DeliveryMode
-            // When Qt opens a sibling popup dialog whose AXStaticText option rows carry stale/empty frames,
-            // compute the row center inside the popup dialog frame by sibling order.
-            let popupClickPoint: ScreenPoint? = {
+            // When a sibling popup dialog opens whose AXStaticText option rows carry stale/empty frames,
+            // prefer on-device Vision OCR on the popup window before falling back to inset visible-sibling order.
+            var popupClickPoint: ScreenPoint? = {
                 if let f = item.frame, !f.isEmpty {
                     if let popFrame = popupWindow?.frame, !popFrame.isEmpty {
                         if popFrame.contains(f.center) { return f.center }
@@ -1647,15 +1684,30 @@ extension TaskEngine {
                         return f.center
                     }
                 }
-                if let popFrame = popupWindow?.frame, !popFrame.isEmpty {
-                    let siblings = popSnap.elements.filter { $0.parentRef == item.parentRef && itemRoles.contains($0.role) }
-                    if !siblings.isEmpty, let idx = siblings.firstIndex(where: { $0.ref == item.ref }) {
-                        let y = popFrame.minY + popFrame.height * (Double(idx) + 0.5) / Double(siblings.count)
-                        return ScreenPoint(x: popFrame.center.x, y: y)
-                    }
-                }
-                return item.frame.flatMap { $0.isEmpty ? nil : $0.center }
+                return nil
             }()
+            if popupClickPoint == nil, let popWid = popupWindow?.windowId {
+                let lookupText = item.title ?? item.value ?? targetValue
+                popupClickPoint = await desktop.locatePopupItem(windowId: popWid, text: lookupText)
+            }
+            if popupClickPoint == nil, let popFrame = popupWindow?.frame, !popFrame.isEmpty {
+                let allSiblings = popSnap.elements.filter { $0.parentRef == item.parentRef && itemRoles.contains($0.role) }
+                let visibleSiblings = allSiblings.filter { sibling in
+                    if let f = sibling.frame, f.isEmpty { return false }
+                    let text = (sibling.title ?? sibling.value ?? sibling.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return !text.isEmpty
+                }
+                let siblings = visibleSiblings.contains(where: { $0.ref == item.ref }) ? visibleSiblings : allSiblings
+                if !siblings.isEmpty, let idx = siblings.firstIndex(where: { $0.ref == item.ref }) {
+                    let insetY = min(6.0, popFrame.height * 0.06)
+                    let usableH = max(1.0, popFrame.height - 2.0 * insetY)
+                    let y = popFrame.minY + insetY + usableH * (Double(idx) + 0.5) / Double(siblings.count)
+                    popupClickPoint = ScreenPoint(x: popFrame.center.x, y: y)
+                }
+            }
+            if popupClickPoint == nil {
+                popupClickPoint = item.frame.flatMap { $0.isEmpty ? nil : $0.center }
+            }
             if app.toolkit == "qt", let pt = popupClickPoint {
                 chooseMode = try await perform(.click(pt), window: popupWindow?.windowId).mode
             } else if item.role == "AXMenuItem" || item.actions.contains("AXPress") {
@@ -1980,23 +2032,29 @@ extension TaskEngine {
             if step.action == .set, let r = resolved, let el = r.element, el.role == "AXComboBox" {
                 let web = run.snapshot.map { Self.inWebArea(el, $0) } ?? false
                 let hasInnerEditor = run.snapshot.map { s in s.elements.contains { $0.parentRef == el.ref && $0.role == "AXTextField" } } ?? false
-                comboAlreadyFocused = el.focused
-                if !web, !comboAlreadyFocused, let h = r.handle {
-                    comboAlreadyFocused = try await perform(.focus(h)).honored == true
-                }
-                if !comboAlreadyFocused, !hasInnerEditor {
+                if !hasInnerEditor {
+                    // Non-editable dropdown combo boxes (e.g. Qt QComboBox): always try popup selection first rather than
+                    // skipping it when AXFocus succeeds, and never fall through to raw typing if selection readback mismatches.
                     if let mode = try await choosePopupItem(r, value: value, fingerprint: fingerprint) {
                         return mode
                     }
                     if let h = r.handle {
                         let mark = waits.events(app)
-                        if try await perform(.setValue(h, value)).honored == true,
+                        let o = try await perform(.setValue(h, value))
+                        if o.honored == true,
                            try await valueTook(fingerprint, value, handle: h, run: run, since: mark, readbackMs: 250) != false {
-                            return .accessibility
+                            return o.mode
+                        }
+                        if let shown = run.lastShownValue, !shown.isEmpty, !WaitHub.shows(shown, value) {
+                            throw DesktopError.failed("\(step.target?.description ?? "the combo box") shows \"\(Self.quoted(shown))\" after selecting \"\(Self.quoted(value))\"")
                         }
                     }
                     let hint = run.snapshot.flatMap { s in step.target.flatMap { TargetHints.focusHint(for: $0, in: s) } } ?? ""
                     throw DesktopError.failed("\(step.target?.description ?? "the combo box") did not open a selectable list or take keyboard focus\(hint)")
+                }
+                comboAlreadyFocused = el.focused
+                if !web, !comboAlreadyFocused, let h = r.handle {
+                    comboAlreadyFocused = try await perform(.focus(h)).honored == true
                 }
             }
             if step.action == .set, !typedOnly, let h = resolved?.handle {

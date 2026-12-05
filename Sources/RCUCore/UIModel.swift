@@ -862,3 +862,44 @@ public struct WindowHeaderCheck: Sendable, Hashable {
         self.mainWindowId = mainWindowId
     }
 }
+
+/// Zero-API-key structural & perceptual comparison between a live screen crop and a local reference image.
+public struct VisualComparison: Codable, Hashable, Sendable {
+    public struct RegionError: Codable, Hashable, Sendable {
+        public var name: String
+        public var deltaE: Double
+
+        public init(name: String, deltaE: Double) {
+            self.name = name
+            self.deltaE = deltaE
+        }
+    }
+
+    /// Composite visual fidelity score in `0...1` (`0.45*ssim + 0.35*edgeF1 + 0.20*colorSimilarity`).
+    public var score: Double
+    /// Block-averaged luminance SSIM in `0...1`.
+    public var ssim: Double
+    /// Sobel edge-structure F1 overlap in `0...1` (with ±1 px tolerance).
+    public var edgeF1: Double
+    /// Mean CIELAB ΔE2000 perceptual color error across the `3×3` grid.
+    public var meanDeltaE: Double
+    /// Top misaligned regions from the `3×3` grid sorted by descending `deltaE`.
+    public var worstRegions: [RegionError]
+
+    public init(score: Double, ssim: Double, edgeF1: Double, meanDeltaE: Double, worstRegions: [RegionError] = []) {
+        self.score = score
+        self.ssim = ssim
+        self.edgeF1 = edgeF1
+        self.meanDeltaE = meanDeltaE
+        self.worstRegions = worstRegions
+    }
+
+    public var summaryLine: String {
+        let base = String(format: "compare: score=%.2f ssim=%.2f edge_f1=%.2f dE=%.1f", score, ssim, edgeF1, meanDeltaE)
+        guard !worstRegions.isEmpty else { return base }
+        let worst = worstRegions.prefix(3).map { r in
+            String(format: "%@(dE=%.1f)", r.name, r.deltaE)
+        }.joined(separator: ", ")
+        return "\(base) worst=[\(worst)]"
+    }
+}

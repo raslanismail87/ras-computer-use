@@ -233,7 +233,7 @@ extension TaskEngine {
     /// opposed to one about the screen in general.
     static func provesEffect(_ c: Condition) -> Bool {
         switch c {
-        case .valueEquals, .contains, .windowAppears, .windowGone, .exists, .gone, .fileExists, .fileContains, .styled, .focused, .ocrContains, .regionColor:
+        case .valueEquals, .contains, .windowAppears, .windowGone, .exists, .gone, .fileExists, .fileContains, .styled, .focused, .ocrContains, .regionColor, .visualMatch:
             return true
         case .all(let cs), .any(let cs): return cs.contains(where: provesEffect)
         case .not(let inner): return provesEffect(inner)
@@ -289,7 +289,7 @@ extension TaskEngine {
                 return typed == nil || !WaitHub.show(before.elements, text)
             case .exists(let t), .gone(let t):
                 return t.mark == nil && !WaitHub.evaluateElements(part, before)
-            case .ocrContains, .regionColor:
+            case .ocrContains, .regionColor, .visualMatch:
                 return true
             default:
                 return !WaitHub.evaluateElements(part, before)

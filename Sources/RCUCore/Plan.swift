@@ -259,6 +259,8 @@ public indirect enum Condition: Codable, Hashable, Sendable, CustomStringConvert
     case ocrContains(Target?, String)
     /// Average sRGB color of a target region matches `#RRGGBB`.
     case regionColor(Target, String)
+    /// Live target crop (or active canvas/window when nil) structurally matches a local reference image (`score >= minScore`).
+    case visualMatch(Target?, String, Double)
 
     public var description: String {
         let q = PlanDSL.quote
@@ -292,6 +294,8 @@ public indirect enum Condition: Codable, Hashable, Sendable, CustomStringConvert
                 return "region_color \(t) " + q(parsed.hex) + " tol=\(PlanDSL.number(tol))"
             }
             return "region_color \(t) " + q(spec)
+        case .visualMatch(let t, let path, let minScore):
+            return (["visual_match"] + (t.map { [$0.description] } ?? []) + [q(path), "min=\(PlanDSL.number(minScore))"]).joined(separator: " ")
         }
     }
 
@@ -302,7 +306,7 @@ public indirect enum Condition: Codable, Hashable, Sendable, CustomStringConvert
         case .exists(let target), .gone(let target), .colorIs(let target, _), .contains(let target, _),
              .regionColor(let target, _):
             return target.hasNoVisualQuery
-        case .ocrContains(let target, _):
+        case .ocrContains(let target, _), .visualMatch(let target, _, _):
             return target?.hasNoVisualQuery ?? true
         case .all(let cs), .any(let cs):
             return cs.allSatisfy(\.isDeterministic)
@@ -427,6 +431,7 @@ extension Condition {
         case .not(let c): return .not(c.mapTargets(f))
         case .ocrContains(let x, let text): return .ocrContains(x.map(f), text)
         case .regionColor(let x, let hex): return .regionColor(f(x), hex)
+        case .visualMatch(let x, let path, let minScore): return .visualMatch(x.map(f), path, minScore)
         case .windowAppears, .windowGone, .frontmost, .fileExists, .fileContains, .check: return self
         }
     }
@@ -468,6 +473,7 @@ extension Condition {
         case .not(let c): return .not(c.substituting(p, data: data))
         case .ocrContains(let x, let text): return .ocrContains(x.map(t), sub(text))
         case .regionColor(let x, let hex): return .regionColor(t(x), sub(hex))
+        case .visualMatch(let x, let path, let minScore): return .visualMatch(x.map(t), sub(path), minScore)
         }
     }
 }

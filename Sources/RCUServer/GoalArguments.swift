@@ -71,15 +71,17 @@ public enum GoalArguments {
         public var zoom: Int?
         public var probes: [ProbeSpec]
         public var topology: TopologyRequest?
+        public var compare: String?
 
         public init(region: ToolCatalog.RegionSpec? = nil, canvasRect: ScreenRect? = nil, resetCanvasRect: Bool = false,
-                    zoom: Int? = nil, probes: [ProbeSpec] = [], topology: TopologyRequest? = nil) {
+                    zoom: Int? = nil, probes: [ProbeSpec] = [], topology: TopologyRequest? = nil, compare: String? = nil) {
             self.region = region
             self.canvasRect = canvasRect
             self.resetCanvasRect = resetCanvasRect
             self.zoom = zoom
             self.probes = probes
             self.topology = topology
+            self.compare = compare
         }
     }
 
@@ -247,7 +249,17 @@ public enum GoalArguments {
             topology = nil
         }
 
-        return LookOptions(region: region, canvasRect: canvasRect, resetCanvasRect: resetCanvasRect, zoom: zoom, probes: probes, topology: topology)
+        let compare: String?
+        if let raw = a["compare"] {
+            guard let s = raw.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+                throw Problem("`compare` must be a non-empty local image file path (got \(raw.debugText))")
+            }
+            compare = s
+        } else {
+            compare = nil
+        }
+
+        return LookOptions(region: region, canvasRect: canvasRect, resetCanvasRect: resetCanvasRect, zoom: zoom, probes: probes, topology: topology, compare: compare)
     }
 
     /// What a tool call's result says of the app after the run (`observe`); a tool call reports the changes unless

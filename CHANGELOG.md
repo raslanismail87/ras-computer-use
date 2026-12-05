@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Wave 4.2 Accuracy-First & Speed Architecture:**
+  - **Inset closed-shape area-fill compiler (`fill=<diameter>` & `$refN:layer_k:fill`):** Compiles closed shapes and decomposed color layers (raised from 8 to 48 contour loops per layer in `ReferenceDecomposer`) with even-odd hole preservation into zero-bloat inset perimeter strokes, clearance-sized pressure-tapered acute-corner medial spines, and slope-adjusted serpentine (boustrophedon) interior scanlines, plus dab-safe straight-line pacing (`maxFastStraightStepPt = 18.0` pt) on standalone 2-point lines and fills.
+  - **Polarity-safe `CanvasFrame` border guard & on-device `VisualComparison`:** Masks interior canvas pixels in `VisionPerception.extractBorderHash` and refreshes border fingerprints (`refreshCanvasBorder`) after canvas draw/click/drag steps so painting dark colors edge-to-edge never trips false `canvas frame changed` aborts while pan/zoom still invalidates immediately. Adds zero-key Apple Silicon visual fidelity comparison (`128×128` 8×8 SSIM + `±1 px` Sobel edge F1 + `3×3` regional CIELAB ΔE2000) exposed via `look(compare: "/abs/path.png")`, CLI `rcu look --compare`, and PlanDSL `visual_match [T] "/abs/path.png" [min=0.80]`.
+  - **Vision-OCR-first sibling popup targeting & cold-Electron AX grace:** Locates sibling popup dialog rows (such as Qt `AXComboBox` popups) via on-device Vision OCR (`locatePopupItem`) before inset visible-sibling fallback, replaces fixed sleeps in `choosePopupItem` with bounded event-driven waits (`waitPopupClosed`), strictly routes non-editable `AXComboBox` `set` actions through popup selection with mismatch failure, and extends cold-Electron `AXManualAccessibility` grace to `1.2 s` (`2.0 s` initial deadline, 18 attempts) before `AXEnhancedUserInterface` escalation.
+  - **Tier-0 deterministic safe selector healing & local judge parity:** Adds `<0.1 ms` zero-token `HealPolicy.deterministicMatch` (strictly unique compound-word whitespace folding and German/Nordic ASCII transliteration) ahead of `CandidateHealer` under `act(heal: "safe")`, introduces a `2.8 s` first-call cold deadline in `LocalFoundationJudge`, and aligns CLI `rcu ask` with `JudgeFactory.makeJudge` offline local-judge routing.
+
 ## 0.2.0
 
 ### Added

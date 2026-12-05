@@ -177,7 +177,7 @@ public enum ToolCatalog {
             readOnly: false, alwaysLoad: false),
         ToolDefinition(
             name: "look", title: "Look at a Mac app",
-            description: "Read app windows/controls as compact text with refs (e#, w#, m#); no key needed. Supports canvas, zoom, probe, topology. Rarely call twice: act returns diffs.",
+            description: "Inspect app UI/refs (e#, w#, m#); zero-key. Supports canvas, zoom, probe, topology, compare. Chain act diffs instead of re-looking.",
             inputSchema: [
                 "type": "object",
                 "properties": [
@@ -194,6 +194,7 @@ public enum ToolCatalog {
                     "under": ["type": "string"],
                     "canvas_rect": ["type": "string"],
                     "zoom": ["type": "integer", "enum": [2, 4]],
+                    "compare": ["type": "string"],
                     "probe": ["type": "array", "maxItems": 32, "items": ["type": "string"]],
                     "topology": [
                         "oneOf": [
@@ -308,9 +309,9 @@ public enum ToolCatalog {
     type|paste|set|select [T] "text" (\\t=Tab, \\n=Return; paste restores pasteboard)
     key|keydown|keyup <combo> · menu "A › B" [| "C › D"] · drag T T · scroll [T] dy [dx] · scroll_to T [in C] [within DUR]
     wait <ms> · launch "App" · app "App" · activate · read T -> {var} · read color T -> {v} · call "skill" · escalate "reason"
-    draw T "<svg|pts|shapes>"|$refN:ink [box=x,y,w,h] [fit=stretch] [pressure=taper|0..1] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
+    draw T "<svg|pts|shapes>"|$refN:ink|$refN:layer_k:fill [box=x,y,w,h] [fit=stretch] [fill=w] [pressure=taper|0..1] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
     Targets: e12 · w1 · m1 · canvas · r1@seed · @btn|@field|@chk|@sheet|@Role"label"#id · @"label" · text"OCR" · mark"desc" · T@(0.5,0.5) · (x,y); scopes: `inside`, near|right_of|left_of|below|above, `#1`/`#-1`, `[B2]`, `in "Win"`.
-    Conds (`and`/`or`/`!`): exists|gone|focused T · window|gone window "re" · value|contains T "s" · ocr_contains [T] "s" · style [T] "s" bold,!italic,24pt · color|region_color T "#RRGGBB" [tol=dE] · file "p" [contains "s"] · front "App" · changed [T] · check "q?" · `{=expr}`.
+    Conds (`and`/`or`/`!`): exists|gone|focused T · window|gone window "re" · value|contains T "s" · ocr_contains [T] "s" · style [T] "s" bold,!italic,24pt · color|region_color T "#RRGGBB" [tol=dE] · visual_match [T] "p" [min=s] · file "p" [contains "s"] · front "App" · changed [T] · check "q?" · `{=expr}`.
     Save: `key cmd+s -> exists @sheet`, `type "/abs/path.ext"`, `press @btn"Save" -> gone @sheet within 10s`, `done: file "/abs/path.ext"`.
     `succeeded`=`done:` proven; `completed`=steps ran.
     """

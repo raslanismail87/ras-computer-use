@@ -317,7 +317,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         // announce once per process, then wait event-driven (bounded) for the tree to populate before re-reading.
         if Self.hollowContent(result.snapshot), proactiveAnnounced || announceAssistiveClient(app.pid, toolkit: app.toolkit) {
             let startWaitNs = DispatchTime.now().uptimeNanoseconds
-            let deadline = Date().addingTimeInterval(1.5)
+            let deadline = Date().addingTimeInterval(first ? 2.0 : 1.5)
             var attempts = 0
             var escalated = false
             repeat {
@@ -329,13 +329,13 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 attempts += 1
                 if !escalated, Self.hollowContent(result.snapshot),
                    (app.toolkit == "chromium" || app.toolkit == "electron"),
-                   DispatchTime.now().uptimeNanoseconds - startWaitNs >= 500_000_000 {
+                   DispatchTime.now().uptimeNanoseconds - startWaitNs >= 1_200_000_000 {
                     escalated = true
                     if assistive.escalateIfHollow(pid: app.pid, toolkit: app.toolkit ?? "other") {
                         ensureAssistiveSweeper()
                     }
                 }
-            } while Self.hollowContent(result.snapshot) && Date() < deadline && attempts < 12
+            } while Self.hollowContent(result.snapshot) && Date() < deadline && attempts < 18
         }
         // Accessibility lists no window on another Space, and some apps list none at all: windows the app shows are still
         // listed, without elements, so that "no window" is never said of an app that has some.
@@ -844,11 +844,42 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         return await VisionPerception.verifyCanvasBorder(windowId: windowId, frame: frame)
     }
 
+    public func refreshCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> CanvasFrame {
+        guard (try? ensureScreenRecording()) != nil else { return frame }
+        return await VisionPerception.refreshCanvasBorder(windowId: windowId, frame: frame)
+    }
+
     public func analyzeCanvasTopology(windowId: UInt32, frame: CanvasFrame, gapPx: Int, previewFill: ScreenPoint?) async throws -> CanvasTopologyResult? {
         try ensureScreenRecording()
         return try await bounded(ms: 4000, "canvas topology") {
             try await VisionPerception.analyzeCanvasTopology(windowId: windowId, frame: frame, gapPx: gapPx, previewFill: previewFill)
         }
+    }
+
+    public func compareImage(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String]) async throws -> VisualComparison {
+        try ensureScreenRecording()
+        return try await bounded(ms: 4000, "visual image comparison") {
+            try await VisionPerception.compareImage(windowId: windowId, normalizedRect: normalizedRect, referencePath: referencePath, keyFiles: keyFiles)
+        }
+    }
+
+    public func locatePopupItem(windowId: UInt32, text: String) async -> ScreenPoint? {
+        guard (try? ensureScreenRecording()) != nil else { return nil }
+        guard let native = try? await Capture.windowCGImage(windowId: windowId, maxSide: 800) else { return nil }
+        let useAccurate = native.cgImage.height <= 360
+        let boxes = (try? OCR.recognize(cgImage: native.cgImage, frame: native.frame, accurate: useAccurate, splitTokens: false)) ?? []
+        let want = Resolver.fold(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !want.isEmpty else { return nil }
+        if let exact = boxes.first(where: { Resolver.fold($0.text).trimmingCharacters(in: .whitespacesAndNewlines) == want }) {
+            return exact.frame.center
+        }
+        if let pref = boxes.first(where: { Resolver.fold($0.text).trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(want) }) {
+            return pref.frame.center
+        }
+        if let contains = boxes.first(where: { Resolver.fold($0.text).trimmingCharacters(in: .whitespacesAndNewlines).contains(want) }) {
+            return contains.frame.center
+        }
+        return nil
     }
 
     /// Captures a lightweight one-shot pre-step baseline (`maxSide: 960`) for `act(image: "diff")`,
@@ -1595,32 +1626,70 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             return done(.accessibility, honored: false, note: "no item \(value) in the pop-up")
         }
         let chosen = itemLabel(item).lowercased().folding(options: [.diacriticInsensitive], locale: nil)
+        let rawLabel = itemLabel(item)
         let popupWinId = fromPopupWindow.flatMap { AX.windowId($0) }
-        var clickedItem = false
-        if AX.perform(item, kAXPressAction) != .success {
-            if AX.isSettable(item, kAXSelectedAttribute) {
-                AX.set(item, kAXSelectedAttribute, kCFBooleanTrue)
-            } else if let f = AX.frame(item), !f.isEmpty {
-                _ = try? await pointer(.click(f.center, button: .left, count: 1, modifiers: []), app: app, preference: preference, window: popupWinId ?? window, start: start)
-                clickedItem = true
+        func waitPopupClosed(id: UInt32, withinMs: Double) async -> Bool {
+            let limit = DispatchTime.now().uptimeNanoseconds + UInt64(withinMs * 1_000_000)
+            while DispatchTime.now().uptimeNanoseconds < limit {
+                if WindowServer.windowExists(id: id) == false { return true }
+                let cur = (AX.string(el, kAXValueAttribute) ?? AX.string(el, kAXTitleAttribute) ?? "").lowercased().folding(options: [.diacriticInsensitive], locale: nil)
+                if cur.hasPrefix(want) || cur == chosen { return true }
+                await Self.waitForTreePopulation(pid: app.pid, withinMs: 15)
             }
-        } else if fromPopupWindow != nil, let f = AX.frame(item), !f.isEmpty {
-            // Qt popup AXStaticText rows sometimes return .success on AXPress without closing the popup dialog.
-            try? await Task.sleep(nanoseconds: 60_000_000)
-            if let popId = popupWinId, WindowServer.windowExists(id: popId) == true {
+            return WindowServer.windowExists(id: id) == false
+        }
+        var clickedItem = false
+        let liveItemFrame: ScreenRect? = {
+            guard let f = AX.frame(item), !f.isEmpty else { return nil }
+            if let popWin = fromPopupWindow, let popFrame = AX.frame(popWin), !popFrame.isEmpty {
+                return popFrame.contains(f.center) ? f : nil
+            }
+            return f
+        }()
+        if fromPopupWindow != nil, let popId = popupWinId {
+            // Qt/custom sibling popup dialogs: prefer exact Vision OCR row hit or live in-bounds frame before AXPress,
+            // because AXPress on Qt AXStaticText often succeeds without closing the popup or shifts selection.
+            if let f = liveItemFrame {
                 _ = try? await pointer(.click(f.center, button: .left, count: 1, modifiers: []), app: app, preference: preference, window: popId, start: start)
+                clickedItem = true
+            } else if let ocrPt = await locatePopupItem(windowId: popId, text: rawLabel.isEmpty ? value : rawLabel) {
+                _ = try? await pointer(.click(ocrPt, button: .left, count: 1, modifiers: []), app: app, preference: preference, window: popId, start: start)
                 clickedItem = true
             }
         }
-        // Fallback for Qt QComboBox popup windows whose internal AXStaticText options lack live frames:
-        // estimate the item's row center inside the visible popup dialog frame by sibling index.
+        if !clickedItem {
+            if AX.perform(item, kAXPressAction) != .success {
+                if AX.isSettable(item, kAXSelectedAttribute) {
+                    AX.set(item, kAXSelectedAttribute, kCFBooleanTrue)
+                } else if let f = liveItemFrame ?? AX.frame(item), !f.isEmpty {
+                    _ = try? await pointer(.click(f.center, button: .left, count: 1, modifiers: []), app: app, preference: preference, window: popupWinId ?? window, start: start)
+                    clickedItem = true
+                }
+            } else if let popId = popupWinId {
+                let closed = await waitPopupClosed(id: popId, withinMs: 80)
+                if !closed, let pt = await locatePopupItem(windowId: popId, text: rawLabel.isEmpty ? value : rawLabel) ?? liveItemFrame?.center {
+                    _ = try? await pointer(.click(pt, button: .left, count: 1, modifiers: []), app: app, preference: preference, window: popId, start: start)
+                    clickedItem = true
+                }
+            }
+        }
+        // Final fallback when a sibling popup dialog is still open and neither live item frames nor Vision OCR matched:
+        // estimate the item's row center inside the inset popup dialog frame using visible sibling order.
         if !clickedItem, let popWin = fromPopupWindow, let popFrame = AX.frame(popWin), !popFrame.isEmpty {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-            let stillOpen = popupWinId.map { WindowServer.windowExists(id: $0) == true } ?? false
+            let stillOpen: Bool
+            if let popId = popupWinId {
+                stillOpen = !(await waitPopupClosed(id: popId, withinMs: 50))
+            } else {
+                stillOpen = false
+            }
             if stillOpen {
-                let siblings = collectPopupItems(from: el)
+                let allSiblings = collectPopupItems(from: el)
+                let visibleSiblings = allSiblings.filter { AX.frame($0).map { !$0.isEmpty } ?? true }
+                let siblings = visibleSiblings.contains(where: { itemLabel($0).lowercased().folding(options: [.diacriticInsensitive], locale: nil) == chosen }) ? visibleSiblings : allSiblings
                 if !siblings.isEmpty, let idx = siblings.firstIndex(where: { itemLabel($0).lowercased().folding(options: [.diacriticInsensitive], locale: nil) == chosen }) {
-                    let rowY = popFrame.minY + popFrame.height * (Double(idx) + 0.5) / Double(siblings.count)
+                    let insetY = min(6.0, popFrame.height * 0.06)
+                    let usableH = max(1.0, popFrame.height - 2.0 * insetY)
+                    let rowY = popFrame.minY + insetY + usableH * (Double(idx) + 0.5) / Double(siblings.count)
                     _ = try? await pointer(.click(ScreenPoint(x: popFrame.center.x, y: rowY), button: .left, count: 1, modifiers: []),
                                            app: app, preference: preference, window: popupWinId ?? window, start: start)
                 }
@@ -1628,10 +1697,12 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         }
         // The pop-up shows the item once the app handled the press (Qt updates it a little later).
         var folded = ""
-        for attempt in 0..<20 {
-            if attempt > 0 { try? await Task.sleep(nanoseconds: 30_000_000) }
+        let readbackDeadline = DispatchTime.now().uptimeNanoseconds + 600_000_000
+        while true {
             folded = (AX.string(el, kAXValueAttribute) ?? AX.string(el, kAXTitleAttribute) ?? "").lowercased().folding(options: [.diacriticInsensitive], locale: nil)
             if folded.hasPrefix(want) || folded == chosen { break }
+            if DispatchTime.now().uptimeNanoseconds >= readbackDeadline { break }
+            await Self.waitForTreePopulation(pid: app.pid, withinMs: 30)
         }
         return done(.accessibility, honored: folded.hasPrefix(want) || want.hasPrefix("*.") && folded == chosen)
     }

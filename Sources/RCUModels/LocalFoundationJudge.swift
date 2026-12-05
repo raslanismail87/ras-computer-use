@@ -15,9 +15,19 @@ import FoundationModels
 /// so older macOS SDKs and runtimes compile cleanly and degrade to `.unavailable` / `nil`.
 public final class LocalFoundationJudge: Judge, CandidateHealer, Sendable {
     public static let modelName = "apple/foundation-models-local"
+    /// Cold first-call healing deadline (macOS 27 `LanguageModelSession` cold start is ~1.5–1.8 s).
+    public static let coldHealDeadlineMs = 2_800
+
+    private final class WarmTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var warmed = false
+        var isWarm: Bool { lock.withLock { warmed } }
+        func markWarm() { lock.withLock { warmed = true } }
+    }
 
     public let deadlineSeconds: TimeInterval
     public let minConfidence: Double
+    private let warmTracker = WarmTracker()
 
     public init(deadlineSeconds: TimeInterval = 4.0, minConfidence: Double = HealPolicy.minConfidence) {
         self.deadlineSeconds = deadlineSeconds
@@ -243,7 +253,8 @@ private extension LocalFoundationJudge {
         guard model.isAvailable else { return nil }
 
         let promptText = Self.formatHealPrompt(query: query, roleHint: roleHint, candidates: candidates)
-        let deadlineNs = Int64(deadlineMs) * 1_000_000
+        let effectiveDeadlineMs = warmTracker.isWarm ? deadlineMs : max(deadlineMs, Self.coldHealDeadlineMs)
+        let deadlineNs = Int64(effectiveDeadlineMs) * 1_000_000
 
         do {
             let output: LocalHealOutput = try await runWithDeadline(nanoseconds: deadlineNs) {
@@ -252,6 +263,7 @@ private extension LocalFoundationJudge {
                 let resp = try await session.respond(to: promptText, generating: LocalHealOutput.self, options: options)
                 return resp.content
             }
+            warmTracker.markWarm()
 
             let idx = output.candidateIndex
             let conf = Self.clampUnit(output.confidence)

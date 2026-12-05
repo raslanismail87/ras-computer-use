@@ -2,6 +2,7 @@ import Accelerate
 import CoreGraphics
 import CoreText
 import Foundation
+import ImageIO
 import RCUCore
 @preconcurrency import Vision
 
@@ -1450,15 +1451,42 @@ enum VisionPerception {
         return VisualMark.ncc(frame.borderHash, liveHash) >= 0.80
     }
 
-    /// Extracts a 1024-byte (4 × 16×16) grayscale border fingerprint at the 4 corners of `normalizedRect`.
+    /// Refreshes `frame`'s `borderHash` and `CanvasBorderCache` from the live window if its size is unchanged (±2 pt).
+    static func refreshCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> CanvasFrame {
+        guard let native = try? await Capture.windowCGImage(windowId: windowId, maxSide: 1024) else {
+            return frame
+        }
+        guard abs(Double(native.windowFrame.width) - frame.windowFrame.width) <= 2.0,
+              abs(Double(native.windowFrame.height) - frame.windowFrame.height) <= 2.0 else {
+            return frame
+        }
+        var updated = frame
+        updated.borderHash = extractBorderHash(from: native.cgImage, normalizedRect: frame.normalizedRect)
+        let hostTimeNs = WindowPulse.hostTimeNs()
+        let epoch = await WindowStreamPool.shared.epoch(for: CGWindowID(windowId))
+        CanvasBorderCache.shared.store(
+            windowId: windowId,
+            rect: updated.normalizedRect,
+            hash: updated.borderHash,
+            hostTimeNs: hostTimeNs,
+            epoch: epoch
+        )
+        return updated
+    }
+
+    /// Extracts a 1024-byte (4 × 16×16) polarity-invariant corner border fingerprint at the 4 corners of `normalizedRect`.
+    /// Uses unsigned gradient magnitude (`|dx| + |dy|`) with deep interior canvas pixels zeroed out, so flipping the
+    /// canvas from white (`255`) to pure black (`0`) or painting dark colors right up to the edges on a flat gray
+    /// pasteboard keeps the exact same positive L-shaped border ridge (NCC ≈ 1.0), while pan/zoom/resize/tab-switch
+    /// shifts the border seam off center and invalidates immediately.
     static func extractBorderHash(from cg: CGImage, normalizedRect: ScreenRect) -> [UInt8] {
-        let w = Double(max(1, cg.width))
-        let h = Double(max(1, cg.height))
         let proxy = patchProxyImage(from: cg, origin: ScreenPoint(x: 0, y: 0), scale: 1.0)
-        let sx = normalizedRect.x * w
-        let sy = normalizedRect.y * h
-        let sw = normalizedRect.width * w
-        let sh = normalizedRect.height * h
+        let pw = Double(max(1, proxy.width))
+        let ph = Double(max(1, proxy.height))
+        let sx = normalizedRect.x * pw
+        let sy = normalizedRect.y * ph
+        let sw = normalizedRect.width * pw
+        let sh = normalizedRect.height * ph
         let radius = max(8.0, min(24.0, 0.06 * min(sw, sh)))
         let corners: [ScreenPoint] = [
             ScreenPoint(x: sx, y: sy),
@@ -1468,11 +1496,272 @@ enum VisionPerception {
         ]
         var hash: [UInt8] = []
         hash.reserveCapacity(1024)
-        for pt in corners {
+        for (cornerIdx, pt) in corners.enumerated() {
             let patchRect = ScreenRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
-            hash.append(contentsOf: VisualMark.patch16x16(from: proxy, rect: patchRect, borderPt: 0))
+            var edge = unsignedRGBEdgePatch16x16(from: proxy, rect: patchRect)
+            // Zero out the deep interior canvas quadrant (>= 2.5 patch cells inside the corner) so interior
+            // brushwork never disturbs the seam+exterior fingerprint.
+            for y in 0..<16 {
+                for x in 0..<16 {
+                    let deepInterior: Bool
+                    switch cornerIdx {
+                    case 0: deepInterior = (x >= 9 && y >= 9) // top-left
+                    case 1: deepInterior = (x <= 5 && y >= 9) // top-right
+                    case 2: deepInterior = (x >= 9 && y <= 5) // bottom-left
+                    default: deepInterior = (x <= 5 && y <= 5) // bottom-right
+                    }
+                    if deepInterior { edge[y * 16 + x] = 0 }
+                }
+            }
+            hash.append(contentsOf: edge)
         }
         return hash
+    }
+
+    /// Computes a polarity-invariant `16×16` L-infinity RGB edge magnitude patch (`max(|dR|,|dG|,|dB|)` across X and Y)
+    /// so mid-luminance saturated paints (e.g. sky blue `#2E8AD8` against `#808080` pasteboard) preserve strong border
+    /// ridges just like white or black sheets.
+    private static func unsignedRGBEdgePatch16x16(from image: CapturedImage, rect: ScreenRect) -> [UInt8] {
+        guard image.width > 0, image.height > 0, image.pixels.count >= image.width * image.height * 4 else {
+            return [UInt8](repeating: 0, count: 256)
+        }
+        var rgb = [UInt8](repeating: 0, count: 256 * 3)
+        let w = image.width, h = image.height
+        for py in 0..<16 {
+            let sy = rect.minY + (Double(py) + 0.5) * rect.height / 16.0
+            let iy = max(0, min(h - 1, Int(sy.rounded(.down))))
+            for px in 0..<16 {
+                let sx = rect.minX + (Double(px) + 0.5) * rect.width / 16.0
+                let ix = max(0, min(w - 1, Int(sx.rounded(.down))))
+                let src = (iy * w + ix) * 4
+                let dst = (py * 16 + px) * 3
+                rgb[dst] = image.pixels[src]
+                rgb[dst + 1] = image.pixels[src + 1]
+                rgb[dst + 2] = image.pixels[src + 2]
+            }
+        }
+        var out = [UInt8](repeating: 0, count: 256)
+        for y in 0..<16 {
+            let ym = max(0, y - 1), yp = min(15, y + 1)
+            for x in 0..<16 {
+                let xm = max(0, x - 1), xp = min(15, x + 1)
+                let lx = (y * 16 + xm) * 3, rx = (y * 16 + xp) * 3
+                let uy = (ym * 16 + x) * 3, dy = (yp * 16 + x) * 3
+                let gx = max(
+                    abs(Int(rgb[rx]) - Int(rgb[lx])),
+                    max(abs(Int(rgb[rx + 1]) - Int(rgb[lx + 1])), abs(Int(rgb[rx + 2]) - Int(rgb[lx + 2])))
+                )
+                let gy = max(
+                    abs(Int(rgb[dy]) - Int(rgb[uy])),
+                    max(abs(Int(rgb[dy + 1]) - Int(rgb[uy + 1])), abs(Int(rgb[dy + 2]) - Int(rgb[uy + 2])))
+                )
+                let mag = gx + gy
+                out[y * 16 + x] = mag < 8 ? 0 : UInt8(min(255, mag * 4))
+            }
+        }
+        return out
+    }
+
+    // MARK: - Zero-Key Visual Comparison (SSIM + Sobel Edge F1 + 3x3 CIELAB ΔE2000)
+
+    /// Captures `windowId` (cropped to `normalizedRect` when given), safely loads `referencePath`,
+    /// and returns structural/perceptual similarity telemetry (`score`, `ssim`, `edgeF1`, `meanDeltaE`, `worstRegions`).
+    static func compareImage(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String]) async throws -> VisualComparison {
+        let refData = try ReferenceDecomposer.loadSafeImageData(at: referencePath, keyFiles: keyFiles)
+        guard let src = CGImageSourceCreateWithData(refData as CFData, nil),
+              let refCG = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            throw DesktopError.failed("compare: could not decode reference image at \(referencePath)")
+        }
+        let live = try await Capture.windowCGImage(windowId: windowId, maxSide: 1024, normalizedRect: normalizedRect)
+        return compareImages(live: live.cgImage, reference: refCG)
+    }
+
+    /// Deterministic pure-CoreGraphics structural and perceptual comparison between two `CGImage`s (`128×128` grid).
+    static func compareImages(live: CGImage, reference: CGImage) -> VisualComparison {
+        let dim = 128
+        let a = resampleRGBA8(live, width: dim, height: dim)
+        let b = resampleRGBA8(reference, width: dim, height: dim)
+        let count = dim * dim
+
+        var lumaA = [Double](repeating: 0, count: count)
+        var lumaB = [Double](repeating: 0, count: count)
+        for i in 0..<count {
+            let o = i * 4
+            lumaA[i] = 0.299 * Double(a[o]) + 0.587 * Double(a[o + 1]) + 0.114 * Double(a[o + 2])
+            lumaB[i] = 0.299 * Double(b[o]) + 0.587 * Double(b[o + 1]) + 0.114 * Double(b[o + 2])
+        }
+
+        // 1. 8x8 block luminance SSIM across the 16x16 block grid.
+        let c1 = 6.5025
+        let c2 = 58.5225
+        var ssimSum = 0.0
+        var blockCount = 0
+        for by in stride(from: 0, to: dim, by: 8) {
+            for bx in stride(from: 0, to: dim, by: 8) {
+                var meanA = 0.0, meanB = 0.0
+                for dy in 0..<8 {
+                    let row = (by + dy) * dim + bx
+                    for dx in 0..<8 {
+                        meanA += lumaA[row + dx]
+                        meanB += lumaB[row + dx]
+                    }
+                }
+                meanA /= 64.0
+                meanB /= 64.0
+                var varA = 0.0, varB = 0.0, cov = 0.0
+                for dy in 0..<8 {
+                    let row = (by + dy) * dim + bx
+                    for dx in 0..<8 {
+                        let da = lumaA[row + dx] - meanA
+                        let db = lumaB[row + dx] - meanB
+                        varA += da * da
+                        varB += db * db
+                        cov += da * db
+                    }
+                }
+                varA /= 64.0
+                varB /= 64.0
+                cov /= 64.0
+                let num = (2.0 * meanA * meanB + c1) * (2.0 * cov + c2)
+                let den = (meanA * meanA + meanB * meanB + c1) * (varA + varB + c2)
+                let s = den > 1e-12 ? (num / den) : 1.0
+                ssimSum += max(0.0, min(1.0, s))
+                blockCount += 1
+            }
+        }
+        let ssim = blockCount > 0 ? ssimSum / Double(blockCount) : 1.0
+
+        // 2. Sobel edge structure F1 with +/-1 px tolerance dilation.
+        func edgeMask(_ luma: [Double]) -> [UInt8] {
+            var mag = [Double](repeating: 0, count: count)
+            var sum = 0.0
+            for y in 1..<(dim - 1) {
+                for x in 1..<(dim - 1) {
+                    let tl = luma[(y - 1) * dim + (x - 1)], tc = luma[(y - 1) * dim + x], tr = luma[(y - 1) * dim + (x + 1)]
+                    let ml = luma[y * dim + (x - 1)], mr = luma[y * dim + (x + 1)]
+                    let bl = luma[(y + 1) * dim + (x - 1)], bc = luma[(y + 1) * dim + x], br = luma[(y + 1) * dim + (x + 1)]
+                    let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br
+                    let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br
+                    let m = hypot(gx, gy) * 0.25
+                    mag[y * dim + x] = m
+                    sum += m
+                }
+            }
+            let mean = sum / Double((dim - 2) * (dim - 2))
+            let thresh = max(18.0, mean * 1.35)
+            var mask = [UInt8](repeating: 0, count: count)
+            for i in 0..<count where mag[i] >= thresh { mask[i] = 1 }
+            return mask
+        }
+        func dilate1(_ mask: [UInt8]) -> [UInt8] {
+            var out = [UInt8](repeating: 0, count: count)
+            for y in 1..<(dim - 1) {
+                for x in 1..<(dim - 1) {
+                    if mask[y * dim + x] == 1 {
+                        for dy in -1...1 {
+                            for dx in -1...1 {
+                                out[(y + dy) * dim + (x + dx)] = 1
+                            }
+                        }
+                    }
+                }
+            }
+            return out
+        }
+        let edgesA = edgeMask(lumaA)
+        let edgesB = edgeMask(lumaB)
+        let dilA = dilate1(edgesA)
+        let dilB = dilate1(edgesB)
+        var countA = 0, countB = 0, hitA = 0, hitB = 0
+        for i in 0..<count {
+            if edgesA[i] == 1 {
+                countA += 1
+                if dilB[i] == 1 { hitA += 1 }
+            }
+            if edgesB[i] == 1 {
+                countB += 1
+                if dilA[i] == 1 { hitB += 1 }
+            }
+        }
+        let edgeF1: Double
+        if countA == 0 && countB == 0 {
+            edgeF1 = 1.0
+        } else if countA == 0 || countB == 0 {
+            edgeF1 = 0.0
+        } else {
+            let prec = Double(hitA) / Double(countA)
+            let rec = Double(hitB) / Double(countB)
+            edgeF1 = (prec + rec) > 1e-9 ? (2.0 * prec * rec / (prec + rec)) : 0.0
+        }
+
+        // 3. 3x3 grid regional CIELAB ΔE2000 perceptual color error (per-pixel mean inside each region).
+        let regionNames = [
+            "top-left", "top", "top-right",
+            "left", "center", "right",
+            "bottom-left", "bottom", "bottom-right",
+        ]
+        var regionErrors: [VisualComparison.RegionError] = []
+        var totalDE = 0.0
+        var totalSamples = 0
+        for gy in 0..<3 {
+            let y0 = gy * dim / 3
+            let y1 = (gy + 1) * dim / 3
+            for gx in 0..<3 {
+                let x0 = gx * dim / 3
+                let x1 = (gx + 1) * dim / 3
+                var cellDE = 0.0
+                var cellN = 0
+                for y in stride(from: y0, to: y1, by: 2) {
+                    for x in stride(from: x0, to: x1, by: 2) {
+                        let o = (y * dim + x) * 4
+                        let dE = ColourSample.deltaE2000(
+                            (r: Int(a[o]), g: Int(a[o + 1]), b: Int(a[o + 2])),
+                            (r: Int(b[o]), g: Int(b[o + 1]), b: Int(b[o + 2]))
+                        )
+                        cellDE += dE
+                        cellN += 1
+                    }
+                }
+                let meanCell = cellN > 0 ? cellDE / Double(cellN) : 0.0
+                totalDE += cellDE
+                totalSamples += cellN
+                if meanCell >= 3.0 {
+                    regionErrors.append(VisualComparison.RegionError(name: regionNames[gy * 3 + gx], deltaE: meanCell))
+                }
+            }
+        }
+        let meanDeltaE = totalSamples > 0 ? totalDE / Double(totalSamples) : 0.0
+        regionErrors.sort { $0.deltaE > $1.deltaE }
+        let colorSim = max(0.0, 1.0 - meanDeltaE / 35.0)
+        let score = max(0.0, min(1.0, 0.45 * ssim + 0.35 * edgeF1 + 0.20 * colorSim))
+        return VisualComparison(
+            score: score,
+            ssim: ssim,
+            edgeF1: edgeF1,
+            meanDeltaE: meanDeltaE,
+            worstRegions: Array(regionErrors.prefix(3))
+        )
+    }
+
+    private static func resampleRGBA8(_ cg: CGImage, width: Int, height: Int) -> [UInt8] {
+        var buf = [UInt8](repeating: 255, count: width * height * 4)
+        buf.withUnsafeMutableBytes { raw in
+            if let ctx = CGContext(
+                data: raw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            }
+        }
+        return buf
     }
 
     private static func clampNormalizedRect(_ r: ScreenRect) -> ScreenRect {

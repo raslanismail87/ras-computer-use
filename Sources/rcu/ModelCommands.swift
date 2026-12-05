@@ -75,7 +75,15 @@ struct Ask: AsyncParsableCommand {
     @Option var maxSide = 1024
 
     func run() async throws {
-        if DecisionScreenChecker.remoteImagesDisabled { throw ValidationError("remote images are disabled by RCU_NO_REMOTE_IMAGES") }
+        let client = try? Models.client()
+        let activeJudge = JudgeFactory.makeJudge(remoteClient: client)
+        guard let activeJudge else {
+            throw ValidationError("no visual judge available: set OPENROUTER_API_KEY or enable RCU_LOCAL_JUDGE=1 on macOS 27+")
+        }
+        let isLocalJudge = activeJudge is LocalFoundationJudge
+        if !isLocalJudge && DecisionScreenChecker.remoteImagesDisabled {
+            throw ValidationError("remote images are disabled by RCU_NO_REMOTE_IMAGES (enable RCU_LOCAL_JUDGE=1 on macOS 27+ for offline local evaluation)")
+        }
         let target = try await desktop.resolveApp(app)
         let t0 = DispatchTime.now()
         let cap = try await desktop.capture(.window(target, windowId: await focusedWindowId(target)))
@@ -90,8 +98,9 @@ struct Ask: AsyncParsableCommand {
             questions.append(.choice("c\(i + 1)", parts[0], opts))
         }
         guard !questions.isEmpty else { throw ValidationError("give at least one --yes or --choice") }
-        let verdict = try await Models.judge().decide(state: [.text("Screenshot of the \(target.name) window."), .jpeg(jpeg)],
-                                                      questions: questions, sessionId: try Models.client().sessionId)
+        let sessionId = (try? Models.client().sessionId) ?? UUID().uuidString
+        let verdict = try await activeJudge.decide(state: [.text("Screenshot of the \(target.name) window."), .jpeg(jpeg)],
+                                                   questions: questions, sessionId: sessionId)
         for q in questions {
             switch verdict.answers[q.name] {
             case .yesNo(let p): print("\(q.instructions) → \(p >= 0.5 ? "yes" : "no") (p(yes)=\(String(format: "%.2f", p)))")

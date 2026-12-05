@@ -137,6 +137,11 @@ public enum GoalPresentation {
         results.map(\.summaryLine)
     }
 
+    /// Concise 1-line `compare:` summary for `look(compare: ...)` output.
+    public static func compareLine(_ comparison: VisualComparison) -> String {
+        comparison.summaryLine
+    }
+
     /// Compact `r# seed=...`, `gaps:`, and `preview_fill:` lines for `look(topology: ...)` output.
     public static func topologyLines(_ topology: CanvasTopologyResult, frame: CanvasFrame? = nil) -> [String] {
         var lines: [String] = []

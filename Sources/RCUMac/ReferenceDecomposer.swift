@@ -352,7 +352,7 @@ public enum ReferenceDecomposer {
                 width: workW,
                 height: workH,
                 viewBoxH: viewBoxH,
-                maxLoops: 8
+                maxLoops: 48
             )
 
             rawLayers.append(DecomposedColorLayer(

@@ -255,6 +255,108 @@ public enum HealPolicy {
         return out
     }
 
+    /// Tier-0 deterministic safe selector recovery (`< 0.1 ms`, zero model tokens, strict uniqueness invariant).
+    /// Runs ONLY on candidates that already passed `filterSafeCandidates`. Resolves unambiguous compound-word,
+    /// diacritic, and German/Nordic ASCII transliteration variants (e.g. `"Originalgroesse"` -> `"Originalgröße"`,
+    /// `"Toggle Primary Sidebar"` -> `"Toggle Primary Side Bar"`), and strictly returns `nil` on any tie.
+    public static func deterministicMatch(
+        query: String,
+        roleHint: String?,
+        candidates: [HealCandidate]
+    ) -> HealResult? {
+        let qTokens = canonicalTokens(query)
+        let qCompact = qTokens.joined()
+        guard qCompact.count >= 3 else { return nil }
+
+        let buttonFamily: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXMenuButton", "AXPopUpButton"]
+        let pool: [HealCandidate]
+        if let hint = roleHint, !hint.isEmpty {
+            let exactRole = candidates.filter { $0.role == hint }
+            if !exactRole.isEmpty {
+                pool = exactRole
+            } else if buttonFamily.contains(hint) {
+                pool = candidates.filter { buttonFamily.contains($0.role) }
+            } else {
+                pool = candidates
+            }
+        } else {
+            pool = candidates
+        }
+        guard !pool.isEmpty else { return nil }
+
+        // Rule 1: Unique exact canonical compact match on label or identifier.
+        let exactMatches = pool.filter { c in
+            let labelCompact = canonicalTokens(c.label).joined()
+            if labelCompact == qCompact { return true }
+            if let id = c.identifier, !id.isEmpty, canonicalTokens(id).joined() == qCompact { return true }
+            return false
+        }
+        if exactMatches.count == 1, let chosen = exactMatches.first {
+            return HealResult(
+                candidateIndex: chosen.index,
+                originalQuery: query,
+                resolvedRef: chosen.ref,
+                resolvedLabel: chosen.label,
+                confidence: 0.95,
+                reason: "canonical-exact"
+            )
+        }
+        if exactMatches.count > 1 { return nil }
+
+        // Rule 2: Unique high-overlap token Jaccard match (>= 0.85 with >= 0.25 margin over runner-up).
+        let qSet = Set(qTokens)
+        guard !qSet.isEmpty else { return nil }
+        var scored: [(HealCandidate, Double)] = []
+        scored.reserveCapacity(pool.count)
+        for c in pool {
+            let cSet = Set(canonicalTokens(c.label))
+            guard !cSet.isEmpty else { continue }
+            let inter = qSet.intersection(cSet).count
+            let union = qSet.union(cSet).count
+            let jaccard = union > 0 ? Double(inter) / Double(union) : 0.0
+            scored.append((c, jaccard))
+        }
+        scored.sort { $0.1 > $1.1 }
+        if let best = scored.first, best.1 >= 0.85 {
+            let second = scored.count > 1 ? scored[1].1 : 0.0
+            if best.1 - second >= 0.25 {
+                return HealResult(
+                    candidateIndex: best.0.index,
+                    originalQuery: query,
+                    resolvedRef: best.0.ref,
+                    resolvedLabel: best.0.label,
+                    confidence: 0.88,
+                    reason: "token-unique"
+                )
+            }
+        }
+        return nil
+    }
+
+    private static func canonicalTokens(_ raw: String) -> [String] {
+        var s = raw.lowercased()
+        let transliterations: [(String, String)] = [
+            ("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss"),
+            ("æ", "ae"), ("ø", "oe"), ("å", "aa"),
+        ]
+        for (from, to) in transliterations {
+            s = s.replacingOccurrences(of: from, with: to)
+        }
+        s = s.folding(options: [.diacriticInsensitive, .widthInsensitive], locale: nil)
+        var tokens: [String] = []
+        var current = ""
+        for ch in s {
+            if ch.isLetter || ch.isNumber {
+                current.append(ch)
+            } else if !current.isEmpty {
+                tokens.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty { tokens.append(current) }
+        return tokens
+    }
+
     private static func matchesAny(texts: [String], phrases: [String]) -> Bool {
         for raw in texts {
             let norm = SafetyGate.normalized(SafetyGate.words(raw))

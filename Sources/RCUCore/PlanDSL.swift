@@ -254,6 +254,10 @@ public enum PlanDSL {
             case .ocrContains(let t, let s):
                 checkTargetExprs(t, label: label)
                 if let v = exprVar(in: s, allowNumericSanitized: true) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            case .visualMatch(let t, let path, _):
+                checkTargetExprs(t, label: label)
+                if let v = placeholderVar(in: path) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in visual_match path") }
+                if let v = exprVar(in: path) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
             case .styled(let t, let s, let traits):
                 checkTargetExprs(t, label: label)
                 if let v = exprVar(in: s) ?? traits.lazy.compactMap({ exprVar(in: $0) }).first {
@@ -1219,6 +1223,24 @@ public enum PlanDSL {
             }
             guard let text = quoted, !text.isEmpty else { throw LineError("ocr_contains needs a quoted text") }
             condition = .ocrContains(t, text)
+        case "visual_match":
+            var t = try target(&tokens, required: false)
+            var quoted = string(&tokens)
+            if quoted == nil, let label = t?.label, t?.role != nil, t?.fallbacks.isEmpty == true, t?.scope == nil {
+                quoted = label
+                t?.label = nil
+            }
+            guard let path = quoted, !path.isEmpty else { throw LineError("visual_match needs a quoted reference image path") }
+            var minScore = 0.80
+            if case .word(let w)? = tokens.first, w.lowercased().hasPrefix("min=") {
+                tokens.removeFirst()
+                let rawMin = String(w.dropFirst(4))
+                guard let m = Double(rawMin), m.isFinite, m > 0, m <= 1.0 else {
+                    throw LineError("visual_match min= needs a finite number in (0, 1], got '\(rawMin)'")
+                }
+                minScore = m
+            }
+            condition = .visualMatch(t, path, minScore)
         case "check":
             let question = text(&tokens)
             condition = question.flatMap { q in

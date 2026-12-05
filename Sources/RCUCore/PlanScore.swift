@@ -172,7 +172,7 @@ public enum PlanScore {
             case .exists(let t)?, .gone(let t)?, .valueEquals(let t, _)?, .contains(let t, _)?, .focused(let t)?,
                  .colorIs(let t, _)?, .regionColor(let t, _)?:
                 add(t)
-            case .regionChanged(let t)?, .styled(let t, _, _)?, .ocrContains(let t, _)?:
+            case .regionChanged(let t)?, .styled(let t, _, _)?, .ocrContains(let t, _)?, .visualMatch(let t, _, _)?:
                 add(t)
             case .all(let cs)?, .any(let cs)?:
                 cs.forEach { add($0) }
@@ -879,7 +879,7 @@ public enum PlanScore {
             case .exists(let t)?, .gone(let t)?, .valueEquals(let t, _)?, .contains(let t, _)?, .focused(let t)?,
                  .colorIs(let t, _)?, .regionColor(let t, _)?:
                 return target(t)
-            case .regionChanged(let t)?, .styled(let t, _, _)?, .ocrContains(let t, _)?:
+            case .regionChanged(let t)?, .styled(let t, _, _)?, .ocrContains(let t, _)?, .visualMatch(let t, _, _)?:
                 return target(t)
             case .all(let cs)?, .any(let cs)?: return cs.contains { condition($0) }
             case .not(let inner)?: return condition(inner)

@@ -143,7 +143,7 @@ public struct DecomposedReference: Codable, Hashable, Sendable {
                     ? "none"
                     : "[\(seedStrs.joined(separator: ", "))]\(moreSeeds)"
                 lines.append(
-                    "  $\(tag):layer_\(layer.index) \(layer.hex) area=\(pct) clearance=\(clr)px strokes=\(layer.strokes.count) seeds=\(seedsPart) ($\(tag):layer_\(layer.index):seeds)"
+                    "  $\(tag):layer_\(layer.index) \(layer.hex) area=\(pct) clearance=\(clr)px strokes=\(layer.strokes.count) seeds=\(seedsPart) ($\(tag):layer_\(layer.index):fill, $\(tag):layer_\(layer.index):seeds)"
                 )
             }
             if layers.count > 16 {
@@ -225,7 +225,14 @@ public final class StrokeBank: @unchecked Sendable {
         parseToken(token) != nil
     }
 
-    /// Resolves a stroke token (`$ref1:ink`, `$ref1:ink[0..15]`, `$ref1:layer_2`, `$ref1:layer_2[0..4]`)
+    /// Whether `token` explicitly requests closed-shape area fill (`$refN:layer_k:fill[...]`).
+    public static func isLayerFillToken(_ token: String) -> Bool {
+        guard let parsed = parseToken(token) else { return false }
+        if case .layerFill = parsed.target { return true }
+        return false
+    }
+
+    /// Resolves a stroke token (`$ref1:ink`, `$ref1:ink[0..15]`, `$ref1:layer_2`, `$ref1:layer_2:fill`, `$ref1:layer_2[0..4]`)
     /// into its purely geometric `[DecomposedStroke]` array. Returns `nil` for invalid syntax,
     /// unknown/evicted refs, `:seeds` tokens, or out-of-range slices.
     public func resolve(_ token: String) -> [DecomposedStroke]? {
@@ -236,7 +243,7 @@ public final class StrokeBank: @unchecked Sendable {
             switch parsed.target {
             case .ink:
                 source = ref.inkStrokes
-            case .layer(let layerIndex):
+            case .layer(let layerIndex), .layerFill(let layerIndex):
                 guard let layer = ref.layers.first(where: { $0.index == layerIndex }) else {
                     return nil
                 }
@@ -275,6 +282,7 @@ public final class StrokeBank: @unchecked Sendable {
     private enum TokenTarget: Equatable {
         case ink
         case layer(Int)
+        case layerFill(Int)
         case layerSeeds(Int)
     }
 
@@ -322,6 +330,18 @@ public final class StrokeBank: @unchecked Sendable {
                 let numPart = afterLayer.dropLast(6)
                 guard let idx = parsePositiveOrZeroInt(numPart) else { return nil }
                 return ParsedToken(refId: refId, target: .layerSeeds(idx), slice: nil)
+            }
+            if let fillRange = afterLayer.range(of: ":fill") {
+                let numPart = afterLayer[..<fillRange.lowerBound]
+                let suffix = afterLayer[fillRange.upperBound...]
+                guard let idx = parsePositiveOrZeroInt(numPart) else { return nil }
+                if suffix.isEmpty {
+                    return ParsedToken(refId: refId, target: .layerFill(idx), slice: nil)
+                }
+                if suffix.first == "[", let slice = parseSlice(suffix) {
+                    return ParsedToken(refId: refId, target: .layerFill(idx), slice: slice)
+                }
+                return nil
             }
             if let bracketIdx = afterLayer.firstIndex(of: "[") {
                 let numPart = afterLayer[..<bracketIdx]

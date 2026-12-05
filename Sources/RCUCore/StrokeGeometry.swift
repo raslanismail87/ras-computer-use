@@ -68,11 +68,13 @@ public enum StrokeGeometry {
         public var dwellEndTicks: Int?
         /// Optional override for closed-path overlap distance in points (nil = `2.5` on `.smooth` closed paths, else `0`).
         public var closureOverlapPt: Double?
+        /// Optional brush diameter (in viewBox units) for closed-shape area filling via inset perimeter + even-odd serpentine scanlines.
+        public var fill: Double?
 
         public init(viewBox: ScreenRect? = nil, stretch: Bool = false, pressure: Pressure = .none, maxSpeed: Double = 2400,
                     eventInterval: Double = 0.012, tolerance: Double = 0.35, minSpacing: Double = 0.4, maxPoints: Int = 200_000,
                     straightStrideMultiplier: Double = 1.0, quality: Quality = .fast, tilt: Tilt = .none,
-                    rotation: Double? = nil, dwellEndTicks: Int? = nil, closureOverlapPt: Double? = nil) {
+                    rotation: Double? = nil, dwellEndTicks: Int? = nil, closureOverlapPt: Double? = nil, fill: Double? = nil) {
             self.viewBox = viewBox
             self.stretch = stretch
             self.pressure = pressure
@@ -87,11 +89,14 @@ public enum StrokeGeometry {
             self.rotation = rotation
             self.dwellEndTicks = dwellEndTicks
             self.closureOverlapPt = closureOverlapPt
+            self.fill = fill
         }
     }
 
-    /// Default straight-segment stride multiplier used by live `draw` when no explicit `speed=` is supplied (~72 pt/step).
+    /// Default straight-segment stride multiplier used by live `draw` when no explicit `speed=` is supplied.
     public static let fastStraightStrideMultiplier = 2.5
+    /// Maximum straight-segment pointer spacing in screen points so paint engines never skip brush dabs.
+    public static let maxFastStraightStepPt = 18.0
 
     public struct GeometryError: Error, CustomStringConvertible, Sendable {
         public var description: String
@@ -99,7 +104,7 @@ public enum StrokeGeometry {
     }
 
     /// The names `options(_:)` reads.
-    public static let optionNames = ["box", "fit", "pressure", "speed", "quality", "tilt", "rotation", "dwell_end"]
+    public static let optionNames = ["box", "fit", "pressure", "speed", "quality", "tilt", "rotation", "dwell_end", "fill"]
 
     /// Reads a draw step's `key=value` settings.
     public static func options(_ settings: [String: String]) throws -> Options {
@@ -168,6 +173,11 @@ public enum StrokeGeometry {
                     throw GeometryError("dwell_end: expected integer ticks in 0..30, got \"\(raw)\"")
                 }
                 o.dwellEndTicks = ticks
+            case "fill":
+                guard let w = Double(value), w.isFinite, w > 0 else {
+                    throw GeometryError("fill: expected brush width above 0, got \"\(raw)\"")
+                }
+                o.fill = w
             default:
                 throw GeometryError("unknown draw option \"\(key)\" (the options are \(optionNames.joined(separator: ", ")))")
             }
@@ -261,6 +271,7 @@ public enum StrokeGeometry {
         func map(_ p: ScreenPoint) -> ScreenPoint { ScreenPoint(x: ox + p.x * sx, y: oy + p.y * sy) }
 
         var out: [Stroke] = []
+        var closedRings: [[ScreenPoint]] = []
         var total = 0
         for path in paths {
             guard total < options.maxPoints else { throw tooManyPoints(options.maxPoints) }
@@ -276,11 +287,301 @@ public enum StrokeGeometry {
             outline.vertices[outline.vertices.count - 1].fixed = true
             let kept = simplified(outline.vertices, tolerance: options.tolerance, curveError: options.tolerance * flattenShare,
                                   minSpacing: options.minSpacing)
+            let isClosedRing = path.closed || (kept.count >= 4 && kept[0].p.distance(to: kept[kept.count - 1].p) <= 2.5)
+            if options.fill != nil, isClosedRing, kept.count >= 3 {
+                var ring = kept.map(\.p)
+                if ring.count >= 2, ring.first!.distance(to: ring.last!) <= 1e-4 {
+                    ring.removeLast()
+                }
+                if ring.count >= 3 {
+                    closedRings.append(ring)
+                    continue
+                }
+            }
             let stroke = try paced(kept, closed: path.closed, options: options, limit: options.maxPoints - total)
             total += stroke.points.count
             out.append(stroke)
         }
+        if let rawFill = options.fill, !closedRings.isEmpty {
+            let brushScreenPt = max(1.0, rawFill * min(sx, sy))
+            return try filledStrokes(rings: closedRings, brushDiameter: brushScreenPt, openStrokes: out, options: options)
+        }
         return out
+    }
+
+    // MARK: Closed-Shape Inset Area Fill
+
+    /// Compiles one or more screen-space closed polygon rings (using the even-odd rule so holes stay untouched)
+    /// into zero-bloat inset perimeter strokes, acute-corner medial taper strokes, and connected serpentine
+    /// (boustrophedon) interior scanline strokes paced for a round brush of `brushDiameter` screen points.
+    public static func filledStrokes(
+        rings rawRings: [[ScreenPoint]],
+        brushDiameter rawBrush: Double,
+        openStrokes: [Stroke] = [],
+        options: Options
+    ) throws -> [Stroke] {
+        let rings: [[ScreenPoint]] = rawRings.compactMap { raw in
+            var cleaned: [ScreenPoint] = []
+            cleaned.reserveCapacity(raw.count)
+            for pt in raw {
+                if let last = cleaned.last, last.distance(to: pt) < 1e-4 { continue }
+                cleaned.append(pt)
+            }
+            if cleaned.count >= 2, cleaned.first!.distance(to: cleaned.last!) < 1e-4 {
+                cleaned.removeLast()
+            }
+            return cleaned.count >= 3 ? cleaned : nil
+        }
+        guard !rings.isEmpty else { return openStrokes }
+
+        let brush = max(1.0, rawBrush)
+        let inset = max(0.5, brush * 0.45)
+        let dy = max(1.0, brush * 0.65)
+        var out: [Stroke] = []
+        var total = openStrokes.reduce(0) { $0 + $1.points.count }
+
+        func appendPaced(_ pts: [ScreenPoint], pressures: [Double]? = nil, closed: Bool = false) throws {
+            guard !pts.isEmpty else { return }
+            guard total < options.maxPoints else { throw tooManyPoints(options.maxPoints) }
+            var verts: [Vertex] = []
+            verts.reserveCapacity(pts.count + (closed ? 1 : 0))
+            for i in pts.indices {
+                verts.append(Vertex(p: pts[i], fixed: i == 0 || i == pts.count - 1, pressure: pressures?[i], curved: false))
+            }
+            if closed, pts.count >= 3, pts.first!.distance(to: pts.last!) > 1e-4 {
+                verts.append(Vertex(p: pts[0], fixed: true, pressure: pressures?.first, curved: false))
+            }
+            var fillOptions = options
+            fillOptions.straightStrideMultiplier = 1.0
+            fillOptions.maxSpeed = min(options.maxSpeed, maxFastStraightStepPt / max(1e-4, options.eventInterval))
+            let stroke = try paced(verts, closed: closed, options: fillOptions, limit: options.maxPoints - total)
+            total += stroke.points.count
+            out.append(stroke)
+        }
+
+        // 1. Inset boundary pass + acute-corner medial taper spines.
+        for ring in rings {
+            let n = ring.count
+            var insetRun: [ScreenPoint] = []
+            var allKept = true
+            for i in 0..<n {
+                let prev = ring[(i - 1 + n) % n]
+                let cur = ring[i]
+                let next = ring[(i + 1) % n]
+                let e1x = cur.x - prev.x, e1y = cur.y - prev.y
+                let e2x = next.x - cur.x, e2y = next.y - cur.y
+                let l1 = hypot(e1x, e1y), l2 = hypot(e2x, e2y)
+                guard l1 > 1e-6, l2 > 1e-6 else { continue }
+                let u1x = e1x / l1, u1y = e1y / l1
+                let u2x = e2x / l2, u2y = e2y / l2
+                // Left normals of incoming/outgoing edges; pick inward orientation via even-odd test.
+                let n1x = -u1y, n1y = u1x
+                let n2x = -u2y, n2y = u2x
+                var bx = n1x + n2x
+                var by = n1y + n2y
+                let blen = hypot(bx, by)
+                if blen > 1e-6 {
+                    bx /= blen; by /= blen
+                } else {
+                    bx = n1x; by = n1y
+                }
+                let probeDist = min(inset * 0.5, min(l1, l2) * 0.35)
+                let probePlus = ScreenPoint(x: cur.x + bx * probeDist, y: cur.y + by * probeDist)
+                let probeMinus = ScreenPoint(x: cur.x - bx * probeDist, y: cur.y - by * probeDist)
+                let plusIn = containsEvenOdd(probePlus, rings: rings)
+                let minusIn = containsEvenOdd(probeMinus, rings: rings)
+                if !plusIn && minusIn {
+                    bx = -bx; by = -by
+                } else if !plusIn && !minusIn {
+                    allKept = false
+                    if insetRun.count >= 2 { try appendPaced(insetRun, closed: false) }
+                    insetRun.removeAll(keepingCapacity: true)
+                    continue
+                }
+
+                let cosHalf = max(0.35, min(1.0, abs(bx * n1x + by * n1y)))
+                let miter = min(inset / cosHalf, inset * 1.5)
+                let candidate = ScreenPoint(x: cur.x + bx * miter, y: cur.y + by * miter)
+                if containsEvenOdd(candidate, rings: rings) && minDistanceToEdges(candidate, rings: rings) >= inset * 0.65 {
+                    insetRun.append(candidate)
+                } else {
+                    allKept = false
+                    if insetRun.count >= 2 { try appendPaced(insetRun, closed: false) }
+                    insetRun.removeAll(keepingCapacity: true)
+                }
+
+                // Acute interior corner (< 75 deg): emit a tapered medial spine into the tight apex,
+                // sizing both reach and stylus pressure to exact local edge clearance so the round brush
+                // stays strictly inside the boundary (zero outward bloat).
+                let turnCos = max(-1.0, min(1.0, (-u1x) * u2x + (-u1y) * u2y))
+                let interiorAngle = acos(turnCos)
+                if interiorAngle < (75.0 * .pi / 180.0) {
+                    let sinHalf = max(0.18, sin(interiorAngle * 0.5))
+                    let dFull = min(inset / sinHalf, min(l1, l2) * 0.45)
+                    let dStart = min(dFull * 0.45, inset * 0.5)
+                    let tipStart = ScreenPoint(x: cur.x + bx * dStart, y: cur.y + by * dStart)
+                    let tipEnd = ScreenPoint(x: cur.x + bx * dFull, y: cur.y + by * dFull)
+                    if containsEvenOdd(tipStart, rings: rings), containsEvenOdd(tipEnd, rings: rings),
+                       tipStart.distance(to: tipEnd) >= 0.5 {
+                        let pEnd = min(1.0, max(0.15, minDistanceToEdges(tipEnd, rings: rings) / inset))
+                        let pStart = min(pEnd, max(0.15, minDistanceToEdges(tipStart, rings: rings) / inset))
+                        try appendPaced([tipStart, tipEnd], pressures: [pStart, pEnd], closed: false)
+                    }
+                }
+            }
+            if allKept && insetRun.count >= 3 {
+                try appendPaced(insetRun, closed: true)
+            } else if insetRun.count >= 2 {
+                try appendPaced(insetRun, closed: false)
+            }
+        }
+
+        // 2. Even-odd serpentine (boustrophedon) horizontal scanline fill.
+        var minY = Double.infinity, maxY = -Double.infinity
+        for ring in rings {
+            for pt in ring {
+                if pt.y < minY { minY = pt.y }
+                if pt.y > maxY { maxY = pt.y }
+            }
+        }
+        guard minY.isFinite, maxY.isFinite, maxY > minY else {
+            return out + openStrokes
+        }
+
+        var ys: [Double] = []
+        if maxY - minY < 2.0 * inset {
+            ys.append(0.5 * (minY + maxY))
+        } else {
+            var y = minY + inset
+            while y <= maxY - inset + 1e-6 {
+                ys.append(y)
+                y += dy
+            }
+            if let last = ys.last, (maxY - inset) - last > dy * 0.45 {
+                ys.append(maxY - inset)
+            }
+        }
+
+        var activeChain: [ScreenPoint] = []
+        var activeLeft = 0.0
+        var activeRight = 0.0
+        var goingRight = true
+
+        func flushChain() throws {
+            if activeChain.count >= 2 {
+                try appendPaced(activeChain, closed: false)
+            } else if activeChain.count == 1 {
+                try appendPaced(activeChain, closed: false)
+            }
+            activeChain.removeAll(keepingCapacity: true)
+        }
+
+        for y in ys {
+            var crossings: [(x: Double, dxInset: Double)] = []
+            for ring in rings {
+                let n = ring.count
+                for i in 0..<n {
+                    let a = ring[i]
+                    let b = ring[(i + 1) % n]
+                    // Half-open Y test avoids double-counting shared vertices.
+                    if (a.y <= y && b.y > y) || (b.y <= y && a.y > y) {
+                        let t = (y - a.y) / (b.y - a.y)
+                        let x = a.x + t * (b.x - a.x)
+                        let edgeLen = hypot(b.x - a.x, b.y - a.y)
+                        let dxInset = min(inset * 6.0, inset * edgeLen / max(1e-6, abs(b.y - a.y)))
+                        crossings.append((x: x, dxInset: dxInset))
+                    }
+                }
+            }
+            crossings.sort { $0.x < $1.x }
+            var spans: [(Double, Double)] = []
+            var idx = 0
+            while idx + 1 < crossings.count {
+                let leftHit = crossings[idx], rightHit = crossings[idx + 1]
+                idx += 2
+                let l = leftHit.x + leftHit.dxInset
+                let r = rightHit.x - rightHit.dxInset
+                if r >= l + 0.2 * inset {
+                    let pl = ScreenPoint(x: l, y: y), pr = ScreenPoint(x: r, y: y)
+                    if containsEvenOdd(pl, rings: rings), containsEvenOdd(pr, rings: rings),
+                       minDistanceToEdges(pl, rings: rings) >= inset * 0.80,
+                       minDistanceToEdges(pr, rings: rings) >= inset * 0.80 {
+                        spans.append((l, r))
+                    }
+                } else if rightHit.x > leftHit.x {
+                    let mid = ScreenPoint(x: 0.5 * (leftHit.x + rightHit.x), y: y)
+                    if containsEvenOdd(mid, rings: rings) && minDistanceToEdges(mid, rings: rings) >= inset * 0.85 {
+                        spans.append((mid.x, mid.x))
+                    }
+                }
+            }
+            if spans.count == 1 {
+                let (l, r) = spans[0]
+                if !activeChain.isEmpty,
+                   abs(l - activeLeft) <= 3.0 * dy,
+                   abs(r - activeRight) <= 3.0 * dy,
+                   l <= activeRight && r >= activeLeft {
+                    if goingRight {
+                        activeChain.append(ScreenPoint(x: l, y: y))
+                        if r > l { activeChain.append(ScreenPoint(x: r, y: y)) }
+                    } else {
+                        activeChain.append(ScreenPoint(x: r, y: y))
+                        if r > l { activeChain.append(ScreenPoint(x: l, y: y)) }
+                    }
+                    goingRight.toggle()
+                    activeLeft = l
+                    activeRight = r
+                } else {
+                    try flushChain()
+                    goingRight = false
+                    activeChain = r > l ? [ScreenPoint(x: l, y: y), ScreenPoint(x: r, y: y)] : [ScreenPoint(x: l, y: y)]
+                    activeLeft = l
+                    activeRight = r
+                }
+            } else {
+                try flushChain()
+                for (l, r) in spans {
+                    if r > l {
+                        try appendPaced([ScreenPoint(x: l, y: y), ScreenPoint(x: r, y: y)], closed: false)
+                    } else {
+                        try appendPaced([ScreenPoint(x: l, y: y)], closed: false)
+                    }
+                }
+            }
+        }
+        try flushChain()
+        out.append(contentsOf: openStrokes)
+        return out
+    }
+
+    static func containsEvenOdd(_ pt: ScreenPoint, rings: [[ScreenPoint]]) -> Bool {
+        var inside = false
+        for ring in rings {
+            let n = ring.count
+            guard n >= 3 else { continue }
+            for i in 0..<n {
+                let a = ring[i]
+                let b = ring[(i + 1) % n]
+                if (a.y > pt.y) != (b.y > pt.y) {
+                    let xCross = a.x + (pt.y - a.y) * (b.x - a.x) / (b.y - a.y)
+                    if pt.x < xCross { inside.toggle() }
+                }
+            }
+        }
+        return inside
+    }
+
+    static func minDistanceToEdges(_ pt: ScreenPoint, rings: [[ScreenPoint]]) -> Double {
+        var best = Double.infinity
+        for ring in rings {
+            let n = ring.count
+            guard n >= 2 else { continue }
+            for i in 0..<n {
+                let d = distance(pt, toSegment: ring[i], ring[(i + 1) % n])
+                if d < best { best = d }
+            }
+        }
+        return best
     }
 
     // MARK: Pressure
@@ -644,10 +945,15 @@ public enum StrokeGeometry {
                         step = min(step, max(options.minSpacing, maxStep * decelFactor))
                     }
                 }
-                let pieces = max(1, ((to - from) / step - 1e-9).rounded(.up))
-                guard pieces.isFinite, Double(points.count) + pieces <= Double(limit) else { throw tooManyPoints(options.maxPoints) }
-                for k in 1...Int(pieces) {
-                    let fraction = k == Int(pieces) && to == chord ? 1 : (from + (to - from) * Double(k) / pieces) / chord
+                var pieces = max(1, Int(((to - from) / step - 1e-9).rounded(.up)))
+                // Short standalone straight segments under fast stride (e.g. a 30–70 pt brush line) must emit
+                // dab-safe intermediate drag points so paint engines never collapse a 1-hop drag into an endpoint dot.
+                if options.straightStrideMultiplier > 1.0, v.count == 2, (to - from) >= 6.0 {
+                    pieces = max(pieces, Int(((to - from) / maxFastStraightStepPt).rounded(.up)), 2)
+                }
+                guard Double(points.count) + Double(pieces) <= Double(limit) else { throw tooManyPoints(options.maxPoints) }
+                for k in 1...pieces {
+                    let fraction = k == pieces && to == chord ? 1 : (from + (to - from) * Double(k) / Double(pieces)) / chord
                     points.append(fraction == 1 ? b : ScreenPoint(x: a.x + (b.x - a.x) * fraction, y: a.y + (b.y - a.y) * fraction))
                     if let p = pressure(i, fraction) { pressures.append(p) }
                 }

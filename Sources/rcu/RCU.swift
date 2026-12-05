@@ -134,6 +134,7 @@ struct Look: AsyncParsableCommand {
     @Flag(help: "Include the menu command index.") var menu = false
     @Option(help: "Token budget for the text rendering.") var budget = 1500
     @Option(help: "Write a JPEG of the app window to this path.") var image: String?
+    @Option(help: "Compare the focused window against a local reference image path.") var compare: String?
     @Flag var json = false
 
     func run() async throws {
@@ -142,6 +143,10 @@ struct Look: AsyncParsableCommand {
         if json { printJSON(snap); return }
         let commands = menu ? try await desktop.menuIndex(target) : []
         print(ObservationRenderer.compact(tokenBudget: budget).render(snap, menu: commands))
+        if let compare, let wid = (snap.windows.first(where: \.isFocused) ?? snap.windows.first)?.windowId {
+            let cmp = try await desktop.compareImage(windowId: wid, normalizedRect: nil, referencePath: compare, keyFiles: Models.keyFiles())
+            print(cmp.summaryLine)
+        }
         if let image {
             let cap = try await desktop.capture(.window(target, windowId: snap.windows.first?.windowId))
             try desktop.encodeJPEG(cap, maxSide: 1600, quality: 0.85).write(to: URL(fileURLWithPath: image))

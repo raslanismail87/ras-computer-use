@@ -317,7 +317,7 @@ extension TaskEngine {
         }
         func checkPart(_ part: Condition) -> Bool {
             switch part {
-            case .fileExists, .fileContains, .styled, .colorIs, .regionColor: return true
+            case .fileExists, .fileContains, .styled, .colorIs, .regionColor, .visualMatch: return true
             case .check(let q): return q == contract.criterion
             case .frontmost: return contract.activation != nil
             case .valueEquals(let t, let v): return !ownEntry(v) && t.label.map { collapse($0) != collapse(v) } ?? true
