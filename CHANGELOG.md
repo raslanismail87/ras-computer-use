@@ -1,9 +1,47 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 ### Added
 
+- **RCU 4.1 Surgical Hardening:**
+  - Explicit `canvas_rect` persistence across subsequent `look(overlay: "canvas")` / `topology` calls + `canvas_rect: "auto"` reset, plus 2-opposing-edge flush-sheet detection and full-span chrome-bar pasteboard filtering in `VisionPerception.detectCanvasFrame`.
+  - Sibling popup `dialog` window discovery (`findPopupWindows()`) and `title` readback fallback for Qt `AXComboBox` / `AXPopUpButton` `set` actions.
+  - `DrawFeedback` start-dot vs dragged-tail canary (`>= 24 pt` from `p0`) to fail fast when canvases stamp `leftMouseDown` and drop `leftMouseDragged`.
+  - `ReferenceDecomposer` wide dark-fill hollowing in `mode: "lineart"` plus `foreach {seed}` and `foreach {x, y}` over `$refN:layer_k:seeds` in `PlanDSL`.
+- **RCU 4.0 Battle-Scar Hardening & Live MCP Hot-Reload:**
+  - Background `draw` Stroke-1 fine-tile pixel + AX canary (`DrawFeedback`) fails fast in ~250 ms instead of streaming dropped Qt/OpenGL drags, plus fixed `CGEvent` tablet button/tilt/rotation/delta fields and `.regionChanged` draw promotion.
+  - Locale-aware plain-decimal `AXIncrementor` coercion + `CFNumber` writes, bounded `kAXValueAttribute` readback + 250 ms async settle, non-editable `AXComboBox` popup `set` routing, Qt `needsPointerClick` pointer routing, zero-IPC `WindowServer.windowExists` modal-close fast path, Finder `.elementDestroyed` WaitHub split, `AXManualAccessibility`-first Electron handling with VoiceOver-safe cleanup, and narrow non-ASCII / ≥120-char auto-paste.
+  - Universal zero-focus-steal `open "/abs/path"` verb (`NSWorkspace.shared.open(..., activates: false)` enforcing `GoalContract` & `SafetyGate`) + Powerbox Save XPC-PID observer, 1 ms `pathFieldClosed` probe, and same-folder `Cmd+Shift+G` skip.
+  - Zero-restart `replayd`-safe live MCP hot-reload (`PrivateCopy` slot rotation, `poll()` lossless `StdioTransport.pauseIfEmpty()`, `ShownStates` + `RefTable` next-ID unlinked-FD handoff, `notifications/tools/list_changed`, `RCU_HOT_RELOAD=0` kill switch).
+- **RCU 4.0 Token-Smart Visual Loop & Spatial Canvas Engine:**
+  - `act(image: "none"|"full"|"diff"|"canvas"|"roi")` (`vImage` before/after diff, 0-token omit on unchanged pixels, native Retina cropped diff ROI), `look(region: "canvas:...", zoom: 2|4)`, GPU-cropped `CIELAB ΔE2000` color checks (`tol=`), zero-token `look(probe: [...])`, and tainted `read color T -> {hex}`.
+  - First-class live-guarded `CanvasFrame` persisted in `ShownStates` (`VNDetectDocumentSegmentationRequest` + border-projection sheet detector, `canvas@(x,y)`, `draw canvas`, `r#@seed`, `frame canvas = ...`, `overlay: "canvas+grid"`), ~50 ms `CanvasTopology` gap/leak analyzer + Felzenszwalb-Huttenlocher Euclidean DT fill seeds (`preview_fill`), and centripetal Catmull-Rom `spline` + `quality=smooth` stabilizer dwell/overlap/curvature pacing.
+- **RCU 4.0 Creative Decomposition, macOS 27 Local ML & `AppAtlas`:**
+  - Deferred (`alwaysLoad: false`) read-only `decompose_image` tool (Metal `CIFilter.kMeans`/`palettize` + Guo-Hall/Zhang-Suen 1 px centerline skeletonization + Philip Schneider cubic Bezier `CurveFitter`) backed by zero-token-echo `StrokeBank` (`draw canvas $ref1:ink[0..15]`).
+  - Weak-linked macOS 27 `FoundationModels` zero-key local judge (`LocalFoundationJudge`, `.vision` + `@Generable`, offline fallback + `RCU_LOCAL_JUDGE=1`) and strictly opt-in `act(heal: "safe")` `SafetyGate`-filtered single-step candidate rebinding.
+  - Privacy-safe per-app `AppAtlas` (`~/Library/Application Support/ras-computer-use/atlas/`, zero user text/paths), verified `export def` and `EpisodeBuffer` dialog-envelope micro-skill mining advertised in `look`, and compact `BehaviorNarrative` summaries in `act` results.
+- **PlanDSL 2.0:** single-pass guarded conditionals (`if [!] <cond> [and|or ...] : <step> [; ...]`), target fallback
+  chains (`T1 | T2`, advancing only on `notFound`), menu fallbacks (`menu "A › B" | "A › C"`), target scopes (`inside`,
+  `near`/`right_of`/`left_of`/`below`/`above`, `#N`/`#-1`, `[B2]`/`[row=...,col=...]`), `scroll_to` (plus automatic
+  scroll-into-view inside scroll areas with sticky-header occlusion checks), multi-app switching (`app "Name"`, settling
+  every touched app and partitioning `ShownStates` per app), tainted `read T -> {var}` variables (single-pass literal
+  substitution into text/check fields only, refusing secure fields and save-panel path traversal), and zero-key visual
+  expectations (`ocr_contains`, `region_color`, `or`, `!`).
+- **Zero-key local Apple Vision perception (`m#`):** `look` adds `region` (normalized crop), `overlay` (`none`, `grid`,
+  `marks`, `grid+marks`), and `under` (`e#` subtree expansion). On-device Vision OCR and dark-mode-safe contour mark
+  detection synthesize `m1..mK` visual refs anchored by window ID, size (±2 pt), and 16×16 luminance patch NCC ≥ 0.85,
+  with OCR text screened by `SafetyGate`.
+- **Multi-window capture pool & fast click path:** `WindowStreamPool` pools up to six low-resolution capture streams
+  per app (eight global, `configEpoch`-fenced with host-clock freshness and isolated from full-resolution captures), and
+  fast-path refresh plus `WindowPulse` 2-frame motion filtering reduce warm pointer latency without false effects on
+  animated canvases.
+- **Persistent config & local model URLs:** `~/.config/ras-computer-use/config.toml` and `config.env` for hosts that do
+  not forward environment variables (such as Codex), `RCU_LOCAL_BASE_URL` / `RCU_PLANNER_BASE_URL` for zero-key local
+  OpenAI-compatible planning servers, and `rcu mcp --no-structured`.
+- **`scripts/host-bench/arena_watch.py`:** read-only macOS non-intrusion watcher (zero Input Monitoring required)
+  measuring `focus_steal_count`, `focus_steal_ms`, `cursor_hijack_pt`, and `clipboard_clobber` alongside any computer-use
+  driver, with `--selftest`.
 - The host drives the app without looking between calls. An `act` result now says what changed in the app since the
   caller last saw it: `~` an element that reads differently (with what it showed before), `+` a new one, `-` one that
   is gone; a new window or dialog is shown whole. `observe: "full"` returns the whole observation, `"none"` nothing.
@@ -53,6 +91,15 @@
 
 ### Changed
 
+- **Compact deferred tool loading:** `look` and `act` stay `alwaysLoad: true` (under 7,500 chars total schema + compact
+  BNF description), while `do`, `ask`, and `job` load on demand (`alwaysLoad: false`). Zero-key calls to `look(query:)`
+  return the compact observation for the host to answer directly, and `ask` without a key returns the focused window
+  screenshot alongside the formatted questions.
+- **Uncut salience folding & culled-container safety:** `ObservationRenderer` folds long sibling runs (≥ 8 items) to
+  head, focus, and tail without marking the snapshot cut (withholding folded refs from `ShownStates`), and
+  `ObservationDiff` never reports removals inside containers with `hiddenRows > 0`.
+- **TaskEngine modularization & verified-only skill promotion:** `TaskEngine` is split across focused files, `RCU_AX_WORKERS`
+  defaults to 4 (clamped 1–12), and `act` programs only promote learned skills when `done:` proves a verifiable outcome.
 - The tool descriptions, the server instructions and the plugin's skill lead with `look` and `act`: the host model
   plans better than the server's small planner, sees every result and knows what the user wants. `do`, `ask`,
   `look` with `query`, and `mark` / `check` in programs say that they need a model key; `look` and `act` need none.
@@ -116,6 +163,15 @@
 
 ### Fixed
 
+- `GoalContract` no longer emits contradictory `unformatted` obligations when a goal applies separate formatting clauses
+  to distinct phrases, narrows `"from"` source-vs-output path extraction, and excludes replace-from / UI-cue strings
+  from required `contentTexts`.
+- `WaitHub.shows` accepts trailing unit suffixes on numeric values (`"120 px"`, `"35%"`, `"24 pt"`) while rejecting
+  multi-number strings (`"120 x 80"`), and negated conditions (`!exists`) require a complete, uncut snapshot.
+- `Resolver` adds an enabled-control preference (+0.6) and avoids dropping candidates listed under both a sheet and its
+  parent window.
+- `MarkOverlay` contour detection uses adaptive dark-mode-safe contrast thresholding so subtle dark-theme controls
+  (such as `#303030` on `#1d1d1d`) are detected.
 - Bringing an app forward did not take the person to the Space its window is on: an app activated by a program keeps
   its window on a Space nobody sees (also when it is already the front app), so `activate` reported ok and the next
   click failed with "not on screen". When the window input needs, or every window of the app, is on another Space,

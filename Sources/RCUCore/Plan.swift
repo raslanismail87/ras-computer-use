@@ -1,5 +1,30 @@
 import Foundation
 
+/// Spatial relationship between a candidate control and a nearby anchor element.
+public enum SpatialRelation: String, Codable, Hashable, Sendable, CaseIterable {
+    case near
+    case rightOf = "right_of"
+    case leftOf = "left_of"
+    case below
+    case above
+}
+
+/// Structural, spatial, ordinal or table-cell narrowing applied to a `Target`.
+public indirect enum TargetScope: Codable, Hashable, Sendable {
+    case inside(Target)
+    case spatial(SpatialRelation, Target)
+    case ordinal(Int)
+    case cell(row: String?, col: String?)
+}
+
+/// Native target bound to the active live-guarded `CanvasFrame` (`canvas`, `canvas@(u,v)`, `r#`, or `r#@seed`).
+public enum CanvasTarget: Codable, Hashable, Sendable {
+    /// The active `CanvasFrame` itself (`canvas`, or `canvas@(u,v)` when paired with `Target.relative`).
+    case frame
+    /// A detected region inside the active `CanvasFrame` (`r1` or `r1@seed`).
+    case region(id: String, useSeed: Bool)
+}
+
 /// How a plan step refers to a UI element. Resolved against the live UI at execution time (late binding).
 public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
     /// Snapshot reference, e.g. "e12".
@@ -23,24 +48,73 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
     /// What a bare ref named in the snapshot its plan was made from. Set by the executor, never written in plans and
     /// ignored by equality: later snapshots number elements and windows afresh, so checks find the element again by it.
     public var anchor: Anchor?
+    /// Optional structural, spatial, ordinal or table-cell scope narrowing candidate resolution.
+    public var scope: TargetScope?
+    /// Ordered alternative targets tried only when earlier targets fail with `notFound` (never masking ambiguity/blocks).
+    public var fallbacks: [Target]
+    /// Native canvas-frame target (`canvas`, `canvas@(u,v)`, `r#`, `r#@seed`), resolved live against `CanvasFrame`.
+    public var canvasTarget: CanvasTarget?
 
     public enum Anchor: Codable, Hashable, Sendable {
         case element(Fingerprint)
         case window(id: UInt32?, title: String, frame: ScreenRect?)
+        case visualMark(VisualMark)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ref, role, label, identifier, text, mark, window, point, relative, anchor, scope, fallbacks, canvasTarget
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ref = try c.decodeIfPresent(String.self, forKey: .ref)
+        self.role = try c.decodeIfPresent(String.self, forKey: .role)
+        self.label = try c.decodeIfPresent(String.self, forKey: .label)
+        self.identifier = try c.decodeIfPresent(String.self, forKey: .identifier)
+        self.text = try c.decodeIfPresent(String.self, forKey: .text)
+        self.mark = try c.decodeIfPresent(String.self, forKey: .mark)
+        self.window = try c.decodeIfPresent(String.self, forKey: .window)
+        self.point = try c.decodeIfPresent(ScreenPoint.self, forKey: .point)
+        self.relative = try c.decodeIfPresent(ScreenPoint.self, forKey: .relative)
+        self.anchor = try c.decodeIfPresent(Anchor.self, forKey: .anchor)
+        self.scope = try c.decodeIfPresent(TargetScope.self, forKey: .scope)
+        self.fallbacks = try c.decodeIfPresent([Target].self, forKey: .fallbacks) ?? []
+        self.canvasTarget = try c.decodeIfPresent(CanvasTarget.self, forKey: .canvasTarget)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(ref, forKey: .ref)
+        try c.encodeIfPresent(role, forKey: .role)
+        try c.encodeIfPresent(label, forKey: .label)
+        try c.encodeIfPresent(identifier, forKey: .identifier)
+        try c.encodeIfPresent(text, forKey: .text)
+        try c.encodeIfPresent(mark, forKey: .mark)
+        try c.encodeIfPresent(window, forKey: .window)
+        try c.encodeIfPresent(point, forKey: .point)
+        try c.encodeIfPresent(relative, forKey: .relative)
+        try c.encodeIfPresent(anchor, forKey: .anchor)
+        try c.encodeIfPresent(scope, forKey: .scope)
+        if !fallbacks.isEmpty { try c.encode(fallbacks, forKey: .fallbacks) }
+        try c.encodeIfPresent(canvasTarget, forKey: .canvasTarget)
     }
 
     public static func == (a: Target, b: Target) -> Bool {
         a.ref == b.ref && a.role == b.role && a.label == b.label && a.identifier == b.identifier && a.text == b.text
             && a.mark == b.mark && a.window == b.window && a.point == b.point && a.relative == b.relative
+            && a.scope == b.scope && a.fallbacks == b.fallbacks && a.canvasTarget == b.canvasTarget
     }
 
     public func hash(into h: inout Hasher) {
         h.combine(ref); h.combine(role); h.combine(label); h.combine(identifier); h.combine(text)
         h.combine(mark); h.combine(window); h.combine(point); h.combine(relative)
+        h.combine(scope); h.combine(fallbacks); h.combine(canvasTarget)
     }
 
     public init(ref: String? = nil, role: String? = nil, label: String? = nil, identifier: String? = nil, text: String? = nil,
-                mark: String? = nil, window: String? = nil, point: ScreenPoint? = nil, relative: ScreenPoint? = nil, anchor: Anchor? = nil) {
+                mark: String? = nil, window: String? = nil, point: ScreenPoint? = nil, relative: ScreenPoint? = nil,
+                anchor: Anchor? = nil, scope: TargetScope? = nil, fallbacks: [Target] = [],
+                canvasTarget: CanvasTarget? = nil) {
         self.anchor = anchor
         self.ref = ref
         self.role = role
@@ -51,6 +125,9 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
         self.window = window
         self.point = point
         self.relative = relative
+        self.scope = scope
+        self.fallbacks = fallbacks
+        self.canvasTarget = canvasTarget
     }
 
     /// The target without its relative point: the container the point lies in.
@@ -60,11 +137,58 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
         return t
     }
 
+    /// True when neither this target nor any fallback/scope requires a visual-model `mark"..."` query.
+    var hasNoVisualQuery: Bool {
+        guard mark == nil else { return false }
+        if let scope {
+            switch scope {
+            case .inside(let inner), .spatial(_, let inner):
+                if !inner.hasNoVisualQuery { return false }
+            case .ordinal, .cell:
+                break
+            }
+        }
+        return fallbacks.allSatisfy(\.hasNoVisualQuery)
+    }
+
+    /// Substitutes `{name}` placeholders across this target, its scope and its fallbacks.
+    public func substituting(_ params: [String: String], data: [String: String] = [:]) -> Target {
+        func sub(_ s: String?) -> String? { s.map { Program.substitute($0, params, data: data) } }
+        var t = self
+        t.label = sub(t.label)
+        t.text = sub(t.text)
+        t.mark = sub(t.mark)
+        t.window = sub(t.window)
+        t.identifier = sub(t.identifier)
+        if let scope = t.scope {
+            switch scope {
+            case .inside(let inner):
+                t.scope = .inside(inner.substituting(params, data: data))
+            case .spatial(let rel, let anchorTarget):
+                t.scope = .spatial(rel, anchorTarget.substituting(params, data: data))
+            case .ordinal(let n):
+                t.scope = .ordinal(n)
+            case .cell(let row, let col):
+                t.scope = .cell(row: sub(row), col: sub(col))
+            }
+        }
+        if !t.fallbacks.isEmpty {
+            t.fallbacks = t.fallbacks.map { $0.substituting(params, data: data) }
+        }
+        return t
+    }
+
     /// The plan-language spelling, which the parser reads back to the same target.
     public var description: String {
-        if let point { return "(\(PlanDSL.number(point.x)),\(PlanDSL.number(point.y)))" }
         var s: String
-        if let ref {
+        if let point {
+            s = "(\(PlanDSL.number(point.x)),\(PlanDSL.number(point.y)))"
+        } else if let canvasTarget {
+            switch canvasTarget {
+            case .frame: s = "canvas"
+            case .region(let id, let useSeed): s = useSeed ? "\(id)@seed" : id
+            }
+        } else if let ref {
             s = ref
         } else if let mark {
             s = "mark" + PlanDSL.quote(mark)
@@ -75,9 +199,32 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
             if let label { s += PlanDSL.quote(label) }
             if let identifier { s += "#\(identifier)" }
         }
+        let relSuffix = (point == nil ? relative : nil).map { "@(\(PlanDSL.number($0.x)),\(PlanDSL.number($0.y)))" } ?? ""
+        if case .cell(let row, let col)? = scope {
+            var parts: [String] = []
+            if let row { parts.append("row=" + PlanDSL.quote(row)) }
+            if let col { parts.append("col=" + PlanDSL.quote(col)) }
+            s += "[" + parts.joined(separator: ", ") + "]" + relSuffix
+        } else {
+            s += relSuffix
+            if let scope {
+                switch scope {
+                case .inside(let inner):
+                    s += " inside \(inner)"
+                case .spatial(let rel, let anchorTarget):
+                    s += " \(rel.rawValue) \(anchorTarget)"
+                case .ordinal(let n):
+                    s += " #\(n)"
+                case .cell:
+                    break
+                }
+            }
+        }
         // The point comes before the window: `@AXImage"Canvas"@(0.5,0.5) in "Doc"`.
-        if let r = relative { s += "@(\(PlanDSL.number(r.x)),\(PlanDSL.number(r.y)))" }
-        if let window, ref == nil { s += " in " + PlanDSL.quote(window) }
+        if let window, ref == nil, point == nil, canvasTarget == nil { s += " in " + PlanDSL.quote(window) }
+        if !fallbacks.isEmpty {
+            s = ([s] + fallbacks.map(\.description)).joined(separator: " | ")
+        }
         return s
     }
 }
@@ -104,6 +251,14 @@ public indirect enum Condition: Codable, Hashable, Sendable, CustomStringConvert
     /// A yes/no question about the screen, answered by the visual judge.
     case check(String)
     case all([Condition])
+    /// Disjunction of conditions (`A or B`).
+    case any([Condition])
+    /// Negation of a deterministic condition (`!exists T`, `!ocr_contains ...`).
+    case not(Condition)
+    /// Local Vision OCR inside the target (or focused window when nil) contains the given text.
+    case ocrContains(Target?, String)
+    /// Average sRGB color of a target region matches `#RRGGBB`.
+    case regionColor(Target, String)
 
     public var description: String {
         let q = PlanDSL.quote
@@ -121,9 +276,22 @@ public indirect enum Condition: Codable, Hashable, Sendable, CustomStringConvert
         case .fileContains(let p, let t): return "file " + q(p) + " contains " + q(t)
         case .styled(let t, let text, let traits):
             return (["style"] + (t.map { [$0.description] } ?? []) + [q(text), traits.joined(separator: ",")]).joined(separator: " ")
-        case .colorIs(let t, let hex): return "color \(t) " + q(hex)
+        case .colorIs(let t, let spec):
+            if let parsed = ColourSample.parseSpec(spec), let tol = parsed.deltaE {
+                return "color \(t) " + q(parsed.hex) + " tol=\(PlanDSL.number(tol))"
+            }
+            return "color \(t) " + q(spec)
         case .check(let c): return "check " + q(c)
         case .all(let cs): return cs.map(\.description).joined(separator: " and ")
+        case .any(let cs): return cs.map(\.description).joined(separator: " or ")
+        case .not(let c): return "!\(c.description)"
+        case .ocrContains(let t, let text):
+            return (["ocr_contains"] + (t.map { [$0.description] } ?? []) + [q(text)]).joined(separator: " ")
+        case .regionColor(let t, let spec):
+            if let parsed = ColourSample.parseSpec(spec), let tol = parsed.deltaE {
+                return "region_color \(t) " + q(parsed.hex) + " tol=\(PlanDSL.number(tol))"
+            }
+            return "region_color \(t) " + q(spec)
         }
     }
 
@@ -131,8 +299,16 @@ public indirect enum Condition: Codable, Hashable, Sendable, CustomStringConvert
     public var isDeterministic: Bool {
         switch self {
         case .check: return false
-        case .exists(let target), .gone(let target), .colorIs(let target, _), .contains(let target, _): return target.mark == nil
-        case .all(let cs): return cs.allSatisfy(\.isDeterministic)
+        case .exists(let target), .gone(let target), .colorIs(let target, _), .contains(let target, _),
+             .regionColor(let target, _):
+            return target.hasNoVisualQuery
+        case .ocrContains(let target, _):
+            return target?.hasNoVisualQuery ?? true
+        case .all(let cs), .any(let cs):
+            return cs.allSatisfy(\.isDeterministic)
+        case .not(let c):
+            if case .regionChanged = c { return false }
+            return c.isDeterministic
         default: return true
         }
     }
@@ -148,15 +324,27 @@ public enum StepAction: String, Codable, Sendable, CaseIterable {
     case paste
     /// Holds a key down until `keyup` (a modifier during clicks and drags, a shuttle key).
     case keydown, keyup
+    /// Reveals an off-viewport or virtualized target inside its scroll container (`scroll_to T [in C]`).
+    case scrollTo = "scroll_to"
+    /// Switches execution context to another running app inside a multi-app program (`app "Name"`).
+    case app
+    /// Captures literal text/value from a target into a tainted variable (`read e5 -> {var}`).
+    case read
+    /// Single-pass guarded conditional step (`if <cond> : <step> [; <step> ...]`).
+    case conditional = "if"
+    /// Opens a file directly in the target app (`open "/abs/path"`).
+    case openFile = "open"
+    /// Declaratively binds or updates the active `CanvasFrame` (`frame canvas = w1@(x,y,w,h)` or `frame canvas = r#`).
+    case frame
 }
 
 public struct Step: Codable, Hashable, Sendable {
     public var id: Int
     public var action: StepAction
     public var target: Target?
-    /// Second target (drag destination).
+    /// Second target (drag destination, or `scroll_to` container).
     public var to: Target?
-    /// Text to type / value to set / key combo / escalation reason / app name.
+    /// Text to type / value to set / key combo / escalation reason / app name / variable name for `read`.
     public var text: String?
     public var menu: [String]?
     public var amount: Double?
@@ -168,13 +356,23 @@ public struct Step: Codable, Hashable, Sendable {
     public var amountX: Double?
     /// Named settings of an act (`key=value` words), such as a draw's `box`, `fit`, `pressure` and `speed`.
     public var options: [String: String]?
+    /// Ordered alternative menu paths tried when `menu` is not found (`menu "A › B" | "C › D"`).
+    public var menuFallbacks: [[String]]?
+    /// Deterministic guard condition for `conditional` (`if`) steps.
+    public var guardCondition: Condition?
+    /// Inline sub-steps executed when `guardCondition` holds (flat, non-nested).
+    public var branchSteps: [Step]?
 
     public init(id: Int, action: StepAction, target: Target? = nil, to: Target? = nil, text: String? = nil, menu: [String]? = nil,
                 amount: Double? = nil, expect: Condition? = nil, timeoutMs: Int? = nil, modifiers: [Modifier]? = nil,
-                amountX: Double? = nil, options: [String: String]? = nil) {
+                amountX: Double? = nil, options: [String: String]? = nil, menuFallbacks: [[String]]? = nil,
+                guardCondition: Condition? = nil, branchSteps: [Step]? = nil) {
         self.modifiers = modifiers
         self.amountX = amountX
         self.options = options
+        self.menuFallbacks = menuFallbacks
+        self.guardCondition = guardCondition
+        self.branchSteps = branchSteps
         self.id = id
         self.action = action
         self.target = target
@@ -186,22 +384,24 @@ public struct Step: Codable, Hashable, Sendable {
         self.timeoutMs = timeoutMs
     }
 
+    public static func openFile(id: Int = 1, path: String, expect: Condition? = nil, timeoutMs: Int? = nil) -> Step {
+        Step(id: id, action: .openFile, text: path, expect: expect, timeoutMs: timeoutMs)
+    }
+
     /// Replaces `{name}` placeholders with parameter values, and with `data`: final values that are put in as they
     /// are (see `Program.substitute`).
     public func substituting(_ params: [String: String], data: [String: String] = [:]) -> Step {
         func sub(_ s: String?) -> String? { s.map { Program.substitute($0, params, data: data) } }
-        func subT(_ t: Target?) -> Target? {
-            guard var t else { return nil }
-            t.label = sub(t.label); t.text = sub(t.text); t.mark = sub(t.mark); t.window = sub(t.window); t.identifier = sub(t.identifier)
-            return t
-        }
         var s = self
-        s.target = subT(target)
-        s.to = subT(to)
+        s.target = target?.substituting(params, data: data)
+        s.to = to?.substituting(params, data: data)
         s.text = sub(text)
         s.menu = menu?.map { sub($0)! }
+        s.menuFallbacks = menuFallbacks?.map { $0.map { sub($0)! } }
         s.options = options?.mapValues { sub($0)! }
         s.expect = expect.map { $0.substituting(params, data: data) }
+        s.guardCondition = guardCondition.map { $0.substituting(params, data: data) }
+        s.branchSteps = branchSteps?.map { $0.substituting(params, data: data) }
         // A key that a parameter named is spelled as the parser spells keys: modifiers in one order, keys by one name.
         if [.key, .keydown, .keyup].contains(action), let combo = s.text.flatMap({ PlanDSL.keyCombo($0, holding: action != .key) }) {
             s.text = combo.text
@@ -223,6 +423,10 @@ extension Condition {
         case .styled(let x, let text, let traits): return .styled(x.map(f), text, traits)
         case .colorIs(let x, let hex): return .colorIs(f(x), hex)
         case .all(let cs): return .all(cs.map { $0.mapTargets(f) })
+        case .any(let cs): return .any(cs.map { $0.mapTargets(f) })
+        case .not(let c): return .not(c.mapTargets(f))
+        case .ocrContains(let x, let text): return .ocrContains(x.map(f), text)
+        case .regionColor(let x, let hex): return .regionColor(f(x), hex)
         case .windowAppears, .windowGone, .frontmost, .fileExists, .fileContains, .check: return self
         }
     }
@@ -233,13 +437,16 @@ extension Condition {
         case .valueEquals(let x, let v): return .valueEquals(x, f(v))
         case .contains(let x, let v): return .contains(x, f(v))
         case .styled(let x, let text, let traits): return .styled(x, f(text), traits)
+        case .ocrContains(let x, let text): return .ocrContains(x, f(text))
         case .all(let cs): return .all(cs.map { $0.mapValues(f) })
+        case .any(let cs): return .any(cs.map { $0.mapValues(f) })
+        case .not(let c): return .not(c.mapValues(f))
         default: return self
         }
     }
 
     public func substituting(_ p: [String: String], data: [String: String] = [:]) -> Condition {
-        func t(_ x: Target) -> Target { Step(id: 0, action: .wait, target: x).substituting(p, data: data).target! }
+        func t(_ x: Target) -> Target { x.substituting(p, data: data) }
         func sub(_ s: String) -> String { Program.substitute(s, p, data: data) }
         switch self {
         case .windowAppears(let s): return .windowAppears(sub(s))
@@ -257,6 +464,10 @@ extension Condition {
         case .colorIs(let x, let hex): return .colorIs(t(x), sub(hex))
         case .check(let s): return .check(sub(s))
         case .all(let cs): return .all(cs.map { $0.substituting(p, data: data) })
+        case .any(let cs): return .any(cs.map { $0.substituting(p, data: data) })
+        case .not(let c): return .not(c.substituting(p, data: data))
+        case .ocrContains(let x, let text): return .ocrContains(x.map(t), sub(text))
+        case .regionColor(let x, let hex): return .regionColor(t(x), sub(hex))
         }
     }
 }
@@ -281,15 +492,44 @@ public struct Program: Codable, Hashable, Sendable {
     /// The work that remains once these steps ran (`next:`): the program stops where the screen will show something it
     /// has not seen yet, and the rest is planned from that screen.
     public var next: String?
+    /// Reusable macros declared with `export def name(params) ... end` for verified promotion into `AppAtlas`.
+    public var exportedMacros: [ExportedMacro]
+
+    private enum CodingKeys: String, CodingKey {
+        case template, params, steps, handlers, doneWhen, next, exportedMacros
+    }
 
     public init(template: String? = nil, params: [String: String] = [:], steps: [Step], handlers: [Handler] = [], doneWhen: Condition? = nil,
-                next: String? = nil) {
+                next: String? = nil, exportedMacros: [ExportedMacro] = []) {
         self.template = template
         self.params = params
         self.steps = steps
         self.handlers = handlers
         self.doneWhen = doneWhen
         self.next = next
+        self.exportedMacros = exportedMacros
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.template = try c.decodeIfPresent(String.self, forKey: .template)
+        self.params = try c.decodeIfPresent([String: String].self, forKey: .params) ?? [:]
+        self.steps = try c.decode([Step].self, forKey: .steps)
+        self.handlers = try c.decodeIfPresent([Handler].self, forKey: .handlers) ?? []
+        self.doneWhen = try c.decodeIfPresent(Condition.self, forKey: .doneWhen)
+        self.next = try c.decodeIfPresent(String.self, forKey: .next)
+        self.exportedMacros = try c.decodeIfPresent([ExportedMacro].self, forKey: .exportedMacros) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(template, forKey: .template)
+        try c.encode(params, forKey: .params)
+        try c.encode(steps, forKey: .steps)
+        try c.encode(handlers, forKey: .handlers)
+        try c.encodeIfPresent(doneWhen, forKey: .doneWhen)
+        try c.encodeIfPresent(next, forKey: .next)
+        if !exportedMacros.isEmpty { try c.encode(exportedMacros, forKey: .exportedMacros) }
     }
 
     /// Fills in `{name}` placeholders, then works out every `{=expression}` exactly.
@@ -347,6 +587,24 @@ public struct Program: Codable, Hashable, Sendable {
             }
             out += Arithmetic.substitute(text) + (i < sealed.count ? sealed[i] : "")
         }
+        return out
+    }
+
+    /// Single-pass literal `{var}` substitution for tainted UI values captured via `read`.
+    /// Never evaluates `{=...}` expressions and never re-expands braces inside substituted values.
+    public static func substituteTainted(_ s: String, _ tainted: [String: String]) -> String {
+        guard !tainted.isEmpty, s.contains("{") else { return s }
+        let ns = s as NSString
+        var out = ""
+        var at = 0
+        for m in placeholder.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+            let name = ns.substring(with: m.range(at: 1))
+            guard !name.hasPrefix("="), let value = tainted[name] else { continue }
+            out += ns.substring(with: NSRange(location: at, length: m.range.location - at))
+            out += value
+            at = m.range.location + m.range.length
+        }
+        out += ns.substring(from: at)
         return out
     }
 

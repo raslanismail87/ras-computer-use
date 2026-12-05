@@ -20,9 +20,97 @@ public enum Secrets {
         return url.path
     }()
 
-    public static func userEnvPath(environment: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()) -> String {
+    public static func userConfigDir(environment: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()) -> String {
         let base = environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? home + "/.config"
-        return base + "/ras-computer-use/.env"
+        return base + "/ras-computer-use"
+    }
+
+    public static func userEnvPath(environment: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()) -> String {
+        userConfigDir(environment: environment, home: home) + "/.env"
+    }
+
+    public static func userConfigTomlPath(environment: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()) -> String {
+        userConfigDir(environment: environment, home: home) + "/config.toml"
+    }
+
+    public static func userConfigEnvPath(environment: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()) -> String {
+        userConfigDir(environment: environment, home: home) + "/config.env"
+    }
+
+    /// Canonical non-secret setting keys supported in `config.toml` and `config.env` (giving hosts like Codex
+    /// full configuration parity even when plugin env vars are stripped). Secrets remain exclusively in `.env` files.
+    private static let configAliases: [String: String] = [
+        "local_base_url": "RCU_LOCAL_BASE_URL",
+        "planner_base_url": "RCU_PLANNER_BASE_URL",
+        "planner_model": "RCU_PLANNER_MODEL",
+        "handoff_ms": "RCU_HANDOFF_MS",
+        "structured": "RCU_STRUCTURED",
+        "no_remote_images": "RCU_NO_REMOTE_IMAGES",
+        "skills_dir": "RCU_SKILLS_DIR",
+    ]
+
+    private static let secretKeys: Set<String> = [variable, inceptionVariable]
+
+    /// Parses non-secret `KEY = "VALUE"` / `key = value` settings from a simple TOML file (ignoring `[sections]` and `#` comments).
+    public static func parseConfigToml(_ text: String) -> [String: String] {
+        parseConfigLines(text, allowExport: false)
+    }
+
+    /// Parses non-secret `KEY=VALUE` / `export KEY="VALUE"` settings from a `.env`-style config file.
+    public static func parseConfigEnv(_ text: String) -> [String: String] {
+        parseConfigLines(text, allowExport: true)
+    }
+
+    private static func parseConfigLines(_ text: String, allowExport: Bool) -> [String: String] {
+        var out: [String: String] = [:]
+        for raw in text.split(whereSeparator: \.isNewline) {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("[") { continue }
+            if allowExport, line.hasPrefix("export ") {
+                line = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let rawKey = line[..<eq].trimmingCharacters(in: .whitespaces)
+            guard !rawKey.isEmpty else { continue }
+            let canonical = configAliases[rawKey.lowercased()] ?? rawKey
+            guard !secretKeys.contains(canonical) else { continue }
+            var value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if let f = value.first, f == "\"" || f == "'", let close = value.dropFirst().firstIndex(of: f) {
+                value = String(value[value.index(after: value.startIndex)..<close])
+            } else if let hash = value.range(of: " #") {
+                value = String(value[..<hash.lowerBound]).trimmingCharacters(in: .whitespaces)
+            }
+            if !value.isEmpty { out[canonical] = value }
+        }
+        return out
+    }
+
+    /// Loads optional non-secret settings from `~/.config/ras-computer-use/config.env` and `config.toml`
+    /// (`config.toml` overrides `config.env`). Symlinks, directories and files owned by another user are ignored.
+    public static func loadConfig(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                  home: String = NSHomeDirectory()) -> [String: String] {
+        func readSafe(_ path: String) -> String? {
+            var st = stat()
+            guard lstat(path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_uid == getuid() else { return nil }
+            return try? String(contentsOfFile: path, encoding: .utf8)
+        }
+        var merged: [String: String] = [:]
+        if let envText = readSafe(userConfigEnvPath(environment: environment, home: home)) {
+            merged.merge(parseConfigEnv(envText)) { _, new in new }
+        }
+        if let tomlText = readSafe(userConfigTomlPath(environment: environment, home: home)) {
+            merged.merge(parseConfigToml(tomlText)) { _, new in new }
+        }
+        return merged
+    }
+
+    /// Resolves a non-secret setting from the environment first, then `config.toml` / `config.env`.
+    public static func setting(_ key: String, environment: [String: String] = ProcessInfo.processInfo.environment,
+                               home: String = NSHomeDirectory()) -> String? {
+        if let v = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { return v }
+        return loadConfig(environment: environment, home: home)[key]
     }
 
     public static func userInceptionEnvPath(environment: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()) -> String {

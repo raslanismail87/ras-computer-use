@@ -323,8 +323,8 @@ class RtfDocument:
         src = self.source
         skip_groups = ("\\fonttbl", "\\colortbl", "\\*", "\\stylesheet", "\\info")
         paragraphs = []
-        para = {"text": "", "align": "l", "rtl": False, "colours": []}
-        state = {"cf": 0, "uc": 1}
+        para = {"text": "", "align": "l", "rtl": False, "colours": [], "bold": []}
+        state = {"cf": 0, "uc": 1, "b": False}
         stack = []
         pending_skip = 0
         i = 1 if src.startswith("{") else 0
@@ -333,11 +333,12 @@ class RtfDocument:
             colour = self.colours[state["cf"]] if 0 < state["cf"] < len(self.colours) else None
             para["text"] += ch
             para["colours"].append(colour)
+            para["bold"].append(bool(state["b"]))
 
         def end_paragraph():
             nonlocal para
             paragraphs.append(para)
-            para = {"text": "", "align": para["align"], "rtl": para["rtl"], "colours": []}
+            para = {"text": "", "align": para["align"], "rtl": para["rtl"], "colours": [], "bold": []}
 
         while i < len(src):
             c = src[i]
@@ -393,6 +394,11 @@ class RtfDocument:
                         para["rtl"] = False
                     elif word == "cf":
                         state["cf"] = int(arg or 0)
+                    elif word == "b":
+                        state["b"] = (arg != "0")
+                    elif word == "plain":
+                        state["b"] = False
+                        state["cf"] = 0
                     elif word == "uc":
                         state["uc"] = int(arg or 0)
                     elif word == "u":
@@ -415,3 +421,113 @@ class RtfDocument:
         for p in paragraphs:
             p["text"] = p["text"].encode("utf-16", "surrogatepass").decode("utf-16")
         return paragraphs
+
+
+def write_simple_rtf(path, text_lines, bold_first=False):
+    """Writes a minimal valid RTF document readable by Cocoa/TextEdit."""
+    def esc(s):
+        return s.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    parts = [r"{\rtf1\ansi\deff0{\fonttbl{\f0 Helvetica;}}\f0\fs24 "]
+    for idx, line in enumerate(text_lines):
+        if idx > 0:
+            parts.append("\\par\n")
+        if bold_first and idx == 0:
+            parts.append(r"{\b " + esc(line) + "}")
+        else:
+            parts.append(esc(line))
+    parts.append("}\n")
+    with open(path, "w", encoding="latin-1") as f:
+        f.write("".join(parts))
+
+
+def check_pdf(path):
+    """Validates basic PDF structure without external libraries: header, trailer, >=1 page."""
+    if not os.path.exists(path):
+        return False, f"no {os.path.basename(path)}"
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 100:
+        return False, f"pdf too small ({len(data)} B)"
+    if not data.startswith(b"%PDF-"):
+        return False, "missing %PDF- header"
+    if b"%%EOF" not in data[-256:]:
+        return False, "missing %%EOF trailer"
+    pages = re.findall(rb"/Type\s*/Page(?!s)\b", data)
+    if not pages:
+        return False, "no /Type /Page object found"
+    return True, f"valid pdf ({len(data)} B, {len(pages)} page(s))"
+
+
+def point_in_polygon(px, py, polygon):
+    """Ray-casting point-in-polygon check (polygon = list of (x, y) tuples)."""
+    if len(polygon) < 3:
+        return False
+    inside = False
+    j = len(polygon) - 1
+    for i in range(len(polygon)):
+        ax, ay = polygon[i]
+        bx, by = polygon[j]
+        if (ay > py) != (by > py):
+            x_int = (bx - ax) * (py - ay) / (by - ay) + ax
+            if px < x_int:
+                inside = not inside
+        j = i
+    return inside
+
+
+def dist_to_segment(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    d2 = dx * dx + dy * dy
+    if d2 <= 1e-12:
+        return ((px - ax) ** 2 + (py - ay) ** 2) ** 0.5
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / d2))
+    qx, qy = ax + t * dx, ay + t * dy
+    return ((px - qx) ** 2 + (py - qy) ** 2) ** 0.5
+
+
+def score_canvas_strokes(target_polylines, ink_strokes, tolerance=4.0):
+    """Pure-Python equivalent of BenchScoring scene F1 & per-shape coverage."""
+    def resample(lines, spacing=2.0):
+        pts = []
+        for line in lines:
+            if not line:
+                continue
+            pts.append(line[0])
+            for (ax, ay), (bx, by) in zip(line, line[1:]):
+                seg = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
+                if seg <= 0:
+                    continue
+                n = max(1, int(seg / spacing))
+                for k in range(1, n + 1):
+                    pts.append((ax + (bx - ax) * k / n, ay + (by - ay) * k / n))
+        return pts
+
+    def dist_to_lines(px, py, lines):
+        best = 1e9
+        for line in lines:
+            if len(line) == 1:
+                d = ((px - line[0][0]) ** 2 + (py - line[0][1]) ** 2) ** 0.5
+                if d < best:
+                    best = d
+            for (ax, ay), (bx, by) in zip(line, line[1:]):
+                d = dist_to_segment(px, py, ax, ay, bx, by)
+                if d < best:
+                    best = d
+        return best
+
+    all_target = [line for shape in target_polylines for line in shape]
+    t_pts = resample(all_target)
+    i_pts = resample(ink_strokes)
+    if not t_pts or not i_pts:
+        return {"f1": 0.0, "coverage": 0.0, "precision": 0.0, "min_shape_cov": 0.0}
+    cov = sum(1 for x, y in t_pts if dist_to_lines(x, y, ink_strokes) <= tolerance) / len(t_pts)
+    prec = sum(1 for x, y in i_pts if dist_to_lines(x, y, all_target) <= tolerance) / len(i_pts)
+    f1 = (2 * cov * prec / (cov + prec)) if (cov + prec) > 0 else 0.0
+    shape_covs = []
+    for shape in target_polylines:
+        sp = resample(shape)
+        if not sp:
+            shape_covs.append(0.0)
+        else:
+            shape_covs.append(sum(1 for x, y in sp if dist_to_lines(x, y, ink_strokes) <= tolerance) / len(sp))
+    return {"f1": f1, "coverage": cov, "precision": prec, "min_shape_cov": min(shape_covs) if shape_covs else 0.0}

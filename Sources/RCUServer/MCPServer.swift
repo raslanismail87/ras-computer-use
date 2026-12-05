@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import RCUCore
 
@@ -7,18 +8,13 @@ import RCUCore
 public actor MCPServer {
     public static let modernVersions = ["2026-07-28"]
     public static let legacyVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
-    public static let version = "0.1.0"
+    public static let version = "0.2.0"
 
     static let instructions = """
-    Drives macOS apps through accessibility, keyboard and pointer, in the background: the user's cursor and front \
-    app are left alone. You are the one who decides. `look` shows an app's windows and controls as text with refs; \
-    `act` runs the steps you write, one or many per call, and answers with each step's outcome and what changed in \
-    the app, so you seldom need to look again. Refs (e12, w1) keep naming the same element for the whole session. \
-    Write several steps per `act` when you can foresee them; the run stops at the first step that fails and shows \
-    you what the app shows then. Read the result before you say a task is done: `completed` only says the steps ran. \
-    Irreversible steps (delete, overwrite, send, buy, quit) stop with needs_confirmation until the user approves \
-    them via `allow`. `job` follows long work. `do` and `ask` hand the work to small models of the server's own \
-    (they need a model key): slower and less sure than driving the app yourself.
+    Background macOS automation (no key; cursor/front app untouched). \
+    Run 0-look `act` when shortcuts, menus or semantic targets (`@btn`/`@field`/`@sheet`) are known; \
+    else `look` once (persistent `e#`/`w#`/`m#` refs), batch all steps in `act` and chain from what changed. \
+    Prove results with `done:` (`completed` only says steps ran); approve risks via `allow`.
     """
 
     private let backend: ToolBackend
@@ -26,35 +22,90 @@ public actor MCPServer {
     private let policy: HandOffPolicy
     private let structured: Bool
     private let shutdownMs: Int
+    private let onIdle: (@Sendable () async -> Void)?
     let jobs = JobManager()
     private var inflight: [String: Task<Void, Never>] = [:]
+    private var undeliveredJobs: Set<String> = []
+    private var idleHookRunning = false
+    private var shuttingDown = false
     private var warmed = false
 
     /// `structured` false leaves `structuredContent` out of every result (for a host that mishandles it).
     public init(backend: ToolBackend, transport: MessageTransport, policy: HandOffPolicy = HandOffPolicy(), structured: Bool = true,
-                shutdownMs: Int = 3_000) {
+                shutdownMs: Int = 3_000, onIdle: (@Sendable () async -> Void)? = nil) {
         self.backend = backend
         self.transport = transport
         self.policy = policy
         self.structured = structured
         self.shutdownMs = shutdownMs
+        self.onIdle = onIdle
     }
 
     /// Serves until stdin closes, then stops what is still running.
     public func run() async {
-        for await data in transport.messages() { handle(data) }
+        let stdio = transport as? StdioTransport
+        stdio?.enableDeliveryTracking()
+        for await data in transport.messages() {
+            handle(data)
+            stdio?.acknowledgeDelivery()
+        }
         await shutdown(reason: "the host closed the connection")
     }
 
     /// Cancels the calls in flight and the jobs, revokes the operations behind them and returns once their input has
     /// stopped (or `shutdownMs` passed), so the process can exit without leaving a key or button held.
     public func shutdown(reason: String) async {
+        shuttingDown = true
         for t in inflight.values { t.cancel() }
         inflight.removeAll()
+        undeliveredJobs.removeAll()
         await jobs.cancelAll()
         if !(await backend.stop(reason: reason, timeoutMs: shutdownMs)) {
             serverLog("input of a running operation had not stopped \(shutdownMs) ms after \(reason)")
         }
+    }
+
+    /// Starts background backend preparation immediately (used on hot-reloaded boot when the host has already
+    /// completed the MCP handshake with the prior process image).
+    public func warmUp() {
+        warm()
+    }
+
+    /// True only when no tool call is inflight, no job is running or awaiting delivery, no tracked desktop operation
+    /// is active, and the server is not shutting down.
+    public func isQuiescent() async -> Bool {
+        guard !shuttingDown, inflight.isEmpty, OperationRegistry.shared.count == 0 else { return false }
+        let list = await jobs.list()
+        let runningCount = list.filter { $0.state == .running }.count
+        let liveIds = Set(list.map(\.id))
+        undeliveredJobs.formIntersection(liveIds)
+        let undeliveredCount = undeliveredJobs.count
+        guard !shuttingDown, inflight.isEmpty, OperationRegistry.shared.count == 0 else { return false }
+        return runningCount == 0 && undeliveredCount == 0
+    }
+
+    /// Evaluates the quiescence gate and invokes `onIdle` once when the server is completely idle.
+    public func checkIdleNow() async {
+        guard let onIdle, !idleHookRunning else { return }
+        guard await isQuiescent() else { return }
+        idleHookRunning = true
+        defer { idleHookRunning = false }
+        guard await isQuiescent() else { return }
+        await onIdle()
+    }
+
+    private func scheduleIdleCheck() {
+        guard onIdle != nil, !idleHookRunning, !shuttingDown else { return }
+        Task { await self.checkIdleNow() }
+    }
+
+    /// Emits an MCP `notifications/tools/list_changed` notification to tell the host to refresh `tools/list`.
+    public func notifyToolsListChanged() {
+        Self.sendToolsListChanged(over: transport)
+    }
+
+    public static func sendToolsListChanged(over transport: MessageTransport) {
+        Self.send(["jsonrpc": "2.0", "method": "notifications/tools/list_changed"], over: transport)
     }
 
     /// Starts the backend's preparation once, in the background: the handshake and every later request are answered
@@ -105,7 +156,7 @@ public actor MCPServer {
             let chosen = Self.legacyVersions.contains(requested) ? requested : Self.legacyVersions[0]
             sendResult(id: id, [
                 "protocolVersion": .string(chosen),
-                "capabilities": ["tools": ["listChanged": false]],
+                "capabilities": ["tools": ["listChanged": true]],
                 "serverInfo": Self.serverInfo,
                 "instructions": .string(Self.instructions),
             ])
@@ -145,6 +196,7 @@ public actor MCPServer {
             let key = Self.key(rid)
             inflight[key]?.cancel()
             inflight[key] = nil
+            scheduleIdleCheck()
         default:
             break  // unknown notifications need no answer
         }
@@ -161,6 +213,7 @@ public actor MCPServer {
         case .failure(let e):
             sendError(id: id, code: e.code, message: e.message)
         }
+        scheduleIdleCheck()
     }
 
     // MARK: Tools
@@ -251,6 +304,7 @@ public actor MCPServer {
                 let r = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
                 return JobOutcome(state: r.jobState, summary: r.text, payload: r)
             })
+            undeliveredJobs.insert(id)
             let elapsed = context.elapsedMs
             let progress = context.lastProgress?.message ?? "started"
             let next = "Call `job` with job_id \"\(id)\" to wait for the result (up to 40 s per call) or to cancel it."
@@ -295,6 +349,7 @@ public actor MCPServer {
                                          "elapsed_ms": .number(status.elapsedMs.rounded())]
         if status.state != .running, let r = status.payload as? ToolResult {
             await jobs.delivered(id)
+            undeliveredJobs.remove(id)
             var structured = r.structured
             if case .object(var o)? = structured {
                 o["job"] = .object(data)
@@ -302,7 +357,10 @@ public actor MCPServer {
             }
             return ToolResult([.text(Self.header(status))] + r.content, isError: r.isError, outcome: r.outcome, structured: structured)
         }
-        if status.state != .running { await jobs.delivered(id) }
+        if status.state != .running {
+            await jobs.delivered(id)
+            undeliveredJobs.remove(id)
+        }
         data["progress"] = .string(status.progress)
         if let r = status.result { data["result"] = .string(r) }
         return ToolResult([.text(Self.describe(status))], isError: status.state == .failed, outcome: status.state.rawValue,
@@ -324,14 +382,14 @@ public actor MCPServer {
     // MARK: Messages
 
     static let serverInfo: JSONValue = ["name": "ras-computer-use", "title": "Ras Computer Use", "version": .string(version)]
-    /// The tool list never changes during a process, so clients may cache discovery and listings for a day.
+    /// Tool definitions change only across a live hot-reload (which emits `notifications/tools/list_changed`).
     static let cacheTtlMs = 86_400_000
 
     static var discoverResult: JSONValue {
         [
             "resultType": "complete",
             "supportedVersions": .array(modernVersions.map { .string($0) }),
-            "capabilities": ["tools": ["listChanged": false]],
+            "capabilities": ["tools": ["listChanged": true]],
             "instructions": .string(instructions),
             "ttlMs": .number(Double(cacheTtlMs)),
             "cacheScope": "public",
@@ -403,4 +461,21 @@ final class ProgressRelay: @unchecked Sendable {
     /// Once this returns nothing more is sent, including a notification that was being prepared on another thread:
     /// the answer that follows is the last message of its request.
     func close() { lock.withLock { open = false } }
+}
+
+extension ToolCatalog {
+    /// Deterministic SHA-256 digest of the canonical tool definitions used across hot-reload to decide whether to
+    /// emit `notifications/tools/list_changed`.
+    public static func catalogHash(for tools: [ToolDefinition] = ToolCatalog.all) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let data = (try? encoder.encode(JSONValue.array(tools.map(\.json)))) ?? Data()
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// True when the current tool catalog differs from a previously recorded `catalogHash`.
+    public static func hasChanged(since previousHash: String?, current tools: [ToolDefinition] = ToolCatalog.all) -> Bool {
+        guard let previousHash else { return false }
+        return catalogHash(for: tools) != previousHash
+    }
 }

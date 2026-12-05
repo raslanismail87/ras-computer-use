@@ -1,4 +1,4 @@
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import Foundation
 import RCUCore
 
@@ -43,6 +43,14 @@ struct AXWindowRecord {
     var stalled = false
 }
 
+/// What one batched read tells about the app's top-level window and focus state.
+struct AXAppHeader<Node> {
+    var windows: [Node]?
+    var focusedWindow: Node?
+    var mainWindow: Node?
+    var focusedElement: Node?
+}
+
 /// Where the walk reads from: the accessibility API of a running app, or a synthetic tree in tests.
 protocol AXSource {
     associatedtype Node: Hashable
@@ -64,6 +72,25 @@ protocol AXSource {
     /// The header and the rows in view of a long table, outline or list, and how many of its rows are out of view;
     /// nil when the collection does not tell them apart.
     func rowsInView(of node: Node, role: String, children: Int) -> (children: [Node], hidden: Int)?
+    /// Batched top-level app header read (defaults to separate calls for synthetic test sources).
+    func appHeader(includeFocusedElement: Bool) -> AXAppHeader<Node>
+    /// Reads window metadata and, when `includeChildren` is true, optionally folds `kAXChildrenAttribute` into the same IPC.
+    func window(_ node: Node, includeChildren: Bool) -> (record: AXWindowRecord, children: [Node]?, loadedChildren: Bool)
+}
+
+extension AXSource {
+    func appHeader(includeFocusedElement: Bool) -> AXAppHeader<Node> {
+        let listed = windows()
+        let windowNodes = listed ?? []
+        let focusedWin = focusedWindow(among: windowNodes)
+        let mainWin = mainWindow()
+        let focusedEl = includeFocusedElement ? focusedElement() : nil
+        return AXAppHeader(windows: listed, focusedWindow: focusedWin, mainWindow: mainWin, focusedElement: focusedEl)
+    }
+
+    func window(_ node: Node, includeChildren: Bool) -> (record: AXWindowRecord, children: [Node]?, loadedChildren: Bool) {
+        (window(node), nil, false)
+    }
 }
 
 /// The accessibility tree of a running app.
@@ -77,13 +104,45 @@ struct LiveAXSource: AXSource {
     func mainWindow() -> AXUIElement? { AX.element(app, kAXMainWindowAttribute) }
     func focusedElement() -> AXUIElement? { AX.element(app, kAXFocusedUIElementAttribute) }
 
-    func window(_ node: AXUIElement) -> AXWindowRecord {
-        switch AX.answer(node, [kAXTitleAttribute, kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute]) {
+    func appHeader(includeFocusedElement: Bool) -> AXAppHeader<AXUIElement> {
+        let attrs = includeFocusedElement
+            ? [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXFocusedUIElementAttribute]
+            : [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute]
+        switch AX.answer(app, attrs) {
+        case .stalled:
+            return AXAppHeader(windows: nil, focusedWindow: nil, mainWindow: nil, focusedElement: nil)
+        case .gone:
+            return AXAppHeader(windows: [], focusedWindow: nil, mainWindow: nil, focusedElement: nil)
         case .values(let v):
-            return AXWindowRecord(title: AX.stringValue(v[0]) ?? "", role: AX.stringValue(v[1]) ?? "AXWindow", subrole: AX.stringValue(v[2]),
-                                  frame: AX.frame(position: v[3], size: v[4]), windowId: AX.windowId(node))
-        case .gone: return AXWindowRecord()
-        case .stalled: return AXWindowRecord(stalled: true)
+            let wins = (v[0] as? [AXUIElement]) ?? []
+            let rawFocusedWin = v[1].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+            let mainWin = v[2].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+            let focusedEl = includeFocusedElement ? v[3].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil } : nil
+            let focusedWin = Background.keyboardWindow(among: wins, focusedElement: focusedEl, focusedWindow: rawFocusedWin)
+            return AXAppHeader(windows: wins, focusedWindow: focusedWin, mainWindow: mainWin, focusedElement: focusedEl)
+        }
+    }
+
+    func window(_ node: AXUIElement) -> AXWindowRecord {
+        window(node, includeChildren: false).record
+    }
+
+    func window(_ node: AXUIElement, includeChildren: Bool) -> (record: AXWindowRecord, children: [AXUIElement]?, loadedChildren: Bool) {
+        let attrs = includeChildren
+            ? [kAXTitleAttribute, kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute]
+            : [kAXTitleAttribute, kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute]
+        switch AX.answer(node, attrs) {
+        case .values(let v):
+            let rec = AXWindowRecord(title: AX.stringValue(v[0]) ?? "", role: AX.stringValue(v[1]) ?? "AXWindow", subrole: AX.stringValue(v[2]),
+                                     frame: AX.frame(position: v[3], size: v[4]), windowId: AX.windowId(node))
+            if includeChildren {
+                return (rec, (v[5] as? [AXUIElement]) ?? [], true)
+            }
+            return (rec, nil, false)
+        case .gone:
+            return (AXWindowRecord(), includeChildren ? [] : nil, includeChildren)
+        case .stalled:
+            return (AXWindowRecord(stalled: true), nil, includeChildren)
         }
     }
 
@@ -169,8 +228,17 @@ final class RefTable<Node: Hashable>: @unchecked Sendable {
     private var lastWindow = 0
     /// Entries kept before those of elements not met in the latest walks are dropped.
     private let capacity: Int
+    private let pid: Int32?
 
-    init(capacity: Int = 40_000) { self.capacity = capacity }
+    init(capacity: Int = 40_000, pid: Int32? = nil, seed: TaskEngine.ShownStates.RefCounters? = nil) {
+        self.capacity = capacity
+        self.pid = pid
+        if let seed {
+            self.lastElement = seed.lastElement
+            self.lastWindow = seed.lastWindow
+            self.windowIds = seed.windowIds
+        }
+    }
 
     /// No walk has used the table yet: no ref of it has been handed to anyone.
     var isUnused: Bool { lock.withLock { walk == 0 && lastElement == 0 && lastWindow == 0 } }
@@ -216,17 +284,38 @@ final class RefTable<Node: Hashable>: @unchecked Sendable {
         }
     }
 
+    /// Publishes current monotonic ref watermarks to `RefCounterStore.shared` for live hot-reload handoff.
+    func syncCounters() {
+        let state: (Int32, Int, Int, [UInt32: Int])? = lock.withLock {
+            guard let pid else { return nil }
+            return (pid, lastElement, lastWindow, windowIds)
+        }
+        if let (pid, lastEl, lastWin, winIds) = state {
+            TaskEngine.ShownStates.RefCounterStore.shared.record(
+                pid: pid, lastElement: lastEl, lastWindow: lastWin, windowIds: winIds
+            )
+        }
+    }
+
     /// A walk has ended. Elements no walk has met for a while are forgotten once the table is large; their numbers
     /// stay unused, so a ref to one of them names nothing.
     func endWalk() {
-        lock.withLock {
+        let state: (Int32, Int, Int, [UInt32: Int])? = lock.withLock {
             walk += 1
-            guard elements.count > capacity else { return }
-            let keep = walk > 12 ? walk - 12 : 0
-            for (node, last) in seen where last < keep {
-                elements[node] = nil
-                seen[node] = nil
+            if elements.count > capacity {
+                let keep = walk > 12 ? walk - 12 : 0
+                for (node, last) in seen where last < keep {
+                    elements[node] = nil
+                    seen[node] = nil
+                }
             }
+            guard let pid else { return nil }
+            return (pid, lastElement, lastWindow, windowIds)
+        }
+        if let (pid, lastEl, lastWin, winIds) = state {
+            TaskEngine.ShownStates.RefCounterStore.shared.record(
+                pid: pid, lastElement: lastEl, lastWindow: lastWin, windowIds: winIds
+            )
         }
     }
 }
@@ -247,10 +336,13 @@ struct AXSnapshotter {
     /// it offers none, so a caller that wants the press sends one for these roles without consulting this list.
     private static let inferredActions: [String: [String]] = [
         "AXButton": ["AXPress"], "AXCheckBox": ["AXPress"], "AXRadioButton": ["AXPress"], "AXMenuItem": ["AXPress"],
+        "AXMenuBarItem": ["AXPress"], "AXTab": ["AXPress"], "AXSwitch": ["AXPress"], "AXColorWell": ["AXPress"],
         "AXMenuButton": ["AXPress", "AXShowMenu"], "AXPopUpButton": ["AXPress", "AXShowMenu"], "AXDisclosureTriangle": ["AXPress"],
         "AXIncrementor": ["AXIncrement", "AXDecrement"], "AXSlider": ["AXIncrement", "AXDecrement"],
         "AXTextField": ["AXConfirm"], "AXSearchField": ["AXConfirm"], "AXTextArea": [], "AXStaticText": [],
         "AXLink": ["AXPress"], "AXCell": [], "AXRow": [],
+        "AXTabGroup": [], "AXToolbar": [], "AXScrollArea": [], "AXSplitGroup": [],
+        "AXOutline": [], "AXTable": [], "AXList": [], "AXScrollBar": [], "AXSplitter": [], "AXHeading": [], "AXSheet": [],
     ]
     private static let skippedRoles: Set<String> = ["AXMenuBar"]
     /// A panel whose only text field carries no name of its own ("Go to Folder") names that field after itself. A
@@ -270,6 +362,10 @@ struct AXSnapshotter {
     private static let collectionRoles: Set<String> = ["AXTable", "AXOutline", "AXList", "AXGrid"]
     /// A leaf of these roles is a custom control as often as decoration: only its actions tell which.
     private static let customRoles: Set<String> = ["AXGroup", "AXUnknown", "AXImage", "AXLayoutItem"]
+    /// Single-child unlabeled wrapper chains of these roles (depth >= 3, e.g. Electron/Chromium DOM pyramids) are elided
+    /// during the walk so semantic and off-viewport controls remain inside `maxElements`/`maxDepth` without truncation.
+    private static let passThroughRoles: Set<String> = ["AXGroup", "AXLayoutItem", "AXUnknown"]
+    private static let maxElidedChainHops = 64
     private static let rangedRoles: Set<String> = ["AXSlider", "AXScrollBar", "AXIncrementor", "AXSplitter"]
     /// Values are kept whole up to this length (checks compare against them); text for a planner is clipped on rendering.
     static let valueCap = WaitHub.shownValueLimit
@@ -277,6 +373,7 @@ struct AXSnapshotter {
     /// For form fields: the closest static text to the left whose vertical centre lies within the field's row. A text
     /// in a table's row labels only what is in that row, and a row or cell is named by what it shows: a file list's
     /// rows are not labelled by the sidebar that happens to stand left of them.
+    /// Bucketed by `(windowRef, yBand)` for O(N log N) scaling on large trees.
     static func assignRowLabels(_ elements: inout [UIElement]) {
         let texts = elements.filter { $0.role == "AXStaticText" && $0.frame != nil && ($0.value ?? $0.title)?.isEmpty == false }
         guard !texts.isEmpty else { return }
@@ -293,26 +390,75 @@ struct AXSnapshotter {
             }
             return collection
         }
-        let textPlaces = texts.map(place)
-        let controls = elements.filter { $0.isInteractive && $0.role != "AXStaticText" && $0.frame != nil && $0.frame!.height < 80 }
+        struct TextEntry {
+            let cy: Double
+            let maxX: Double
+            let text: String
+            let place: String?
+        }
+        struct ControlEntry {
+            let ref: String
+            let minX: Double
+            let maxX: Double
+            let minY: Double
+            let maxY: Double
+        }
+        var textsByWindow: [String: [TextEntry]] = [:]
+        for t in texts {
+            guard let tf = t.frame, let str = t.value ?? t.title else { continue }
+            let w = t.windowRef ?? ""
+            textsByWindow[w, default: []].append(TextEntry(cy: tf.minY + tf.height / 2, maxX: tf.maxX, text: str, place: place(t)))
+        }
+        for key in textsByWindow.keys {
+            textsByWindow[key]?.sort { $0.cy < $1.cy }
+        }
+        var controlsByWindow: [String: [ControlEntry]] = [:]
+        for el in elements where el.isInteractive && el.role != "AXStaticText" {
+            guard let f = el.frame, f.height < 80 else { continue }
+            let w = el.windowRef ?? ""
+            controlsByWindow[w, default: []].append(ControlEntry(ref: el.ref, minX: f.minX, maxX: f.maxX, minY: f.minY, maxY: f.maxY))
+        }
+        for key in controlsByWindow.keys {
+            controlsByWindow[key]?.sort { $0.minY < $1.minY }
+        }
+        func lowerBound(_ arr: [TextEntry], target: Double) -> Int {
+            var lo = 0, hi = arr.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if arr[mid].cy < target { lo = mid + 1 } else { hi = mid }
+            }
+            return lo
+        }
         for i in elements.indices where elements[i].isInteractive && !["AXStaticText", "AXRow", "AXCell"].contains(elements[i].role) {
             guard let f = elements[i].frame, f.height < 80 else { continue }
+            let w = elements[i].windowRef ?? ""
+            guard let winTexts = textsByWindow[w], !winTexts.isEmpty else { continue }
             let here = place(elements[i])
+            let lo = lowerBound(winTexts, target: f.minY - 2)
             var best: (String, Double)?
-            for (t, textPlace) in zip(texts, textPlaces) where t.windowRef == elements[i].windowRef && textPlace == here {
-                guard let tf = t.frame else { continue }
-                let cy = tf.minY + tf.height / 2
-                guard cy >= f.minY - 2, cy <= f.maxY + 2, tf.maxX <= f.minX + 4 else { continue }
-                let gap = f.minX - tf.maxX
+            var idx = lo
+            while idx < winTexts.count && winTexts[idx].cy <= f.maxY + 2 {
+                let t = winTexts[idx]
+                idx += 1
+                guard t.place == here, t.maxX <= f.minX + 4 else { continue }
+                let gap = f.minX - t.maxX
                 guard gap < 220 else { continue }
-                if best == nil || gap < best!.1 { best = ((t.value ?? t.title)!, gap) }
+                if best == nil || gap < best!.1 { best = (t.text, gap) }
             }
             // A text labels the control right of it, not one further along the row behind another control.
-            if best != nil, controls.contains(where: { c in
-                c.ref != elements[i].ref && c.windowRef == elements[i].windowRef && c.frame.map { cf in
-                    cf.minX >= f.minX - best!.1 - 2 && cf.maxX <= f.minX + 2 && cf.minY < f.maxY && cf.maxY > f.minY
-                } == true
-            }) { best = nil }
+            if let found = best, let winControls = controlsByWindow[w] {
+                let minAllowedX = f.minX - found.1 - 2
+                let maxAllowedX = f.minX + 2
+                var blocked = false
+                for c in winControls {
+                    if c.minY >= f.maxY { break }
+                    if c.maxY > f.minY && c.ref != elements[i].ref && c.minX >= minAllowedX && c.maxX <= maxAllowedX {
+                        blocked = true
+                        break
+                    }
+                }
+                if blocked { best = nil }
+            }
             if let (text, _) = best, text != elements[i].label { elements[i].rowLabel = text }
         }
     }
@@ -328,7 +474,7 @@ struct AXSnapshotter {
         }
     }
 
-    static let workers = max(1, Int(ProcessInfo.processInfo.environment["RCU_AX_WORKERS"] ?? "") ?? 2)
+    static let workers = max(1, Int(ProcessInfo.processInfo.environment["RCU_AX_WORKERS"] ?? "") ?? 4)
 
     static func snapshot(app: AppRef, id: UInt64, options: SnapshotOptions, refs: RefTable<AXUIElement>? = nil) -> Result {
         let walked = walk(LiveAXSource(pid: app.pid), app: app, id: id, options: options, refs: refs)
@@ -449,16 +595,16 @@ struct AXSnapshotter {
         var actionReads = 0
 
         let tHead = DispatchTime.now()
-        let listed = source.windows()
-        if listed == nil { stalled = true }
-        var windowNodes = listed ?? []
-        let focusedWindow = source.focusedWindow(among: windowNodes)
-        let mainWindow = source.mainWindow()
+        let head = source.appHeader(includeFocusedElement: options.maxElements > 0)
+        if head.windows == nil { stalled = true }
+        var windowNodes = head.windows ?? []
+        let focusedWindow = head.focusedWindow
+        let mainWindow = head.mainWindow
         if let fw = focusedWindow, !windowNodes.contains(fw) { windowNodes.insert(fw, at: 0) }
         windowNodes = windowNodes.filter { $0 == focusedWindow } + windowNodes.filter { $0 != focusedWindow }
         if !options.allWindows { windowNodes = Array(windowNodes.prefix(1)) }
         // A snapshot that only lists windows reads nothing below them.
-        let focusedNode = options.maxElements > 0 ? source.focusedElement() : nil
+        let focusedNode = head.focusedElement
         // Without a focused or main window nothing says which window matters: all are read.
         let anchored = windowNodes.contains { $0 == focusedWindow || $0 == mainWindow }
         var focusedRef: String?
@@ -497,11 +643,15 @@ struct AXSnapshotter {
             placedFocused = true
         }
         for (wi, win) in windowNodes.enumerated() {
-            let record = source.window(win)
+            let isFocused = win == focusedWindow, isMain = win == mainWindow
+            // Fold `kAXChildrenAttribute` into the window header read only when we know the window will be walked:
+            // `maxElements == 0` window-list calls and unwalked background documents never pay a children IPC.
+            let preloadChildren = options.maxElements > 0 && !truncated && !stalled
+                && (options.walkAllWindows || !anchored || isFocused || isMain)
+            let (record, preloadedChildren, loadedChildren) = source.window(win, includeChildren: preloadChildren)
             let wref = refs?.window(win, id: record.windowId) ?? "w\(wi + 1)"
             registry[wref] = win
             if record.stalled { stalled = true }
-            let isFocused = win == focusedWindow, isMain = win == mainWindow
             // Every window is listed. Its elements are read for the window in use, the main window, and dialogs and
             // panels (which belong to the work in front); other documents cost a walk each and are read on request.
             let walked = options.maxElements > 0 && !truncated
@@ -518,12 +668,12 @@ struct AXSnapshotter {
 
             // Breadth-first, one level at a time: the level's batched reads run on parallel workers (the app's AX server
             // overlaps them), then elements are numbered in the same order as a sequential walk.
-            let roots = source.children(ofWindow: win)
+            let roots = loadedChildren ? preloadedChildren : source.children(ofWindow: win)
             if roots == nil {
                 stalled = true
                 partial.insert(wref)
             }
-            var level: [(node: S.Node, depth: Int, parent: String?)] = (roots ?? []).map { ($0, 1, nil) }
+            var level: [(node: S.Node, depth: Int, parent: String?, wrapperChain: Int, elidedHops: Int)] = (roots ?? []).map { ($0, 1, nil, 0, 0) }
             var lastLabelByParent: [String: String] = [:]
             while !level.isEmpty {
                 let room = options.maxElements - counter
@@ -537,8 +687,9 @@ struct AXSnapshotter {
                 let tRead = DispatchTime.now()
                 let records = source.read(level.map(\.node))
                 readMs += Double(DispatchTime.now().uptimeNanoseconds - tRead.uptimeNanoseconds) / 1e6
-                var built: [(element: UIElement, node: S.Node, children: [S.Node])] = []
+                var built: [(element: UIElement, node: S.Node, children: [S.Node], nextChain: Int)] = []
                 built.reserveCapacity(level.count)
+                var elidedNext: [(node: S.Node, depth: Int, parent: String?, wrapperChain: Int, elidedHops: Int)] = []
                 var unknownActions: [Int] = []
                 for (i, item) in level.enumerated() {
                     let r = records[i]
@@ -550,6 +701,18 @@ struct AXSnapshotter {
                     if !reached.insert(item.node).inserted { continue }
                     // The focused element was placed after its own window already: it is listed once.
                     if placedFocused, item.node == focusedNode { continue }
+                    let isPassThrough = r.answered && !r.stalled
+                        && passThroughRoles.contains(r.role)
+                        && r.children.count == 1
+                        && r.title == nil && r.value == nil && r.description == nil
+                        && r.identifier == nil && r.subrole == nil && r.help == nil && r.placeholder == nil
+                        && item.node != focusedNode
+                        && r.selectedCells.isEmpty && !r.selected
+                    let nextChain = isPassThrough ? item.wrapperChain + 1 : 0
+                    if isPassThrough, nextChain >= 3, item.elidedHops < Self.maxElidedChainHops {
+                        elidedNext.append((r.children[0], item.depth, item.parent, nextChain, item.elidedHops + 1))
+                        continue
+                    }
                     counter += 1
                     let ref = refs?.element(item.node) ?? "e\(counter)"
                     registry[ref] = item.node
@@ -567,20 +730,21 @@ struct AXSnapshotter {
                     // A spreadsheet tells its selection on the table, not on each cell.
                     selectedCells.formUnion(r.selectedCells)
                     if r.role == "AXCell", selectedCells.contains(item.node) { element.selected = true }
-                    // Roles with fixed actions skip the action read; the others are read together, after the level.
+                    // Roles with fixed actions skip the action read; zero-area custom leaves skip too; the rest are read together.
+                    let degenerateCustom = customRoles.contains(r.role) && (r.frame.map { $0.width < 2 || $0.height < 2 } ?? false)
                     if r.answered, inferredActions[r.role] == nil,
-                       UIElement.interactiveRoles.contains(r.role) || children.isEmpty && customRoles.contains(r.role) {
+                       UIElement.interactiveRoles.contains(r.role) || (children.isEmpty && customRoles.contains(r.role) && !degenerateCustom) {
                         unknownActions.append(built.count)
                     }
-                    built.append((element, item.node, children))
+                    built.append((element, item.node, children, nextChain))
                 }
                 if !unknownActions.isEmpty, !stalled {
                     actionReads += unknownActions.count
                     let read = source.actions(unknownActions.map { built[$0].node })
                     for (k, i) in unknownActions.enumerated() { built[i].element.actions = read[k] }
                 }
-                var next: [(node: S.Node, depth: Int, parent: String?)] = []
-                for (var element, node, children) in built {
+                var next: [(node: S.Node, depth: Int, parent: String?, wrapperChain: Int, elidedHops: Int)] = elidedNext
+                for (var element, node, children, nextChain) in built {
                     let parentKey = element.parentRef ?? wref
                     if labelRoles.contains(element.role), let text = (element.value ?? element.title)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
                         lastLabelByParent[parentKey] = text
@@ -594,7 +758,7 @@ struct AXSnapshotter {
                     }
                     elements.append(element)
                     if element.depth < options.maxDepth {
-                        for c in children { next.append((c, element.depth + 1, element.ref)) }
+                        for c in children { next.append((c, element.depth + 1, element.ref, nextChain, 0)) }
                     } else if !children.isEmpty {
                         deepCut = true
                         partial.insert(wref)
@@ -616,5 +780,254 @@ struct AXSnapshotter {
         }
         return (Snapshot(id: id, app: app, windows: windows, elements: elements, focusedRef: focusedRef,
                          truncated: truncated || deepCut, unanswered: stalled, durationMs: ms), registry)
+    }
+
+    /// Cached structural baseline for 3-part live-fenced fast snapshot refresh (~1–4 ms on warm targets).
+    struct FastBaseline: @unchecked Sendable {
+        var snapshot: Snapshot
+        var registry: [String: AXUIElement]
+        /// Reverse index from live `AXUIElement` to its slot in `snapshot.elements` for O(1) dirty-element refresh.
+        var nodeIndex: [AXUIElement: Int]
+        var options: SnapshotOptions
+        var onScreenWindowIds: Set<CGWindowID>
+        var axWindowIds: [CGWindowID]
+        var focusedWindowId: CGWindowID?
+        var mainWindowId: CGWindowID?
+        var focusedWindowEl: AXUIElement?
+        var focusedWindowChildren: [AXUIElement]
+        var focusedElementEl: AXUIElement?
+        var structuralCount: Int
+        var eventCount: Int
+        var capturedAtNs: UInt64
+        var hasSheet: Bool
+    }
+
+    /// Small-tree threshold for parallel live re-reads even on silent/unobserved apps (covers Calculator 38 & dialogs).
+    static let smallTreeLimit = 48
+
+    /// Attempts a 3-part live-fenced targeted AX refresh against `prev`. Returns nil on ANY structural,
+    /// window, sheet, unknown-element, or silent-notification delta so the caller transparently falls back to full `walk`.
+    static func fastRefresh(app: AppRef, id: UInt64, options: SnapshotOptions,
+                            baseline prev: FastBaseline,
+                            actedSinceBaseline: Bool = true) -> (result: Result, baseline: FastBaseline, unlisted: Set<CGWindowID>)? {
+        let start = DispatchTime.now()
+        guard options == prev.options, options.maxElements > 0, !prev.snapshot.truncated, !prev.snapshot.unanswered,
+              !prev.snapshot.windows.isEmpty, let focusedWinEl = prev.focusedWindowEl else { return nil }
+        let liveStructural = AXEventCenter.shared.structuralCount(pid: app.pid)
+        guard liveStructural == prev.structuralCount else { return nil }
+
+        // Fence 1: Live WindowServer on-screen non-desktop window set + batched AX app header.
+        // Filtering `layer >= 0` matches `WindowServer.windows`'s `.excludeDesktopElements` so Finder's Desktop
+        // window (layer = kCGDesktopWindowLevel < 0) never causes a perpetual `onScreenWindowIds` mismatch.
+        let liveWS = Background.onScreenWindows(pid: app.pid).filter { $0.layer >= 0 }
+        let liveOnScreenIds = Set(liveWS.map(\.id))
+        guard liveOnScreenIds == prev.onScreenWindowIds else { return nil }
+        let appEl = AX.app(app.pid)
+        guard case .values(let hv) = AX.answer(appEl, [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXFocusedUIElementAttribute]) else {
+            return nil
+        }
+        let axWins = (hv[0] as? [AXUIElement]) ?? []
+        let liveAxIds = axWins.compactMap { AX.windowId($0) }
+        // `walk` reorders `focusedWindow` first, so compare window ID sets (unordered) rather than raw array order.
+        if options.allWindows {
+            guard Set(liveAxIds) == Set(prev.axWindowIds) else { return nil }
+        }
+        let rawFocusedWin = hv[1].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+        let mainWin = hv[2].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+        let focusedEl = hv[3].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+        let liveFocusedWin = axWins.count <= 1 ? (rawFocusedWin ?? axWins.first)
+            : Background.keyboardWindow(among: axWins, focusedElement: focusedEl, focusedWindow: rawFocusedWin)
+        guard liveFocusedWin.flatMap({ AX.windowId($0) }) == prev.focusedWindowId,
+              mainWin.flatMap({ AX.windowId($0) }) == prev.mainWindowId else { return nil }
+
+        // Allow focus to stay unchanged OR move between two elements already in `prev.nodeIndex`; any new focused
+        // element (e.g. an inline rename editor) triggers a full walk.
+        let focusMoved: Bool
+        let nextFocusedRef: String?
+        switch (prev.focusedElementEl, focusedEl) {
+        case (nil, nil):
+            focusMoved = false
+            nextFocusedRef = prev.snapshot.focusedRef
+        case (let a?, let b?) where CFEqual(a, b):
+            focusMoved = false
+            nextFocusedRef = prev.snapshot.focusedRef
+        case (_, let b?):
+            guard let idx = prev.nodeIndex[b] else { return nil }
+            focusMoved = true
+            nextFocusedRef = prev.snapshot.elements[idx].ref
+        case (.some, nil):
+            focusMoved = true
+            nextFocusedRef = nil
+        }
+
+        // Check window sizes stayed unchanged (origin move is permitted and tracked per window).
+        var wsById: [CGWindowID: CGRect] = [:]
+        for w in liveWS { wsById[w.id] = w.bounds }
+        var deltas: [String: (dx: Double, dy: Double)] = [:]
+        var updatedWindows = prev.snapshot.windows
+        for i in updatedWindows.indices {
+            guard let wid = updatedWindows[i].windowId, let nowRect = wsById[wid], let oldRect = updatedWindows[i].frame else { continue }
+            if abs(nowRect.width - oldRect.width) >= 1 || abs(nowRect.height - oldRect.height) >= 1 { return nil }
+            let dx = nowRect.minX - oldRect.minX
+            let dy = nowRect.minY - oldRect.minY
+            if abs(dx) >= 0.5 || abs(dy) >= 0.5 {
+                deltas[updatedWindows[i].ref] = (dx, dy)
+                updatedWindows[i].frame = ScreenRect(x: nowRect.minX, y: nowRect.minY, width: nowRect.width, height: nowRect.height)
+            }
+        }
+
+        // Fence 2: Focused window structural stability (direct children count + title stability + CFEqual for small/silent windows).
+        guard case .values(let wv) = AX.answer(focusedWinEl, [kAXChildrenAttribute, kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute]) else {
+            return nil
+        }
+        let liveChildren = (wv[0] as? [AXUIElement]) ?? []
+        guard liveChildren.count == prev.focusedWindowChildren.count else { return nil }
+        if let prevFocusedWin = prev.snapshot.windows.first(where: \.isFocused) ?? prev.snapshot.windows.first,
+           let liveTitle = AX.stringValue(wv[3]), liveTitle != prevFocusedWin.title {
+            return nil
+        }
+
+        let observed = AXEventCenter.shared.isObserved(pid: app.pid)
+        let liveEvents = AXEventCenter.shared.eventCount(pid: app.pid)
+        let dirty = AXEventCenter.shared.takeDirtyElements(pid: app.pid)
+        let smallTree = prev.snapshot.elements.count <= Self.smallTreeLimit
+
+        var updatedElements = prev.snapshot.elements
+        if !deltas.isEmpty {
+            for i in updatedElements.indices {
+                if let wref = updatedElements[i].windowRef, let d = deltas[wref], let f = updatedElements[i].frame {
+                    updatedElements[i].frame = ScreenRect(x: f.x + d.dx, y: f.y + d.dy, width: f.width, height: f.height)
+                }
+            }
+        }
+
+        func refreshIndices(_ indices: [Int]) -> Bool {
+            guard !indices.isEmpty else { return true }
+            var nodes: [AXUIElement] = []
+            nodes.reserveCapacity(indices.count)
+            for idx in indices {
+                guard let node = prev.registry[updatedElements[idx].ref] else { return false }
+                nodes.append(node)
+            }
+            let answers = AX.answers(nodes, AX.singleAttributes, workers: min(Self.workers, max(1, nodes.count)))
+            for (k, idx) in indices.enumerated() {
+                guard case .values(let values) = answers[k], AX.stringValue(values[AX.Slot.role]) != nil else { return false }
+                let rec = LiveAXSource.record(values, single: true)
+                if rec.role != updatedElements[idx].role || rec.subrole != updatedElements[idx].subrole { return false }
+                var refreshed = Self.element(rec, ref: updatedElements[idx].ref)
+                refreshed.focused = focusedEl.map { CFEqual(nodes[k], $0) } ?? rec.focused
+                updatedElements[idx] = updatedElements[idx].refreshed(from: refreshed)
+            }
+            return true
+        }
+
+        // Collect focus indices (both old and new when focus moved).
+        var targetIndices = Set<Int>()
+        if let oldRef = prev.snapshot.focusedRef, let oldIdx = prev.registry[oldRef].flatMap({ prev.nodeIndex[$0] }) {
+            if focusMoved || liveEvents != prev.eventCount || smallTree {
+                targetIndices.insert(oldIdx)
+            }
+        }
+        if let fEl = focusedEl, let fIdx = prev.nodeIndex[fEl] {
+            targetIndices.insert(fIdx)
+        }
+
+        // Fence 3: Live element refresh (dirty-element incremental on observed apps, full parallel on small trees).
+        let canUseIncremental: Bool
+        if observed {
+            switch dirty {
+            case .all:
+                canUseIncremental = false
+            case .none:
+                // On large trees (> smallTreeLimit), only trust zero-event silence if the app has already proven it
+                // emits AX notifications (liveEvents > 0) OR no RCU action mutated the app since `prev` (<5s fresh,
+                // already live-fenced by WindowServer + AXHeader + focused window children + title).
+                let freshReadOnly = !actedSinceBaseline && (start.uptimeNanoseconds >= prev.capturedAtNs)
+                    && (start.uptimeNanoseconds - prev.capturedAtNs < 5_000_000_000)
+                canUseIncremental = smallTree || liveEvents > 0 || freshReadOnly
+            case .elements(let dirtyNodes):
+                var allKnown = true
+                for node in dirtyNodes {
+                    if let idx = prev.nodeIndex[node] {
+                        targetIndices.insert(idx)
+                    } else {
+                        allKnown = false
+                        break
+                    }
+                }
+                canUseIncremental = allKnown && (smallTree || liveEvents > 0)
+            }
+        } else {
+            canUseIncremental = false
+        }
+
+        if canUseIncremental {
+            if smallTree {
+                guard zip(liveChildren, prev.focusedWindowChildren).allSatisfy({ CFEqual($0, $1) }) else { return nil }
+            }
+            if focusMoved, let oldRef = prev.snapshot.focusedRef, let oldIdx = updatedElements.firstIndex(where: { $0.ref == oldRef }) {
+                updatedElements[oldIdx].focused = false
+            }
+            guard refreshIndices(targetIndices.sorted()) else { return nil }
+            if let fRef = nextFocusedRef, let fIdx = updatedElements.firstIndex(where: { $0.ref == fRef }) {
+                updatedElements[fIdx].focused = true
+            }
+        } else if smallTree {
+            guard zip(liveChildren, prev.focusedWindowChildren).allSatisfy({ CFEqual($0, $1) }) else { return nil }
+            guard refreshIndices(Array(updatedElements.indices)) else { return nil }
+        } else {
+            return nil
+        }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let ms = Double(nowNs - start.uptimeNanoseconds) / 1e6
+        let snap = Snapshot(id: id, app: app, windows: updatedWindows, elements: updatedElements,
+                            focusedRef: nextFocusedRef, truncated: false, unanswered: false, durationMs: ms)
+        let nextBaseline = FastBaseline(
+            snapshot: snap, registry: prev.registry, nodeIndex: prev.nodeIndex, options: options,
+            onScreenWindowIds: liveOnScreenIds, axWindowIds: prev.axWindowIds,
+            focusedWindowId: prev.focusedWindowId, mainWindowId: prev.mainWindowId,
+            focusedWindowEl: focusedWinEl, focusedWindowChildren: liveChildren,
+            focusedElementEl: focusedEl, structuralCount: liveStructural, eventCount: liveEvents,
+            capturedAtNs: nowNs, hasSheet: prev.hasSheet
+        )
+        let unlisted = liveOnScreenIds.subtracting(liveAxIds)
+        return (Result(snapshot: snap, registry: prev.registry), nextBaseline, unlisted)
+    }
+
+    /// Captures a `FastBaseline` from a completed full `walk` when the snapshot is whole and non-empty.
+    static func captureBaseline(app: AppRef, result: Result, options: SnapshotOptions,
+                                onScreenIds: Set<CGWindowID>) -> (baseline: FastBaseline?, unlisted: Set<CGWindowID>) {
+        let axIds = result.snapshot.windows.compactMap { $0.windowId.map { CGWindowID($0) } }
+        let unlisted = onScreenIds.subtracting(axIds)
+        guard options.maxElements > 0, !result.snapshot.truncated, !result.snapshot.unanswered,
+              let focusedWin = result.snapshot.windows.first(where: \.isFocused) ?? result.snapshot.windows.first,
+              let focusedWinEl = result.registry[focusedWin.ref] else {
+            return (nil, unlisted)
+        }
+        let mainWinId = result.snapshot.windows.first(where: \.isMain)?.windowId.map { CGWindowID($0) }
+        let focusedWinId = focusedWin.windowId.map { CGWindowID($0) }
+        let focusedChildren = AX.elements(focusedWinEl, kAXChildrenAttribute)
+        let focusedEl = result.snapshot.focusedRef.flatMap { result.registry[$0] }
+        var nodeIndex: [AXUIElement: Int] = [:]
+        nodeIndex.reserveCapacity(result.snapshot.elements.count)
+        var hasSheet = false
+        for (i, el) in result.snapshot.elements.enumerated() {
+            if el.role == "AXSheet" { hasSheet = true }
+            if let node = result.registry[el.ref] { nodeIndex[node] = i }
+        }
+        AXEventCenter.shared.clearDirtyElements(pid: app.pid)
+        let baseline = FastBaseline(
+            snapshot: result.snapshot, registry: result.registry, nodeIndex: nodeIndex, options: options,
+            onScreenWindowIds: onScreenIds, axWindowIds: axIds,
+            focusedWindowId: focusedWinId, mainWindowId: mainWinId,
+            focusedWindowEl: focusedWinEl, focusedWindowChildren: focusedChildren,
+            focusedElementEl: focusedEl,
+            structuralCount: AXEventCenter.shared.structuralCount(pid: app.pid),
+            eventCount: AXEventCenter.shared.eventCount(pid: app.pid),
+            capturedAtNs: DispatchTime.now().uptimeNanoseconds,
+            hasSheet: hasSheet
+        )
+        return (baseline, unlisted)
     }
 }

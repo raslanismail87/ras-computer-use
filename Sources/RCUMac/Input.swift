@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import RCUCore
@@ -27,6 +28,8 @@ final class EventPoster: @unchecked Sendable {
     private var heldModifiers: Set<Modifier> = []
     /// Where a pen was announced and not yet withdrawn.
     private var penNear: (point: ScreenPoint, target: Target, window: CGWindowID?)?
+    /// Previous pointer position in the current batch, for computing `kCGMouseEventDeltaX/Y` (Blender/OpenGL).
+    private var lastMousePoint: ScreenPoint?
     /// The device id our pen events carry (an app accepts pen points only from a device that announced itself).
     static let penDevice: Int64 = 0x5243
 
@@ -60,6 +63,7 @@ final class EventPoster: @unchecked Sendable {
         return try await withCheckedThrowingContinuation { c in
             queue.async {
                 self.signal = signal
+                self.lastMousePoint = nil
                 let r = Result {
                     try self.checkpoint()
                     try validate?()
@@ -67,6 +71,7 @@ final class EventPoster: @unchecked Sendable {
                 }
                 // A batch that stops early never leaves a key or button down (deliberate holds across batches stay).
                 if case .failure = r { self.releaseHeld() }
+                self.lastMousePoint = nil
                 self.signal = nil
                 signal?.end()
                 c.resume(with: r)
@@ -120,9 +125,11 @@ final class EventPoster: @unchecked Sendable {
     }
 
     private func mouse(_ type: CGEventType, _ p: ScreenPoint, _ button: CGMouseButton, clicks: Int64, flags: CGEventFlags,
-                       target: Target, windowId: CGWindowID? = nil, pressure: Double? = nil) throws {
+                       target: Target, windowId: CGWindowID? = nil, pressure: Double? = nil,
+                       tiltX: Double? = nil, tiltY: Double? = nil, rotation: Double? = nil) throws {
         if !Self.isRelease(type) { try checkpoint() }
-        emitMouse(type, p, button, clicks: clicks, flags: flags, target: target, windowId: windowId, pressure: pressure)
+        emitMouse(type, p, button, clicks: clicks, flags: flags, target: target, windowId: windowId,
+                  pressure: pressure, tiltX: tiltX, tiltY: tiltY, rotation: rotation)
     }
 
     /// A pointer event for a process goes to its window when one is known (see `Background.post(_:to:window:)`).
@@ -133,24 +140,57 @@ final class EventPoster: @unchecked Sendable {
 
     private static func stamp(_ e: CGEvent) { e.timestamp = CGEventTimestamp(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
 
-    /// `pressure` makes the event a pen point (apps read stroke width and opacity from it).
+    /// `pressure` (or stylus `tiltX`/`tiltY`/`rotation`) makes the event a pen point (apps read stroke width, tilt,
+    /// barrel rotation, and opacity from it).
     private func emitMouse(_ type: CGEventType, _ p: ScreenPoint, _ button: CGMouseButton, clicks: Int64, flags: CGEventFlags,
-                           target: Target, windowId: CGWindowID?, pressure: Double? = nil) {
+                           target: Target, windowId: CGWindowID?, pressure: Double? = nil,
+                           tiltX: Double? = nil, tiltY: Double? = nil, rotation: Double? = nil) {
         guard let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: CGPoint(x: p.x, y: p.y), mouseButton: button) else { return }
         e.setIntegerValueField(.mouseEventClickState, value: clicks)
         e.flags = flags.union(KeyMap.flags(heldModifiers))
+        if let prev = lastMousePoint,
+           [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains(type) {
+            e.setIntegerValueField(.mouseEventDeltaX, value: Int64((p.x - prev.x).rounded()))
+            e.setIntegerValueField(.mouseEventDeltaY, value: Int64((p.y - prev.y).rounded()))
+        } else {
+            e.setIntegerValueField(.mouseEventDeltaX, value: 0)
+            e.setIntegerValueField(.mouseEventDeltaY, value: 0)
+        }
+        lastMousePoint = p
         if let windowId {
             e.setIntegerValueField(CGEventField(rawValue: 91)!, value: Int64(windowId))
             e.setIntegerValueField(CGEventField(rawValue: 92)!, value: Int64(windowId))
         }
-        if let pressure {
-            let value = min(1, max(0, pressure))
+        let isPen = pressure != nil || tiltX != nil || tiltY != nil || rotation != nil
+        if isPen {
+            let value = min(1, max(0, pressure ?? (Self.isRelease(type) ? 0.0 : 1.0)))
+            let tx = min(1.0, max(-1.0, tiltX ?? 0.0))
+            let ty = min(1.0, max(-1.0, tiltY ?? 0.0))
+            let rot: Double
+            if let rawRot = rotation, rawRot.isFinite {
+                let r = rawRot.truncatingRemainder(dividingBy: 360.0)
+                rot = r < 0 ? r + 360.0 : r
+            } else {
+                rot = 0.0
+            }
+            let buttonsMask: Int64
+            switch type {
+            case .leftMouseDown, .leftMouseDragged: buttonsMask = 1
+            case .rightMouseDown, .rightMouseDragged: buttonsMask = 2
+            case .otherMouseDown, .otherMouseDragged: buttonsMask = 4
+            default: buttonsMask = 0
+            }
             e.setIntegerValueField(.mouseEventSubtype, value: 1)
             e.setIntegerValueField(.tabletEventDeviceID, value: Self.penDevice)
             e.setDoubleValueField(.mouseEventPressure, value: value)
             e.setDoubleValueField(.tabletEventPointPressure, value: value)
-            e.setIntegerValueField(.tabletEventPointX, value: Int64(p.x.rounded()))
-            e.setIntegerValueField(.tabletEventPointY, value: Int64(p.y.rounded()))
+            // Verified macOS tablet fields: tip-down button mask (field 18, bit 1 required by Qt), tilt (20, 21),
+            // and rotation (22). Leave subpixel `event.location` / window-local record coords intact instead of
+            // overwriting with raw integer screen-space `tabletEventPointX/Y`.
+            e.setIntegerValueField(.tabletEventPointButtons, value: buttonsMask)
+            e.setDoubleValueField(.tabletEventTiltX, value: tx)
+            e.setDoubleValueField(.tabletEventTiltY, value: ty)
+            e.setDoubleValueField(.tabletEventRotation, value: rot)
         }
         Self.stamp(e)
         let target = Self.destination(target, windowId)
@@ -243,10 +283,25 @@ final class EventPoster: @unchecked Sendable {
         return Int(1_000_000 / (rate > 0 ? rate : 60)) + 150
     }
 
+    /// Synchronous lock-free feedback hooks for adaptive foreground drag timing and background CoreDrag fail-fast.
+    struct DragFeedback: Sendable {
+        var isBackground: Bool
+        var initialDragChangeCount: Int
+        var uiEventCount: @Sendable () -> Int
+        var frameSequence: @Sendable () -> UInt64
+
+        static func dragPasteboardCount() -> Int {
+            NSPasteboard(name: .drag).changeCount
+        }
+    }
+
     /// Throws `userBusy` (after releasing the button) when the person moves the mouse or types during a foreground drag,
     /// and `cancelled` (after releasing it) when the operation loses its permission mid-drag.
+    /// When `feedback` is supplied, adapts stationary start-hold/nudge/drop-hover durations using non-blocking
+    /// `NSPasteboard(name: .drag).changeCount`, `AXEventCenter.eventCount`, and `WindowPulse.frameSequence` reads,
+    /// failing fast in ~50–100 ms if a background drag triggers a macOS CoreDrag session.
     func drag(_ points: [ScreenPoint], pacingMicros: Int?, button: MouseButton, modifiers: Set<Modifier>, target: Target,
-              windowId: CGWindowID? = nil) throws {
+              windowId: CGWindowID? = nil, feedback: DragFeedback? = nil) throws {
         guard let first = points.first else { return }
         let pacing = UInt64(pacingMicros ?? Self.refreshPacingMicros)
         let t = Self.types(button)
@@ -259,29 +314,146 @@ final class EventPoster: @unchecked Sendable {
         let watch: Bool = { if case .hid = target { return UserPresence.enabled }; return false }()
         let dragStart = UserPresence.now()
         var last = first, previous = first
-        for p in points.dropFirst() {
-            if pacing > 0 {
-                deadline += pacing * 1000
-                let now = DispatchTime.now().uptimeNanoseconds
-                if deadline > now { usleep(UInt32((deadline - now) / 1000)) }
+
+        func paceTick() {
+            guard pacing > 0 else { return }
+            deadline += pacing * 1000
+            let now = DispatchTime.now().uptimeNanoseconds
+            if deadline > now { usleep(UInt32((deadline - now) / 1000)) } else { deadline = now }
+        }
+
+        func checkUser() throws {
+            guard watch, let c = UserPresence.cursor() else { return }
+            let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
+            let typed = UserPresence.foreignKeyPress(since: dragStart)
+            if off > 3 || typed {
+                try mouse(t.up, last, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+                _ = try? modifierEvents(modifiers, down: false, target: target)
+                throw DesktopError.userBusy(String(format: "the %@ was used during a drag (cursor %.1f pt off the path); it stopped after releasing the button",
+                                                   typed ? "keyboard" : "mouse", off))
             }
-            // The cursor may still be one frame behind, so it must lie near the last posted segment.
-            if watch, let c = UserPresence.cursor() {
-                let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
-                let typed = UserPresence.foreignKeyPress(since: dragStart)
-                if off > 3 || typed {
+        }
+
+        guard let fb = feedback, pacing > 0, points.count >= 16 else {
+            for p in points.dropFirst() {
+                paceTick()
+                try checkUser()
+                try mouse(t.drag, p, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+                previous = last
+                last = p
+            }
+            if pacing > 0 { usleep(UInt32(pacing)) }
+            try mouse(t.up, points.last!, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+            _ = try modifierEvents(modifiers, down: false, target: target)
+            return
+        }
+
+        // Partition `points` into stationary start-hold, optional stationary nudge-hold, glide, and stationary drop-hover.
+        let endPt = points.last!
+        var holdEnd = 1
+        while holdEnd < points.count && points[holdEnd] == first { holdEnd += 1 }
+        var nudgeEnd = holdEnd
+        if holdEnd < points.count {
+            let nudgePt = points[holdEnd]
+            while nudgeEnd < points.count && points[nudgeEnd] == nudgePt { nudgeEnd += 1 }
+        }
+        var hoverStart = points.count - 1
+        while hoverStart > nudgeEnd && points[hoverStart - 1] == endPt { hoverStart -= 1 }
+
+        let tickMs = max(1.0, Double(pacing) / 1000.0)
+        func dragSessionActive() -> Bool { DragFeedback.dragPasteboardCount() != fb.initialDragChangeCount }
+
+        // Phase 1: Start hold at `first` (min ~50 ms, max ~150 ms, breaking early on CoreDrag start).
+        let startHoldTicks = holdEnd - 1
+        if startHoldTicks > 0 {
+            let minTicks = min(startHoldTicks, max(2, Int((50.0 / tickMs).rounded(.up))))
+            let maxTicks = min(startHoldTicks, max(minTicks, Int((150.0 / tickMs).rounded(.up))))
+            for step in 1...maxTicks {
+                paceTick()
+                try checkUser()
+                try mouse(t.drag, first, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+                if step >= minTicks && dragSessionActive() { break }
+            }
+        }
+
+        // Phase 2: Nudge hold (min ~40 ms, max ~160 ms; fast CoreDrag fail-fast in background, adaptive break in foreground).
+        let nudgeTicks = nudgeEnd - holdEnd
+        let startEvents = fb.uiEventCount()
+        let startFrames = fb.frameSequence()
+        var coreDragStarted = dragSessionActive()
+        if nudgeTicks > 0 {
+            let nudgePt = points[holdEnd]
+            let minTicks = min(nudgeTicks, max(2, Int((40.0 / tickMs).rounded(.up))))
+            let maxTicks = min(nudgeTicks, max(minTicks, Int((160.0 / tickMs).rounded(.up))))
+            for step in 1...maxTicks {
+                paceTick()
+                try checkUser()
+                try mouse(t.drag, nudgePt, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+                previous = last
+                last = nudgePt
+                if !coreDragStarted && dragSessionActive() { coreDragStarted = true }
+                if fb.isBackground && coreDragStarted {
+                    // Balance local responder button state via window-addressed mouseUp only (never touch HID/Escape).
                     try mouse(t.up, last, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
                     _ = try? modifierEvents(modifiers, down: false, target: target)
-                    throw DesktopError.userBusy(String(format: "the %@ was used during a drag (cursor %.1f pt off the path); it stopped after releasing the button",
-                                                       typed ? "keyboard" : "mouse", off))
+                    throw DesktopError.failed("drag started a macOS CoreDrag session that cannot complete in the background; retry with foreground: true")
+                }
+                if !fb.isBackground && step >= minTicks {
+                    if coreDragStarted || fb.uiEventCount() > startEvents || fb.frameSequence() > startFrames { break }
                 }
             }
+        }
+
+        // Phase 3: Interpolated glide from `nudgeEnd` to `hoverStart` (every point delivered).
+        for idx in nudgeEnd..<hoverStart {
+            let p = points[idx]
+            paceTick()
+            try checkUser()
             try mouse(t.drag, p, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
             previous = last
             last = p
         }
+
+        // Phase 4: Destination hover at `endPt`.
+        let hoverTicks = points.count - hoverStart
+        if hoverTicks > 0 {
+            if !coreDragStarted && dragSessionActive() { coreDragStarted = true }
+            if fb.isBackground && coreDragStarted {
+                try mouse(t.up, last, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+                _ = try? modifierEvents(modifiers, down: false, target: target)
+                throw DesktopError.failed("drag started a macOS CoreDrag session that cannot complete in the background; retry with foreground: true")
+            }
+            let arriveEvents = fb.uiEventCount()
+            let arriveFrames = fb.frameSequence()
+            var reactedAtTick: Int?
+            let settleAfterReactTicks = max(2, Int((100.0 / tickMs).rounded(.up)))
+            let minHoverTicks: Int
+            let maxHoverTicks: Int
+            if fb.isBackground {
+                minHoverTicks = min(hoverTicks, max(2, Int((35.0 / tickMs).rounded(.up))))
+                maxHoverTicks = min(hoverTicks, max(minHoverTicks, Int((70.0 / tickMs).rounded(.up))))
+            } else if coreDragStarted {
+                minHoverTicks = min(hoverTicks, max(4, Int((120.0 / tickMs).rounded(.up))))
+                maxHoverTicks = min(hoverTicks, max(minHoverTicks, Int((500.0 / tickMs).rounded(.up))))
+            } else {
+                minHoverTicks = min(hoverTicks, max(2, Int((35.0 / tickMs).rounded(.up))))
+                maxHoverTicks = minHoverTicks
+            }
+            for step in 1...maxHoverTicks {
+                paceTick()
+                try checkUser()
+                try mouse(t.drag, endPt, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+                previous = last
+                last = endPt
+                if reactedAtTick == nil && (fb.uiEventCount() > arriveEvents || fb.frameSequence() > arriveFrames) {
+                    reactedAtTick = step
+                }
+                if step >= minHoverTicks, let r = reactedAtTick, step - r >= settleAfterReactTicks { break }
+            }
+        }
+
         if pacing > 0 { usleep(UInt32(pacing)) }
-        try mouse(t.up, points.last!, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+        try mouse(t.up, endPt, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
         _ = try modifierEvents(modifiers, down: false, target: target)
     }
 
@@ -303,14 +475,14 @@ final class EventPoster: @unchecked Sendable {
         }
     }
 
-    /// The pace at which an app still receives every point of a stroke: apps merge drag events that arrive faster than
-    /// they draw, which turns curves into polygons and drops corners.
-    static var strokePacingMicros: Int { max(12_000, Int(Double(refreshPacingMicros) * 1.45)) }
+    /// The pace at which an app still receives every point of a stroke: >= 1 full display refresh (~8.9 ms on 120 Hz
+    /// ProMotion, ~17.6 ms on 60 Hz) so macOS never coalesces drag events into coarse polygons or drops corners.
+    static var strokePacingMicros: Int { max(8_500, Int(Double(refreshPacingMicros) * 1.05)) }
     /// The shortest time between two points of a stroke; replaced in tests.
     var strokeFloorMicros: Int = EventPoster.strokePacingMicros
 
     /// Announces (or withdraws) a pen at the point. Apps accept pen points only from a device that announced itself.
-    private func proximity(entering: Bool, at p: ScreenPoint, target: Target, windowId: CGWindowID?) {
+    private func proximity(entering: Bool, at p: ScreenPoint, target: Target, windowId: CGWindowID?, hasRotation: Bool = false) {
         guard let e = CGEvent(source: source) else { return }
         e.type = .tabletProximity
         e.location = CGPoint(x: p.x, y: p.y)
@@ -321,16 +493,40 @@ final class EventPoster: @unchecked Sendable {
         e.setIntegerValueField(.tabletProximityEventSystemTabletID, value: 1)
         e.setIntegerValueField(.tabletProximityEventVendorPointerType, value: 0x802)
         e.setIntegerValueField(.tabletProximityEventVendorUniqueID, value: Self.penDevice)
-        e.setIntegerValueField(.tabletProximityEventCapabilityMask, value: 0x0403)
+        e.setIntegerValueField(.tabletProximityEventCapabilityMask, value: hasRotation ? 0x0C03 : 0x0403)
         Self.stamp(e)
         penNear = entering ? (p, target, windowId) : nil
         sink(e, Self.destination(target, windowId))
     }
 
+    /// Synchronous lock-free canary for background `draw` batches: checks fine 16×16 luma tiles over Stroke 1's
+    /// bounding box plus AX event count and window title (catching white-on-white strokes that dirty `*`/undo).
+    /// When both pixel delta and AX/title delta stay 0, `EventPoster.draw` releases the button, withdraws pen
+    /// proximity, and fails fast instead of streaming remaining strokes into a canvas that drops background drags.
+    struct DrawFeedback: Sendable {
+        var samplePixels: @Sendable () -> [Float]?
+        /// Optional fine tile sampler restricted to Stroke 1's dragged tail (>= 24 pt away from `firstPts[0]`),
+        /// isolating `leftMouseDragged` rendering from a single `leftMouseDown` start-dot stamp on Qt/OpenGL canvases.
+        var sampleDragTailPixels: (@Sendable () -> [Float]?)? = nil
+        var uiEventCount: @Sendable () -> Int
+        var windowTitle: @Sendable () -> String?
+        var postStrokeSettleMs: Int = 120
+        var midStrokeCheckMs: Int = 250
+        var pixelThreshold: Float = 0.8
+    }
+
+    static let backgroundDrawNoEffectError =
+        "background draw produced 0 pixel/UI change on stroke 1; canvas likely drops background drags — retry with foreground: true"
+
+    static let backgroundDrawDroppedDragError =
+        "background draw stamped only the start point and dropped drag events; retry with foreground: true"
+
     /// Draws strokes one after another: every point is delivered as given, with no holds. A stroke with pressures is
     /// drawn as a pen. Stops like `drag` (button released first) when the person takes the pointer or the operation
-    /// loses its permission.
-    func draw(_ strokes: [Stroke], pacingMicros: Int?, modifiers: Set<Modifier>, target: Target, windowId: CGWindowID? = nil) throws {
+    /// loses its permission. When `feedback` is supplied for a background batch, checks Stroke 1 for pixel or AX/title
+    /// change and fails fast (releasing the button and withdrawing pen proximity) if both remain 0.
+    func draw(_ strokes: [Stroke], pacingMicros: Int?, modifiers: Set<Modifier>, target: Target, windowId: CGWindowID? = nil,
+              feedback: DrawFeedback? = nil) throws {
         let strokes = strokes.filter { !$0.points.isEmpty }
         guard let origin = strokes.first?.points.first else { return }
         // A caller's pace is a wish: no faster than the app still receives every point on this display (a 60 Hz display
@@ -346,52 +542,182 @@ final class EventPoster: @unchecked Sendable {
             let now = DispatchTime.now().uptimeNanoseconds
             if deadline > now { usleep(UInt32((deadline - now) / 1000)) } else { deadline = now }
         }
-        if strokes.contains(where: { $0.pressures != nil }) {
+        let anyStylus = strokes.contains { $0.pressures != nil || $0.tiltX != nil || $0.tiltY != nil || $0.rotation != nil }
+        let anyRotation = strokes.contains { $0.rotation != nil }
+        if anyStylus {
             try checkpoint()
-            proximity(entering: true, at: origin, target: target, windowId: windowId)
+            proximity(entering: true, at: origin, target: target, windowId: windowId, hasRotation: anyRotation)
             pace()
         }
         let all = strokes.flatMap(\.points)
         let middle = ScreenPoint(x: (all.map(\.x).min()! + all.map(\.x).max()!) / 2, y: (all.map(\.y).min()! + all.map(\.y).max()!) / 2)
         try arrive(at: origin, from: middle, flags: flags, target: target, windowId: windowId, pace: pace)
-        for stroke in strokes {
+
+        // Capture Stroke 1 canary baseline right after arrival and before Stroke 1 begins.
+        let canaryBasePixels: [Float]? = feedback?.samplePixels()
+        let canaryBaseTailPixels: [Float]? = feedback?.sampleDragTailPixels?()
+        let canaryBaseEvents: Int = feedback?.uiEventCount() ?? 0
+        let canaryBaseTitle: String? = feedback?.windowTitle()
+        var canaryVerified = (feedback == nil)
+
+        enum CanaryStatus { case effect, noEffect, droppedDrag }
+
+        func canaryStatus(_ fb: DrawFeedback) -> CanaryStatus {
+            let startOrFullChanged: Bool? = {
+                guard let base = canaryBasePixels, !base.isEmpty,
+                      let now = fb.samplePixels(), now.count == base.count else { return nil }
+                return WindowPulse.fineTilesDiffer(base, now, threshold: fb.pixelThreshold)
+            }()
+            if let baseTail = canaryBaseTailPixels, !baseTail.isEmpty,
+               let nowTail = fb.sampleDragTailPixels?(), nowTail.count == baseTail.count {
+                let tailChanged = WindowPulse.fineTilesDiffer(baseTail, nowTail, threshold: fb.pixelThreshold)
+                if tailChanged { return .effect }
+                // Mathematical proof: visible ink stamped at the start point, yet 0 pixel change along the dragged tail.
+                // Do not let AX/title dirty notifications from the start-dot stamp mask dropped drag events.
+                if startOrFullChanged == true { return .droppedDrag }
+                // Neither start nor tail changed pixels: preserve white-on-white / hidden-layer safety via AX/title cues.
+                if fb.uiEventCount() > canaryBaseEvents { return .effect }
+                if let baseTitle = canaryBaseTitle, fb.windowTitle() != baseTitle { return .effect }
+                return .noEffect
+            }
+            if fb.uiEventCount() > canaryBaseEvents { return .effect }
+            if let baseTitle = canaryBaseTitle, fb.windowTitle() != baseTitle { return .effect }
+            // Without pixel observability we cannot prove 0 pixel change; do not falsely abort.
+            guard let changed = startOrFullChanged else { return .effect }
+            return changed ? .effect : .noEffect
+        }
+
+        func failFastDrawCanary(releaseAt point: ScreenPoint, releaseButton: Bool, hasPressure: Bool,
+                                droppedDrag: Bool = false) throws -> Never {
+            if releaseButton {
+                try mouse(.leftMouseUp, point, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                          pressure: hasPressure ? 0 : nil)
+            }
+            if let pen = penNear {
+                proximity(entering: false, at: pen.point, target: pen.target, windowId: pen.window)
+            }
+            _ = try? modifierEvents(modifiers, down: false, target: target)
+            throw DesktopError.failed(droppedDrag ? Self.backgroundDrawDroppedDragError : Self.backgroundDrawNoEffectError)
+        }
+
+        var lastStrokeEndNs: UInt64 = 0
+        for (strokeIdx, stroke) in strokes.enumerated() {
             let first = stroke.points[0]
-            func pressure(_ i: Int) -> Double? { stroke.pressures.map { i < $0.count ? $0[i] : ($0.last ?? 1) } }
-            awaitFreeModifiers(target, upToMicros: 400_000)
+            let isPenStroke = stroke.pressures != nil || stroke.tiltX != nil || stroke.tiltY != nil || stroke.rotation != nil
+            func pressure(_ i: Int) -> Double? {
+                if let ps = stroke.pressures { return i < ps.count ? ps[i] : (ps.last ?? 1) }
+                return isPenStroke ? 1.0 : nil
+            }
+            func tiltX(_ i: Int) -> Double? { stroke.tiltX.map { i < $0.count ? $0[i] : ($0.last ?? 0) } }
+            func tiltY(_ i: Int) -> Double? { stroke.tiltY.map { i < $0.count ? $0[i] : ($0.last ?? 0) } }
+            func rotation(_ i: Int) -> Double? { stroke.rotation.map { i < $0.count ? $0[i] : ($0.last ?? 0) } }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if strokeIdx == 0 || (nowNs >= lastStrokeEndNs && nowNs - lastStrokeEndNs >= 50_000_000) || modifierHeldByPerson() {
+                awaitFreeModifiers(target, upToMicros: 400_000)
+            }
             // The pointer arrives and presses in the same breath; only points that could merge with one another are paced.
             try mouse(.mouseMoved, first, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
-            try mouse(.leftMouseDown, first, .left, clicks: 1, flags: flags, target: target, windowId: windowId, pressure: pressure(0))
+            try mouse(.leftMouseDown, first, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                      pressure: pressure(0), tiltX: tiltX(0), tiltY: tiltY(0), rotation: rotation(0))
+            let stroke1StartNs = DispatchTime.now().uptimeNanoseconds
             var last = first, previous = first
+            var lastIdx = 0
             for (i, p) in stroke.points.enumerated().dropFirst() where p != last {
                 pace()
+                try checkpoint()
                 if watch, let c = UserPresence.cursor() {
                     let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
                     let typed = UserPresence.foreignKeyPress(since: began)
                     if off > 3 || typed {
-                        try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId, pressure: stroke.pressures == nil ? nil : 0)
+                        try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                                  pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
                         releaseHeld()
                         _ = try? modifierEvents(modifiers, down: false, target: target)
                         throw DesktopError.userBusy(String(format: "the %@ was used during a stroke (cursor %.1f pt off the path); it stopped after releasing the button",
                                                            typed ? "keyboard" : "mouse", off))
                     }
                 }
-                try mouse(.leftMouseDragged, p, .left, clicks: 1, flags: flags, target: target, windowId: windowId, pressure: pressure(i))
+                try mouse(.leftMouseDragged, p, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                          pressure: pressure(i), tiltX: tiltX(i), tiltY: tiltY(i), rotation: rotation(i))
                 // A pen rests at a sharp turn. An app that falls behind merges neighbouring samples; the repeated sample
                 // keeps the corner, where a merged one would cut it off.
                 if Self.turnsSharply(last, p, stroke.points[(i + 1)...].first { $0 != p }) {
                     pace()
-                    try mouse(.leftMouseDragged, p, .left, clicks: 1, flags: flags, target: target, windowId: windowId, pressure: pressure(i))
+                    try checkpoint()
+                    try mouse(.leftMouseDragged, p, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                              pressure: pressure(i), tiltX: tiltX(i), tiltY: tiltY(i), rotation: rotation(i))
                 }
                 previous = last
                 last = p
+                lastIdx = i
+                // Mid-stroke canary for a long Stroke 1 (~250 ms into active dragging): abort before streaming
+                // hundreds of remaining dropped points.
+                if strokeIdx == 0, !canaryVerified, let fb = feedback, fb.midStrokeCheckMs > 0, i + 1 < stroke.points.count {
+                    let elapsedNs = DispatchTime.now().uptimeNanoseconds - stroke1StartNs
+                    if elapsedNs >= UInt64(fb.midStrokeCheckMs) * 1_000_000 {
+                        switch canaryStatus(fb) {
+                        case .effect:
+                            canaryVerified = true
+                        case .droppedDrag:
+                            try failFastDrawCanary(releaseAt: last, releaseButton: true, hasPressure: isPenStroke, droppedDrag: true)
+                        case .noEffect:
+                            try failFastDrawCanary(releaseAt: last, releaseButton: true, hasPressure: isPenStroke, droppedDrag: false)
+                        }
+                    }
+                }
             }
-            usleep(2000)
-            try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId, pressure: stroke.pressures == nil ? nil : 0)
-            pace()
+            // Endpoint dwell ticks let weighted brush stabilizers settle at the endpoint before pen-up (prevents tail-gap leaks).
+            if stroke.dwellEndTicks > 0 {
+                for _ in 0..<stroke.dwellEndTicks {
+                    pace()
+                    try checkpoint()
+                    if watch, let c = UserPresence.cursor() {
+                        let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
+                        let typed = UserPresence.foreignKeyPress(since: began)
+                        if off > 3 || typed {
+                            try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                                      pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
+                            releaseHeld()
+                            _ = try? modifierEvents(modifiers, down: false, target: target)
+                            throw DesktopError.userBusy(String(format: "the %@ was used during a stroke (cursor %.1f pt off the path); it stopped after releasing the button",
+                                                               typed ? "keyboard" : "mouse", off))
+                        }
+                    }
+                    try mouse(.leftMouseDragged, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                              pressure: pressure(lastIdx), tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
+                }
+            }
+            try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                      pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
+            lastStrokeEndNs = DispatchTime.now().uptimeNanoseconds
+
+            // Post-Stroke-1 canary (~120 ms bounded settle, waking early as soon as any pixel or AX/title delta shows).
+            if strokeIdx == 0, !canaryVerified, let fb = feedback {
+                let settleDeadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, fb.postStrokeSettleMs)) * 1_000_000
+                var status = canaryStatus(fb)
+                while status != .effect, DispatchTime.now().uptimeNanoseconds < settleDeadline {
+                    try checkpoint()
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    let remainingUs = settleDeadline > now ? (settleDeadline - now) / 1000 : 0
+                    if remainingUs == 0 { break }
+                    usleep(UInt32(min(15_000, remainingUs)))
+                    status = canaryStatus(fb)
+                }
+                if status != .effect {
+                    try failFastDrawCanary(releaseAt: last, releaseButton: false, hasPressure: isPenStroke,
+                                           droppedDrag: status == .droppedDrag)
+                }
+                canaryVerified = true
+                deadline = DispatchTime.now().uptimeNanoseconds
+            }
+
+            if strokeIdx + 1 < strokes.count || penNear != nil {
+                pace()
+            }
         }
         if let pen = penNear {
             pace()
-            proximity(entering: false, at: pen.point, target: pen.target, windowId: pen.window)
+            proximity(entering: false, at: pen.point, target: pen.target, windowId: pen.window, hasRotation: anyRotation)
         }
         _ = try modifierEvents(modifiers, down: false, target: target)
     }
@@ -421,16 +747,24 @@ final class EventPoster: @unchecked Sendable {
     }
 
     /// A wheel turn with modifiers held is another gesture in many apps (zoom with Command, sideways with Shift).
-    func scroll(_ p: ScreenPoint, dx: Double, dy: Double, modifiers: Set<Modifier> = [], target: Target) throws {
+    /// Addressed to `windowId` when targeting a background process so scroll events reach covered/multi-window apps.
+    func scroll(_ p: ScreenPoint, dx: Double, dy: Double, modifiers: Set<Modifier> = [], target: Target, windowId: CGWindowID? = nil) throws {
         guard dx.isFinite, dy.isFinite else { throw DesktopError.failed("the scroll distance is not a finite number") }
         awaitFreeModifiers(target, upToMicros: 600_000)
         let flags = try modifierEvents(modifiers, down: true, target: target)
-        try mouse(.mouseMoved, p, .left, clicks: 0, flags: flags, target: target)
+        try mouse(.mouseMoved, p, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
         try checkpoint()
         let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: Self.wheelDelta(-dy), wheel2: Self.wheelDelta(-dx), wheel3: 0)
         e?.location = CGPoint(x: p.x, y: p.y)
         e?.flags = flags.union(KeyMap.flags(heldModifiers))
-        if let e { sink(e, target) }
+        if let e, let windowId {
+            e.setIntegerValueField(CGEventField(rawValue: 91)!, value: Int64(windowId))
+            e.setIntegerValueField(CGEventField(rawValue: 92)!, value: Int64(windowId))
+        }
+        if let e {
+            Self.stamp(e)
+            sink(e, Self.destination(target, windowId))
+        }
         _ = try modifierEvents(modifiers, down: false, target: target)
     }
 

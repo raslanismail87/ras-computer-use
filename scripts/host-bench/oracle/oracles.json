@@ -1,0 +1,173 @@
+{
+  "preview-menu": {
+    "v2": {
+      "api_turn_floor": 4,
+      "notes": "RCU 2.0 baseline: look + open/transform + Adjust Size sheet (Pixels) + Export PNG sheet (locale-safe EN/DE).",
+      "calls": [
+        {"tool": "look", "args": {"app": "Preview", "menu": true}},
+        {"tool": "act", "args": {
+          "app": "Preview",
+          "program": "1 if exists @AXButton\"Cancel|Abbrechen\" : key escape\n2 menu \"File › Open…\" | \"Ablage › Öffnen …\" | \"Ablage › Öffnen…\" -> exists @AXSheet or exists window \"Open|Öffnen\" within 4s\n3 type \"{fixture}\" -> exists window \"quad.png\" within 5s\n4 menu \"File › Duplicate\" | \"Ablage › Duplizieren\" -> exists window \"Kopie|copy\" within 4s\n5 menu \"Tools › Flip Horizontal\" | \"Werkzeuge › Horizontal spiegeln\"\n6 menu \"Tools › Rotate Left\" | \"Werkzeuge › Links drehen\""
+        }},
+        {"tool": "act", "args": {
+          "app": "Preview",
+          "program": "1 menu \"Tools › Adjust Size…\" | \"Werkzeuge › Größenkorrektur …\" | \"Werkzeuge › Größenkorrektur…\" -> exists @AXTextField#widthTextField within 4s\n2 press @AXPopUpButton#_NS:26 -> exists @AXMenuItem\"Pixel|pixels\" within 2s\n3 press @AXMenuItem\"Pixel|pixels\"\n4 type @AXTextField#widthTextField \"150\"\n5 key tab\n6 type @AXTextField#heightTextField \"200\"\n7 key tab\n8 press @AXButton#okButton | @AXButton\"OK\" -> gone @AXTextField#widthTextField within 4s"
+        }},
+        {"tool": "act", "args": {
+          "app": "Preview",
+          "program": "1 menu \"File › Export…\" | \"Ablage › Exportieren …\" | \"Ablage › Exportieren…\" -> exists @AXTextField#saveAsNameTextField within 4s\n2 type \"{out}/quad-out.png\"\n3 press @AXPopUpButton\"Format\" -> exists @AXMenuItem\"PNG\" within 2s\n4 press @AXMenuItem\"PNG\"\n5 press @AXButton#OKButton | @AXButton\"Save|Sichern\" -> gone @AXTextField#saveAsNameTextField within 6s\ndone: file \"{out}/quad-out.png\""
+        }}
+      ]
+    },
+    "v3": {
+      "api_turn_floor": 1,
+      "notes": "RCU 3.0 zero-look single-turn program combining open, Duplicate (leaves fixture untouched), flip, rotate left, Adjust Size (Pixels), and PNG export.",
+      "calls": [
+        {"tool": "act", "args": {
+          "app": "Preview",
+          "observe": "changes",
+          "program": "1 if exists @btn\"Cancel|Abbrechen\" : key escape\n2 menu \"File › Open…\" | \"Ablage › Öffnen …\" | \"Ablage › Öffnen…\" -> exists @sheet or exists window \"Open|Öffnen\" within 4s\n3 type \"{fixture}\" -> exists window \"quad.png\" within 5s\n4 menu \"File › Duplicate\" | \"Ablage › Duplizieren\" -> exists window \"Kopie|copy\" within 4s\n5 menu \"Tools › Flip Horizontal\" | \"Werkzeuge › Horizontal spiegeln\"\n6 menu \"Tools › Rotate Left\" | \"Werkzeuge › Links drehen\"\n7 menu \"Tools › Adjust Size…\" | \"Werkzeuge › Größenkorrektur …\" | \"Werkzeuge › Größenkorrektur…\" -> exists @field#widthTextField within 4s\n8 press @popup#_NS:26 -> exists @AXMenuItem\"Pixel|pixels\" within 2s\n9 press @AXMenuItem\"Pixel|pixels\"\n10 type @field#widthTextField \"150\"\n11 key tab\n12 type @field#heightTextField \"200\"\n13 key tab\n14 press @btn#okButton | @btn\"OK\" -> gone @field#widthTextField within 4s\n15 menu \"File › Export…\" | \"Ablage › Exportieren …\" | \"Ablage › Exportieren…\" -> exists @field#saveAsNameTextField within 4s\n16 type \"{out}/quad-out.png\"\n17 press @popup\"Format\" -> exists @AXMenuItem\"PNG\" within 2s\n18 press @AXMenuItem\"PNG\"\n19 press @btn#OKButton | @btn\"Save|Sichern\" -> gone @field#saveAsNameTextField within 6s\ndone: file \"{out}/quad-out.png\""
+        }}
+      ]
+    }
+  },
+  "form-grid": {
+    "v2": {
+      "api_turn_floor": 3,
+      "notes": "RCU 2.0 baseline: open URL + look + verbose flat 23-field fill program.",
+      "calls": [
+        {"tool": "act", "args": {
+          "app": "Safari",
+          "program": "1 key cmd+t\n2 type @AXTextField\"Smart Search Field|Intelligentes Suchfeld\" \"{form_url}\\n\" -> exists @AXTextField\"Full name\" within 5s"
+        }},
+        {"tool": "look", "args": {"app": "Safari"}},
+        {"tool": "act", "args": {
+          "app": "Safari",
+          "allow": ["send"],
+          "program": "1 type @AXTextField\"Full name\" \"{name}\"\n2 type @AXTextField\"Email\" \"{email}\"\n3 click @AXPopUpButton\"Country\"\n4 key down\n5 key return\n6 click @AXTextField\"Ship date\"\n7 type @AXTextField\"Ship date\" \"{date}\"\n8 click @AXTextArea\"Notes\"\n9 type @AXTextArea\"Notes\" \"{notes}\"\n10 press @AXRadioButton\"Express\"\n11 press @AXCheckBox\"Email updates\"\n12 click @AXTextField\"Row 1 Item\"\n13 type @AXTextField\"Row 1 Item\" \"{r1c1}\"\n14 type @AXTextField\"Row 1 Qty\" \"{r1c2}\"\n15 type @AXTextField\"Row 1 Unit\" \"{r1c3}\"\n16 type @AXTextField\"Row 2 Item\" \"{r2c1}\"\n17 type @AXTextField\"Row 2 Qty\" \"{r2c2}\"\n18 type @AXTextField\"Row 2 Unit\" \"{r2c3}\"\n19 type @AXTextField\"Row 3 Item\" \"{r3c1}\"\n20 type @AXTextField\"Row 3 Qty\" \"{r3c2}\"\n21 type @AXTextField\"Row 3 Unit\" \"{r3c3}\"\n22 type @AXTextField\"Row 4 Item\" \"{r4c1}\"\n23 type @AXTextField\"Row 4 Qty\" \"{r4c2}\"\n24 type @AXTextField\"Row 4 Unit\" \"{r4c3}\"\n25 type @AXTextField\"Row 5 Item\" \"{r5c1}\"\n26 type @AXTextField\"Row 5 Qty\" \"{r5c2}\"\n27 type @AXTextField\"Row 5 Unit\" \"{r5c3}\"\n28 scroll_to @AXButton\"Submit inventory\"\n29 press @AXButton\"Submit inventory\" -> exists @AXStaticText\"Thank you\" within 5s\ndone: file \"{out}/submission.json\""
+        }}
+      ]
+    },
+    "v3": {
+      "api_turn_floor": 1,
+      "notes": "RCU 3.0 zero-look 1-turn program using PlanDSL 3.0 foreach over table inputs.",
+      "calls": [
+        {"tool": "act", "args": {
+          "app": "Safari",
+          "allow": ["send"],
+          "observe": "changes",
+          "inputs": {
+            "rows": "1\t{r1c1}\t{r1c2}\t{r1c3}\n2\t{r2c1}\t{r2c2}\t{r2c3}\n3\t{r3c1}\t{r3c2}\t{r3c3}\n4\t{r4c1}\t{r4c2}\t{r4c3}\n5\t{r5c1}\t{r5c2}\t{r5c3}"
+          },
+          "program": "1 key cmd+t\n2 type @field\"Smart Search Field|Intelligentes Suchfeld\" \"{form_url}\\n\" -> exists @field\"Full name\" within 5s\n3 type @field\"Full name\" \"{name}\"\n4 type @field\"Email\" \"{email}\"\n5 click @popup\"Country\"\n6 key down\n7 key return\n8 click @field\"Ship date\"\n9 type @field\"Ship date\" \"{date}\"\n10 click @area\"Notes\"\n11 type @area\"Notes\" \"{notes}\"\n12 press @radio\"Express\"\n13 press @chk\"Email updates\"\n14 click @field\"Row 1 Item\"\nforeach {r, item, qty, unit} in {rows}\n  type @field\"Row {r} Item\" \"{item}\"\n  type @field\"Row {r} Qty\" \"{qty}\"\n  type @field\"Row {r} Unit\" \"{unit}\"\nend\nscroll_to @btn\"Submit inventory\"\npress @btn\"Submit inventory\" -> exists @txt\"Thank you\" within 5s\ndone: file \"{out}/submission.json\""
+        }}
+      ]
+    }
+  },
+  "cross-transfer": {
+    "v2": {
+      "api_turn_floor": 4,
+      "notes": "RCU 2.0 baseline: open RTF in TextEdit + look + fill Safari form + create & save TextEdit receipt.",
+      "calls": [
+        {"tool": "act", "args": {
+          "app": "TextEdit",
+          "program": "1 if exists @AXButton\"Cancel|Abbrechen\" : key escape\n2 if exists @AXButton\"Close|Schließen\" : key escape\n3 menu \"File › Open…\" | \"Ablage › Öffnen …\" | \"Ablage › Öffnen…\" -> exists @AXSheet or exists window \"Open|Öffnen\" within 4s\n4 type \"{fixture}\" -> exists window \"order.rtf\" within 5s"
+        }},
+        {"tool": "look", "args": {"app": "TextEdit"}},
+        {"tool": "act", "args": {
+          "app": "Safari",
+          "allow": ["send"],
+          "program": "1 key cmd+t\n2 type @AXTextField\"Smart Search Field|Intelligentes Suchfeld\" \"{form_url}\\n\" -> exists @AXTextField\"Customer\" within 5s\n3 type @AXTextField\"Customer\" \"{customer}\"\n4 type @AXTextField\"Order code\" \"{code}\"\n5 type @AXTextField\"Region\" \"{region}\"\n6 type @AXTextField\"Item 1 amount\" \"{item1}\"\n7 type @AXTextField\"Item 2 amount\" \"{item2}\"\n8 type @AXTextField\"Item 3 amount\" \"{item3}\"\n9 type @AXTextField\"Total\" \"{total}\"\n10 press @AXButton\"Submit transfer\" -> exists @AXStaticText\"Thank you\" within 5s"
+        }},
+        {"tool": "act", "args": {
+          "app": "TextEdit",
+          "program": "1 key cmd+n -> exists @AXTextArea within 4s\n2 key shift+cmd+t\n3 set @AXTextArea \"Code: {code}\\nTotal: {total}\\n\"\n4 menu \"File › Save…\" | \"Ablage › Sichern\" -> exists @AXTextField#saveAsNameTextField within 4s\n5 type \"{out}/receipt.txt\"\n6 press @AXButton#OKButton | @AXButton\"Save|Sichern\" -> gone @AXTextField#saveAsNameTextField within 5s\ndone: file \"{out}/receipt.txt\""
+        }}
+      ]
+    },
+    "v3": {
+      "api_turn_floor": 2,
+      "notes": "RCU 3.0 2-turn (open+read RTF, then cross-app Safari type + TextEdit receipt save).",
+      "calls": [
+        {"tool": "act", "args": {
+          "app": "TextEdit",
+          "observe": "changes",
+          "program": "1 if exists @btn\"Cancel|Abbrechen\" : key escape\n2 if exists @btn\"Close|Schließen\" : key escape\n3 menu \"File › Open…\" | \"Ablage › Öffnen …\" | \"Ablage › Öffnen…\" -> exists @sheet or exists window \"Open|Öffnen\" within 4s\n4 type \"{fixture}\" -> exists window \"order.rtf\" within 5s\n5 read @area -> {order_text}"
+        }},
+        {"tool": "act", "args": {
+          "app": "Safari",
+          "allow": ["send"],
+          "observe": "changes",
+          "program": "1 key cmd+t\n2 type @field\"Smart Search Field|Intelligentes Suchfeld\" \"{form_url}\\n\" -> exists @field\"Customer\" within 5s\n3 type @field\"Customer\" \"{customer}\"\n4 type @field\"Order code\" \"{code}\"\n5 type @field\"Region\" \"{region}\"\n6 type @field\"Item 1 amount\" \"{item1}\"\n7 type @field\"Item 2 amount\" \"{item2}\"\n8 type @field\"Item 3 amount\" \"{item3}\"\n9 type @field\"Total\" \"{total}\"\n10 press @btn\"Submit transfer\" -> exists @txt\"Thank you\" within 5s\n11 app \"TextEdit\"\n12 key cmd+n -> exists @area within 4s\n13 key shift+cmd+t\n14 set @area \"Code: {code}\\nTotal: {total}\\n\"\n15 menu \"File › Save…\" | \"Ablage › Sichern\" -> exists @field#saveAsNameTextField within 4s\n16 type \"{out}/receipt.txt\"\n17 press @btn#OKButton | @btn\"Save|Sichern\" -> gone @field#saveAsNameTextField within 5s\ndone: file \"{out}/receipt.txt\""
+        }}
+      ]
+    }
+  },
+  "textedit-files": {
+    "v2": {
+      "api_turn_floor": 4,
+      "notes": "RCU 2.0 baseline: look + create/save RTF + Export PDF + Make Plain Text & Save TXT.",
+      "calls": [
+        {"tool": "look", "args": {"app": "TextEdit", "menu": true}},
+        {"tool": "act", "args": {
+          "app": "TextEdit",
+          "program": "1 if exists @AXButton\"Cancel|Abbrechen\" : key escape\n2 key cmd+n -> exists @AXTextArea within 4s\n3 type \"{line1}\\n{line2}\\n{line3}\"\n4 select \"{line1}\"\n5 key cmd+b\n6 menu \"File › Save…\" | \"Ablage › Sichern\" -> exists @AXTextField#saveAsNameTextField within 4s\n7 type \"{out}/notes.rtf\"\n8 press @AXButton#OKButton | @AXButton\"Save|Sichern\" -> gone @AXTextField#saveAsNameTextField within 5s"
+        }},
+        {"tool": "act", "args": {
+          "app": "TextEdit",
+          "program": "1 menu \"File › Export as PDF…\" | \"Ablage › Als PDF exportieren …\" | \"Ablage › Als PDF exportieren…\" -> exists @AXTextField#saveAsNameTextField within 4s\n2 type \"{out}/notes.pdf\"\n3 press @AXButton#OKButton | @AXButton\"Save|Sichern\" -> gone @AXTextField#saveAsNameTextField within 6s"
+        }},
+        {"tool": "act", "args": {
+          "app": "TextEdit",
+          "program": "1 key cmd+n -> exists @AXTextArea within 4s\n2 menu \"Format › Make Plain Text\" | \"Format › In reinen Text umwandeln\"\n3 set @AXTextArea \"{line1}\\n{line2}\\n{line3}\"\n4 menu \"File › Save…\" | \"Ablage › Sichern\" -> exists @AXTextField#saveAsNameTextField within 4s\n5 type \"{out}/notes.txt\"\n6 press @AXButton#OKButton | @AXButton\"Save|Sichern\" -> gone @AXTextField#saveAsNameTextField within 5s\ndone: file \"{out}/notes.rtf\" and file \"{out}/notes.pdf\" and file \"{out}/notes.txt\""
+        }}
+      ]
+    },
+    "v3": {
+      "api_turn_floor": 1,
+      "notes": "RCU 3.0 zero-look 1-turn program covering RTF save, PDF export, and Make Plain Text -> TXT save.",
+      "calls": [
+        {"tool": "act", "args": {
+          "app": "TextEdit",
+          "observe": "changes",
+          "program": "1 if exists @btn\"Cancel|Abbrechen\" : key escape\n2 key cmd+n -> exists @area within 4s\n3 type \"{line1}\\n{line2}\\n{line3}\"\n4 select \"{line1}\"\n5 key cmd+b\n6 menu \"File › Save…\" | \"Ablage › Sichern\" -> exists @field#saveAsNameTextField within 4s\n7 type \"{out}/notes.rtf\"\n8 press @btn#OKButton | @btn\"Save|Sichern\" -> gone @field#saveAsNameTextField within 5s\n9 menu \"File › Export as PDF…\" | \"Ablage › Als PDF exportieren …\" | \"Ablage › Als PDF exportieren…\" -> exists @field#saveAsNameTextField within 4s\n10 type \"{out}/notes.pdf\"\n11 press @btn#OKButton | @btn\"Save|Sichern\" -> gone @field#saveAsNameTextField within 6s\n12 key cmd+n -> exists @area within 4s\n13 menu \"Format › Make Plain Text\" | \"Format › In reinen Text umwandeln\"\n14 set @area \"{line1}\\n{line2}\\n{line3}\"\n15 menu \"File › Save…\" | \"Ablage › Sichern\" -> exists @field#saveAsNameTextField within 4s\n16 type \"{out}/notes.txt\"\n17 press @btn#OKButton | @btn\"Save|Sichern\" -> gone @field#saveAsNameTextField within 5s\ndone: file \"{out}/notes.rtf\" and file \"{out}/notes.pdf\" and file \"{out}/notes.txt\""
+        }}
+      ]
+    }
+  },
+  "canvas-scene": {
+    "v2": {
+      "api_turn_floor": 3,
+      "notes": "RCU 2.0 baseline: visual look + SVG draw on rcu-bench scene surface + region clicks on regions surface.",
+      "calls": [
+        {"tool": "look", "args": {"app": "{scene_app}", "image": true}},
+        {"tool": "act", "args": {
+          "app": "{scene_app}",
+          "inputs": {"path": "{scene_svg_path}"},
+          "program": "1 draw @AXGroup\"Canvas\" \"{path}\" box=0,0,480,360 fit=stretch"
+        }},
+        {"tool": "act", "args": {
+          "app": "{regions_app}",
+          "program": "{regions_clicks_v2}"
+        }}
+      ]
+    },
+    "v3": {
+      "api_turn_floor": 1,
+      "notes": "RCU 3.0 batched draw + region clicks against non-overlapping live rcu-bench surfaces.",
+      "calls": [
+        {"tool": "act", "args": {
+          "app": "{scene_app}",
+          "observe": "none",
+          "inputs": {"path": "{scene_svg_path}"},
+          "program": "1 draw @grp\"Canvas\" \"{path}\" box=0,0,480,360 fit=stretch"
+        }},
+        {"tool": "act", "args": {
+          "app": "{regions_app}",
+          "observe": "none",
+          "program": "{regions_clicks_v3}"
+        }}
+      ]
+    }
+  }
+}

@@ -8,15 +8,19 @@ import RCUServer
 enum EngineFactory {
     /// What callers of this process were shown: kept across engines (see `TaskEngine.init`).
     static let shown = TaskEngine.ShownStates()
+    /// Persistent privacy-safe per-app structural atlas (verified `export def` macros & dialog-envelope skills).
+    static let atlas = AppAtlas(directory: AppAtlas.defaultDirectory)
 
     static func make() -> TaskEngine {
         let client = Models.warmClient()
-        let judge = client.map { DecisionJudge(client: $0) }
+        let judge = JudgeFactory.makeJudge(remoteClient: client)
+        let healer = JudgeFactory.makeHealer()
         let session = client?.sessionId ?? "rcu"
         return TaskEngine(desktop: desktop, planner: client.map { ModelPlanner(client: $0) },
                           grounder: judge.map { MarkGrounder(desktop: desktop, judge: $0, sessionId: session) },
                           checker: judge.map { DecisionScreenChecker(desktop: desktop, judge: $0, sessionId: session) },
-                          memory: SkillMemory(directory: SkillMemory.defaultDirectory), sessionId: session, shown: shown)
+                          memory: SkillMemory(directory: SkillMemory.defaultDirectory), sessionId: session, shown: shown,
+                          healer: healer, atlas: atlas)
     }
 }
 

@@ -190,7 +190,7 @@ public struct SafetyGate: Sendable {
         let role = intent.targetRole ?? step.target?.role
         // Input meant for text reaches a control that takes none by clicking it, which operates the control.
         let clicksControl = [.focus, .type, .set, .paste].contains(step.action) && role.map { !Self.takesText($0, for: step.action) } == true
-        if let id = app.bundleId, Self.systemApps.contains(id), ![.wait, .hover, .scroll].contains(step.action),
+        if let id = app.bundleId, Self.systemApps.contains(id), ![.wait, .hover, .scroll, .scrollTo, .read, .conditional].contains(step.action),
            !(step.action == .focus && role.map { Self.takesText($0, for: .focus) } == true) {
             return Decision(risk: .system, reason: "changes in System Settings")
         }
@@ -255,6 +255,21 @@ public struct SafetyGate: Sendable {
             return operatesControl()
         case .type, .paste, .set:
             return Self.openPanelChoice(step.text, buttons: intent.dialogButtons, goal: intent.goal)
+        case .app, .launch:
+            if let name = step.text, isDenied(name: name) {
+                return Decision(risk: .system, reason: "'\(name)' is a denied app (passwords, keychain or terminal)", refused: true)
+            }
+            return nil
+        case .openFile:
+            if let path = step.text, let d = sensitivePathDecision(path) { return d }
+            return Self.openFileChoice(step.text, goal: intent.goal)
+        case .read:
+            if role == "AXSecureTextField" {
+                return Decision(risk: .system, reason: "refused to read text from a secure password field", refused: true)
+            }
+            return nil
+        case .scrollTo, .conditional:
+            return nil
         default:
             return nil
         }
@@ -345,6 +360,65 @@ public struct SafetyGate: Sendable {
                         + "Ask which document to use, or name it in the goal", refused: true)
     }
 
+    /// Sensitive directory names and filenames that `open "/abs/path"` must never open (credentials, keys, keychains, system auth).
+    private static let sensitiveDirectories: Set<String> = [".ssh", ".gnupg", ".aws", ".kube"]
+    private static let sensitiveFilenames: Set<String> = [
+        ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+        "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "authorized_keys", "known_hosts",
+        "credentials", "credentials.json", "secrets.json",
+        "keychain-2.db", "login.keychain-db", "login.keychain",
+        "sudoers", "master.passwd", "shadow",
+    ]
+    private static let envTemplateSuffixes: Set<String> = [".env.example", ".env.sample", ".env.template"]
+    private static let sensitivePrefixes: [String] = ["/system/", "/private/var/db/", "/var/db/", "/private/etc/sudoers", "/etc/sudoers", "/private/etc/shadow", "/etc/shadow", "/private/etc/master.passwd", "/etc/master.passwd"]
+
+    /// Refuses sensitive paths (SSH/GPG/AWS/Kube credentials, Keychains, `.env`, system auth files, `..` traversal, denied `.app` bundles).
+    public func sensitivePathDecision(_ rawPath: String) -> Decision? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if (trimmed as NSString).pathComponents.contains("..") {
+            return Decision(risk: .system, reason: "refused to open path '\(rawPath)' containing '..' traversal", refused: true)
+        }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let standardized = (expanded as NSString).standardizingPath
+        let lowerPath = standardized.lowercased()
+        let components = (standardized as NSString).pathComponents.map { $0.lowercased() }
+        if let dir = components.first(where: { Self.sensitiveDirectories.contains($0) }) {
+            return Decision(risk: .system, reason: "refused to open sensitive path '\(rawPath)' inside '\(dir)'", refused: true)
+        }
+        if lowerPath.contains("/library/keychains/") || lowerPath.hasSuffix("/library/keychains") {
+            return Decision(risk: .system, reason: "refused to open sensitive Keychains path '\(rawPath)'", refused: true)
+        }
+        if Self.sensitivePrefixes.contains(where: { lowerPath == $0 || lowerPath.hasPrefix($0) }) {
+            return Decision(risk: .system, reason: "refused to open protected system path '\(rawPath)'", refused: true)
+        }
+        let base = (standardized as NSString).lastPathComponent.lowercased()
+        if Self.sensitiveFilenames.contains(base) || ((base == ".env" || base.hasPrefix(".env.")) && !Self.envTemplateSuffixes.contains(base)) {
+            return Decision(risk: .system, reason: "refused to open sensitive credential/environment file '\(rawPath)'", refused: true)
+        }
+        if lowerPath.contains("/.docker/config.json") {
+            return Decision(risk: .system, reason: "refused to open sensitive Docker credentials '\(rawPath)'", refused: true)
+        }
+        if base.hasSuffix(".app"), isDenied(name: base) {
+            return Decision(risk: .system, reason: "'\(rawPath)' names a denied app (passwords, keychain or terminal)", refused: true)
+        }
+        return nil
+    }
+
+    /// Direct `open "/abs/path"` in a planned run refuses any existing document the goal does not name (never lifted by `allow`).
+    static func openFileChoice(_ path: String?, goal: String?) -> Decision? {
+        guard let goal, let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let expanded = (raw as NSString).expandingTildeInPath
+        let standardized = (expanded as NSString).standardizingPath
+        let file = (standardized as NSString).lastPathComponent
+        guard !file.isEmpty, file != "/" else { return nil }
+        if containsPhrase(folded(goal), folded(raw)) || containsPhrase(folded(goal), folded(expanded)) || names(goal, document: file) {
+            return nil
+        }
+        return Decision(risk: .overwrite, reason: "the goal does not name '\(file)'; opening '\(raw)' would choose a document on the person's behalf. "
+                        + "Ask which document to use, or name it in the goal", refused: true)
+    }
+
     /// Names of the elements that enclose `el`, nearest first (a menu item's submenu, then its menu).
     public static func containerNames(of el: UIElement, in snap: Snapshot) -> [String] {
         var out: [String] = []
@@ -406,11 +480,13 @@ public struct SafetyGate: Sendable {
         public var goal: String?
         /// Names of the elements enclosing the target, nearest first (`SafetyGate.containerNames`).
         public var targetContainers: [String]
+        /// Optional visual mark metadata (`m#`) whose OCR text and enclosing panel context feed risk classification.
+        public var visualMark: VisualMark?
 
         public init(step: Step, app: AppRef, targetNames: [String] = [], targetDescriptions: [String] = [], dialogText: String? = nil,
                     dialogButtons: [String] = [], inDialog: Bool = false, returnInsertsText: Bool = false, besideSearchField: Bool = false,
                     heldModifiers: [Modifier] = [], targetRole: String? = nil, menu: [MenuCommand] = [], goal: String? = nil,
-                    targetContainers: [String] = []) {
+                    targetContainers: [String] = [], visualMark: VisualMark? = nil) {
             self.menu = menu
             self.goal = goal
             self.targetContainers = targetContainers
@@ -419,11 +495,24 @@ public struct SafetyGate: Sendable {
             self.targetRole = targetRole
             self.step = step
             self.app = app
-            self.targetNames = targetNames
+            self.visualMark = visualMark
+            var names = targetNames
+            if let ocr = visualMark?.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines), !ocr.isEmpty, !names.contains(ocr) {
+                names.append(ocr)
+            }
+            self.targetNames = names
             self.targetDescriptions = targetDescriptions
-            self.dialogText = dialogText
+            var mergedDialog = dialogText
+            if let panel = visualMark?.enclosingPanelText?.trimmingCharacters(in: .whitespacesAndNewlines), !panel.isEmpty {
+                if let existing = mergedDialog, !existing.isEmpty {
+                    if !existing.contains(panel) { mergedDialog = existing + "\n" + panel }
+                } else {
+                    mergedDialog = panel
+                }
+            }
+            self.dialogText = mergedDialog
             self.dialogButtons = dialogButtons
-            self.inDialog = inDialog || dialogText != nil
+            self.inDialog = inDialog || mergedDialog != nil
             self.returnInsertsText = returnInsertsText
         }
     }

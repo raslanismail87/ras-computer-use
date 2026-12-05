@@ -1,11 +1,18 @@
 # Configuration
 
-Configuration lives in environment variables and two optional key files. For the MCP server, set environment variables in
-the host's environment. Codex does not forward environment variables to plugins, so with Codex use the key files.
+Configuration lives in environment variables, optional key files, and optional user config files
+(`~/.config/ras-computer-use/config.toml` or `config.env`). For the MCP server, set environment variables in the
+host's environment. Codex does not forward environment variables to plugins, so with Codex use the key and config files
+under `~/.config/ras-computer-use/`. Environment variables always override config files.
 
 ## API keys
 
-### OpenRouter (required)
+`look` (including local Apple Vision `m#` marks and `overlay`) and `act` (including `ocr_contains` and `region_color`)
+work without any API key. Without a key, `look(query:)` returns the compact observation with a note for the host model
+to answer directly, and `ask` returns the focused window screenshot with the formatted questions for the multimodal
+host instead of failing.
+
+### OpenRouter (optional, for `do`, `ask`, `mark"…"`, `check`)
 
 `OPENROUTER_API_KEY` serves planning (Claude Haiku 5.5 unless `RCU_PLANNER_MODEL` says otherwise) and visual questions
 (`ask`, `check` expectations, the grounding of `mark"…"` targets). It is searched in this order. The first source that
@@ -46,6 +53,20 @@ line `INCEPTION_API_KEY=…` and the same file rules. It is searched like the Op
 Requests go to `https://api.inceptionlabs.ai/v1/chat/completions` with the model without its prefix (`mercury-3`). The visual
 judge is only available through OpenRouter.
 
+### Local OpenAI-compatible server (optional, zero API key)
+
+Set `RCU_LOCAL_BASE_URL` or `RCU_PLANNER_BASE_URL` (for example `http://127.0.0.1:11434/v1` for Ollama, LM Studio, or
+an MLX server) to route planning requests to a local OpenAI-compatible `/chat/completions` endpoint without an
+OpenRouter key.
+
+### User config files (`config.toml` / `config.env`)
+
+For persistent settings—especially under Codex, which does not forward environment variables to plugins—place settings
+in `~/.config/ras-computer-use/config.toml` or `~/.config/ras-computer-use/config.env` (or under `$XDG_CONFIG_HOME`).
+Non-secret config files must be regular files (not symlinks) owned by you, accept `KEY = "value"` or `KEY=value` pairs
+for the behaviour variables below, and ignore secret keys (`OPENROUTER_API_KEY` and `INCEPTION_API_KEY` stay
+exclusively in `chmod 600` `.env` files).
+
 Diagnostics:
 
 ```bash
@@ -56,13 +77,14 @@ rcu doctor
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RCU_PLANNER_MODEL` | `anthropic/claude-haiku-5.5` | The model that writes plans: an OpenRouter model id, or a Mercury model (`mercury-3`, the `inception/` prefix optional), which needs `INCEPTION_API_KEY`. Plans are asked for without reasoning, so a model that cannot turn it off is refused by its provider. |
+| `RCU_PLANNER_MODEL` | `anthropic/claude-haiku-5.5` | The model that writes plans: an OpenRouter model id, a local model id when `RCU_LOCAL_BASE_URL` / `RCU_PLANNER_BASE_URL` is set, or a Mercury model (`mercury-3`, the `inception/` prefix optional), which needs `INCEPTION_API_KEY`. Plans are asked for without reasoning, so a model that cannot turn it off is refused by its provider. |
+| `RCU_LOCAL_BASE_URL` / `RCU_PLANNER_BASE_URL` | unset | OpenAI-compatible base URL (e.g. `http://127.0.0.1:11434/v1`) for local planning without an OpenRouter key. |
 | `RCU_HANDOFF_MS` | `55000` | The longest the MCP server holds a call before it answers with a job id instead of the result. Keep it below the host's tool timeout. Values outside 5000–600000 are brought into that range. |
-| `RCU_STRUCTURED` | on | `0` leaves `structuredContent` out of tool results (for a host that mishandles it). The text result is the same either way. |
-| `RCU_NO_REMOTE_IMAGES` | unset | `1` disables every remote image use (`ask`, visual checks, grounding of `mark"…"` targets). Accessibility text still goes to the planner. |
+| `RCU_STRUCTURED` | on | `0` (or `rcu mcp --no-structured`) leaves `structuredContent` out of tool results (for a host that mishandles it). The text result is the same either way. |
+| `RCU_NO_REMOTE_IMAGES` | unset | `1` disables every remote image use (`ask`, visual checks, grounding of `mark"…"` targets). Accessibility text still goes to the planner. Local Apple Vision (`m#`, `ocr_contains`, `region_color`) stays available. |
 | `RCU_YIELD` | on | `0` stops foreground input from waiting while someone is using the mouse or keyboard. |
 | `RCU_YIELD_WAIT` | `20` | Seconds that foreground input waits for the person to pause (one second of idle) before giving up. |
-| `RCU_AX_WORKERS` | `2` | Parallel accessibility readers per snapshot. |
+| `RCU_AX_WORKERS` | `4` | Parallel accessibility readers per snapshot (clamped to `1`–`12`). |
 | `RCU_CAPTURE_WARM_MS` | `20000` | How long the window acted on last keeps its low-resolution capture stream after the last input, so the next call does not wait for a new one before its input (about 150 ms or more). macOS shows its screen-recording indicator while the stream runs. `0` stops it after 2.5 s like any other; at most 120000. |
 | `RCU_SKILLS_DIR` | `~/Library/Application Support/ras-computer-use/skills` | Where learned skills are stored. |
 | `RCU_LOG_DIR` | `~/Library/Logs/ras-computer-use` | Where the model log (`models.jsonl`: latency, tokens, cost; no content) is written. |
@@ -92,6 +114,6 @@ Each of these prints extra detail to stderr when set. Stdout of `rcu mcp` carrie
 |---|---|
 | Learned skills | `~/Library/Application Support/ras-computer-use/skills/` (`rcu skills list\|show\|forget`) |
 | Model log | `~/Library/Logs/ras-computer-use/models.jsonl` |
-| User key files | `~/.config/ras-computer-use/.env`, `.env.inception` |
+| User key & config files | `~/.config/ras-computer-use/.env`, `.env.inception`, `config.toml`, `config.env` |
 
 The plugin never writes into another plugin's data directory.

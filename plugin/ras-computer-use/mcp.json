@@ -4,7 +4,7 @@
     "computer": {
       "type": "stdio",
       "command": "./bin/rcu-mcp",
-      "args": []
+      "args": ["--no-structured"]
     }
   }
 }

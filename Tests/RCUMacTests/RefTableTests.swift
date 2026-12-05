@@ -121,4 +121,33 @@ import Testing
         #expect(refs.element(1) != old, "its number stays unused")
         #expect(refs.element(10) == "e2")
     }
+
+    @Test func refTableSeedsAndSyncsHotReloadCounters() {
+        let pid: Int32 = 942_157
+        defer { TaskEngine.ShownStates.RefCounterStore.shared.clear(pid: pid) }
+        TaskEngine.ShownStates.RefCounterStore.shared.clear(pid: pid)
+
+        let preReload = RefTable<Int>(pid: pid)
+        #expect(preReload.element(1) == "e1")
+        #expect(preReload.element(2) == "e2")
+        #expect(preReload.window(10, id: 777) == "w1")
+        preReload.endWalk()
+
+        let seed = TaskEngine.ShownStates.RefCounterStore.shared.counters(for: pid)
+        #expect(seed.lastElement == 2)
+        #expect(seed.lastWindow == 1)
+        #expect(seed.windowIds[777] == 1)
+
+        let postReload = RefTable<Int>(pid: pid, seed: seed)
+        #expect(!postReload.isUnused, "seeded post-reload table must not be reset on first hollow walk")
+        #expect(postReload.element(1) == "e3", "reloaded elements must continue strictly above prior numbers")
+        #expect(postReload.window(99, id: 777) == "w1", "known window IDs keep their prior window ref")
+        #expect(postReload.window(100, id: 888) == "w2", "new windows continue strictly above prior window numbers")
+        postReload.endWalk()
+
+        let updated = TaskEngine.ShownStates.RefCounterStore.shared.counters(for: pid)
+        #expect(updated.lastElement == 3)
+        #expect(updated.lastWindow == 2)
+        #expect(updated.windowIds[888] == 2)
+    }
 }

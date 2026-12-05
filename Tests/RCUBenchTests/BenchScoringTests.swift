@@ -33,6 +33,20 @@ import RCUServer
                     #expect(p.x - d.ringRadius >= c.minX && p.x + d.ringRadius <= c.maxX && p.y - d.ringRadius >= c.minY && p.y + d.ringRadius <= c.maxY)
                 }
             }
+            for level in BenchKind.scene.levels {
+                let scene = try #require(try BenchTask(kind: .scene, level: level, seed: seed).scene)
+                let outlines = BenchScoring.sceneOutlines(scene).flatMap { $0 }
+                #expect(!outlines.isEmpty)
+                #expect(outlines.joined().allSatisfy { $0.x >= c.minX && $0.x <= c.maxX && $0.y >= c.minY && $0.y <= c.maxY })
+            }
+            for level in BenchKind.regions.levels {
+                let regions = try #require(try BenchTask(kind: .regions, level: level, seed: seed).regions)
+                #expect(!regions.targets.isEmpty)
+                for target in regions.targets {
+                    #expect(target.polygon.allSatisfy { $0.x >= c.minX && $0.x <= c.maxX && $0.y >= c.minY && $0.y <= c.maxY })
+                    #expect(BenchScoring.pointInPolygon(target.seedPoint, target.polygon))
+                }
+            }
         }
     }
 
@@ -173,17 +187,62 @@ import RCUServer
         #expect(BenchScoring.foregroundNote(2, oracle: false, asked: false) == ", 2 call(s) took the real pointer")
         #expect(BenchScoring.foregroundNote(2, oracle: true, asked: true)?.contains("regression") == false)
     }
+
+    @Test func sceneRequiresAllShapesTraced() throws {
+        let task = try BenchTask(kind: .scene, level: 1, seed: 3)
+        let scene = try #require(task.scene)
+        let perShape = BenchScoring.sceneOutlines(scene)
+        let fullEvents = perShape.flatMap { $0 }.flatMap { Self.stroke($0) }
+        let fullScore = BenchScoring.score(task, events: fullEvents)
+        #expect(fullScore.passed, "\(fullScore.headline)")
+        #expect((fullScore.metrics["minShapeCoverage"] ?? 0) >= 0.95)
+        // Missing one shape fails minShapeCoverage even if overall F1 is decent.
+        let partialEvents = perShape.dropLast().flatMap { $0 }.flatMap { Self.stroke($0) }
+        let partialScore = BenchScoring.score(task, events: partialEvents)
+        #expect(!partialScore.passed)
+        #expect((partialScore.metrics["minShapeCoverage"] ?? 1) < 0.1)
+    }
+
+    @Test func regionsScoreConcavePolygonInteriorAndRejectMisses() throws {
+        let task = try BenchTask(kind: .regions, level: 2, seed: 2)
+        let regions = try #require(task.regions)
+        // Verify level 2's L-shape seed is inside while its bounding-box centroid is outside.
+        let lShape = try #require(regions.targets.first { $0.label == "l-shape" })
+        let xs = lShape.polygon.map(\.x), ys = lShape.polygon.map(\.y)
+        let bboxCenter = ScreenPoint(x: ((xs.min() ?? 0) + (xs.max() ?? 0)) / 2,
+                                     y: ((ys.min() ?? 0) + (ys.max() ?? 0)) / 2)
+        #expect(BenchScoring.pointInPolygon(lShape.seedPoint, lShape.polygon))
+        #expect(!BenchScoring.pointInPolygon(bboxCenter, lShape.polygon))
+        // Clicking every seed passes.
+        let hits = regions.targets.enumerated().flatMap { i, t in Self.click(t.seedPoint, at: Double(i + 1)) }
+        let pass = BenchScoring.score(task, events: hits)
+        #expect(pass.passed, "\(pass.headline)")
+        #expect(pass.metrics["misses"] == 0)
+        // Clicking bounding-box center instead of L-shape seed misses.
+        let badClicks = [Self.click(bboxCenter, at: 1)] + regions.targets.dropFirst().enumerated().map { i, t in
+            Self.click(t.seedPoint, at: Double(i + 2))
+        }
+        let fail = BenchScoring.score(task, events: badClicks.flatMap { $0 })
+        #expect(!fail.passed)
+        #expect(fail.metrics["misses"] == 1)
+    }
 }
 
 @Suite struct BenchDriverTests {
     @Test func oracleProgramsParse() throws {
-        for kind in [BenchKind.trace, .drag] {
+        for kind in [BenchKind.trace, .drag, .scene] {
             for level in kind.levels {
                 let task = try BenchTask(kind: kind, level: level, seed: 1)
                 let program = try #require(BenchDriver.oracle(task))
                 let call = try GoalArguments.act(program: program.text, app: "1", inputs: program.inputs)
                 #expect(call.program.steps.count == 1, "\(task.name)")
             }
+        }
+        for level in BenchKind.regions.levels {
+            let task = try BenchTask(kind: .regions, level: level, seed: 1)
+            let program = try #require(BenchDriver.oracle(task))
+            let call = try GoalArguments.act(program: program.text, app: "1", inputs: program.inputs)
+            #expect(call.program.steps.count == task.regions?.targets.count, "\(task.name)")
         }
         #expect(BenchDriver.oracle(try BenchTask(kind: .chase, level: 2, seed: 1)) == nil)
         #expect(try GoalArguments.act(program: BenchDriver.click(at: ScreenPoint(x: 240, y: 180)).text, app: "1").program.steps.first?.action == .click)

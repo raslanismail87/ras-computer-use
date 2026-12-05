@@ -146,7 +146,7 @@ struct TreeBuilder {
         #expect(lines.contains("    e3 AXRow 2: e6=\"Documents\""))
         #expect(lines.contains("      e8 AXDisclosureTriangle value=\"0\" [press]"), "\(lines)")
         #expect(lines.contains("    e4 AXRow 3: e9"))
-        #expect(lines.contains("      e10 AXCheckBox \"Synced\" value=\"1\" [press]"))
+        #expect(lines.contains("      e10 AXCheckBox \"Synced\" value=\"1\""))
     }
 
     @Test func aLabelAndAFieldInOneCellStayApart() {
@@ -227,11 +227,11 @@ struct TreeBuilder {
             #expect(Array(lines.dropFirst(2)) == [
                 "  e1 AXTable \"Options\" 3 rows × 1 columns",
                 "    e2 AXRow 1: e5=\"Option 0\"",
-                "      e9 AXCheckBox \"Enable 0\" value=\"0\" [press]",
+                "      e9 AXCheckBox \"Enable 0\" value=\"0\"",
                 "    e3 AXRow 2: e6=\"Option 1\"",
-                "      e11 AXCheckBox \"Enable 1\" value=\"0\" [press]",
+                "      e11 AXCheckBox \"Enable 1\" value=\"0\"",
                 "    e4 AXRow 3: e7=\"Option 2\"",
-                "      e13 AXCheckBox \"Enable 2\" value=\"0\" [press]",
+                "      e13 AXCheckBox \"Enable 2\" value=\"0\"",
             ], "row number \(number): \(lines)")
         }
     }

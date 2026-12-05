@@ -29,17 +29,34 @@ public enum PlanDSL {
     /// The highest step number a program may use: the executor keys every step by its number, and the numbers above
     /// this are taken by the steps of handlers and called procedures.
     public static let maxStepNumber = 9_999
+    /// Hard compile-time expansion limits for PlanDSL 3.0 (`repeat`, `foreach`, `def`/`use`).
+    public static let maxRepeatCount = 100
+    public static let maxForEachRows = 100
+    public static let maxMacroDepth = 2
+    public static let maxExpandedSteps = 500
 
     // MARK: Parsing
 
-    public static func parse(_ text: String) throws -> Program {
+    public static func parse(_ text: String, inputs: [String: String] = [:]) throws -> Program {
         var program = Program(steps: [])
         var issues: [String] = []
         var cleaned = text
         if cleaned.contains("```") {
             cleaned = cleaned.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }.joined(separator: "\n")
         }
-        for rawLine in joinQuotedLineBreaks(cleaned.components(separatedBy: .newlines)) {
+        let joined = joinQuotedLineBreaks(cleaned.components(separatedBy: .newlines))
+        let rawLines: [String]
+        let sealedData: [String: String]
+        let exportedMacros: [ExportedMacro]
+        if containsExpansionDirective(joined) {
+            (rawLines, sealedData, exportedMacros) = try expandStatements(joined, inputs: inputs)
+        } else {
+            rawLines = joined
+            sealedData = [:]
+            exportedMacros = []
+        }
+        program.exportedMacros = exportedMacros
+        for rawLine in rawLines {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
             let lower = line.lowercased()
@@ -97,15 +114,31 @@ public enum PlanDSL {
             }
             if step.id > maxStepNumber { issues.append("step \(step.id) is numbered too high: number the steps 1, 2, 3 … up to \(maxStepNumber)") }
         }
+        // Path data, draw settings, keys, held modifiers and tainted `read` variables are checked at admission.
+        var taint = taintIssues(program)
+        for issue in taintIssues(program.resolved) where !taint.contains(issue) { taint.append(issue) }
         // `{=…}` is worked out by the executor and allows only arithmetic: anything else (a method call, splitting a path)
         // could never be checked, so the plan is rejected instead of running with a check that cannot hold.
-        for expr in invalidExpressions(program) {
+        for expr in invalidExpressions(program) where !taint.contains(where: { $0.contains("{=expr}") }) {
             issues.append("{=\(expr)} is not arithmetic: use only numbers (no thousands separators), + - * / and parentheses")
         }
-        // Path data, draw settings and keys are read when the plan is admitted, not when its step runs.
+        issues += taint
         issues += stepIssues(program.resolved)
         if !issues.isEmpty { throw ParseError(issues: issues) }
+        if !sealedData.isEmpty {
+            program.steps = program.steps.map { $0.substituting([:], data: sealedData) }
+            program.handlers = program.handlers.map { Handler(when: $0.when.substituting([:], data: sealedData), steps: $0.steps.map { $0.substituting([:], data: sealedData) }) }
+            program.doneWhen = program.doneWhen?.substituting([:], data: sealedData)
+        }
         return program
+    }
+
+    /// Flattens top-level steps, `if` branch steps and handler steps for static validation.
+    static func allSteps(_ p: Program) -> [Step] {
+        func flatten(_ steps: [Step]) -> [Step] {
+            steps.flatMap { [$0] + ($0.branchSteps.map(flatten) ?? []) }
+        }
+        return flatten(p.steps) + flatten(p.handlers.flatMap(\.steps))
     }
 
     /// What is wrong with the steps of a program whose placeholders are filled in (`Program.resolved`): path data and
@@ -113,15 +146,169 @@ public enum PlanDSL {
     /// standing) is skipped: once the inputs are filled in, the same check reads it.
     public static func stepIssues(_ executed: Program) -> [String] {
         var issues: [String] = []
-        for step in executed.steps + executed.handlers.flatMap(\.steps) {
+        for step in allSteps(executed) {
             switch step.action {
             case .draw: if let issue = drawIssue(step) { issues.append("step \(step.id): draw: \(issue)") }
             case .key, .keydown, .keyup: if let issue = keyIssue(step) { issues.append("step \(step.id): \(issue)") }
+            case .openFile: if let issue = openFileIssue(step) { issues.append("step \(step.id): open: \(issue)") }
             default: break
             }
             if let issue = boundIssue(step) { issues.append("step \(step.id): \(issue)") }
         }
         return issues + holdIssues(executed)
+    }
+
+    /// Static taint analysis for `read T -> {var}`: values read from untrusted UI must only flow into data sinks
+    /// (`type`, `paste`, `set`, `select`, value comparisons) and never into control sinks (`key`, `keydown`, `keyup`,
+    /// `menu`, `launch`, `app`, `call`), file paths (`file "..."`), or `{=...}` arithmetic expressions.
+    public static func taintIssues(_ p: Program) -> [String] {
+        let steps = allSteps(p)
+        let readVars = Set(steps.compactMap { $0.action == .read ? $0.text : nil }.filter { !$0.isEmpty })
+        guard !readVars.isEmpty else { return [] }
+
+        func placeholderVar(in s: String?) -> String? {
+            guard let s, s.contains("{") else { return nil }
+            let ns = s as NSString
+            for m in Program.placeholder.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+                let raw = ns.substring(with: m.range(at: 1))
+                guard !raw.hasPrefix("=") else { continue }
+                let base = raw.hasSuffix(":number") ? String(raw.dropLast(7))
+                    : raw.hasSuffix(":name") ? String(raw.dropLast(5)) : raw
+                if readVars.contains(base) { return base }
+            }
+            return nil
+        }
+
+        func stripNumericReadPlaceholders(in expr: String) -> String {
+            var s = expr
+            for v in readVars {
+                s = s.replacingOccurrences(of: "{\(v):number}", with: "1")
+            }
+            return s
+        }
+
+        func exprVar(in s: String?, allowNumericSanitized: Bool = false) -> String? {
+            guard let s, s.contains("{=") else { return nil }
+            var rest = Substring(s)
+            while let open = rest.range(of: "{=") {
+                var depth = 1
+                var idx = open.upperBound
+                while idx < rest.endIndex, depth > 0 {
+                    if rest[idx] == "{" { depth += 1 } else if rest[idx] == "}" { depth -= 1 }
+                    if depth > 0 { idx = rest.index(after: idx) }
+                }
+                let rawExpr = String(rest[open.upperBound..<idx])
+                let expr = allowNumericSanitized ? stripNumericReadPlaceholders(in: rawExpr) : rawExpr
+                if let v = placeholderVar(in: expr) { return v }
+                for v in readVars {
+                    let pattern = "(?<![A-Za-z0-9_])" + NSRegularExpression.escapedPattern(for: v) + "(?![A-Za-z0-9_])"
+                    if expr.range(of: pattern, options: .regularExpression) != nil { return v }
+                }
+                rest = idx < rest.endIndex ? rest[rest.index(after: idx)...] : ""
+            }
+            return nil
+        }
+
+        var issues: [String] = []
+        func checkTargetExprs(_ t: Target?, label: String) {
+            guard let t else { return }
+            for s in [t.label, t.text, t.mark, t.window, t.identifier] {
+                if let v = exprVar(in: s) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            }
+            if let scope = t.scope {
+                switch scope {
+                case .inside(let inner), .spatial(_, let inner):
+                    checkTargetExprs(inner, label: label)
+                case .cell(let row, let col):
+                    for s in [row, col] {
+                        if let v = exprVar(in: s) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+                    }
+                case .ordinal:
+                    break
+                }
+            }
+            for fb in t.fallbacks { checkTargetExprs(fb, label: label) }
+        }
+
+        func checkCondition(_ c: Condition?, label: String) {
+            guard let c else { return }
+            switch c {
+            case .fileExists(let path):
+                if let v = placeholderVar(in: path) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in file path") }
+                if let v = exprVar(in: path) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            case .fileContains(let path, let text):
+                if let v = placeholderVar(in: path) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in file path") }
+                if let v = exprVar(in: path) ?? exprVar(in: text, allowNumericSanitized: true) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            case .windowAppears(let s), .windowGone(let s), .frontmost(let s), .check(let s):
+                if let v = exprVar(in: s) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            case .exists(let t), .gone(let t), .focused(let t):
+                checkTargetExprs(t, label: label)
+            case .valueEquals(let t, let s), .contains(let t, let s):
+                checkTargetExprs(t, label: label)
+                if let v = exprVar(in: s, allowNumericSanitized: true) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            case .colorIs(let t, let s), .regionColor(let t, let s):
+                checkTargetExprs(t, label: label)
+                if let v = exprVar(in: s) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            case .regionChanged(let t):
+                checkTargetExprs(t, label: label)
+            case .ocrContains(let t, let s):
+                checkTargetExprs(t, label: label)
+                if let v = exprVar(in: s, allowNumericSanitized: true) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            case .styled(let t, let s, let traits):
+                checkTargetExprs(t, label: label)
+                if let v = exprVar(in: s) ?? traits.lazy.compactMap({ exprVar(in: $0) }).first {
+                    issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}")
+                }
+            case .all(let cs), .any(let cs):
+                for item in cs { checkCondition(item, label: label) }
+            case .not(let inner):
+                checkCondition(inner, label: label)
+            }
+        }
+
+        for (k, v) in p.params.sorted(by: { $0.key < $1.key }) {
+            if let tv = exprVar(in: v) { issues.append("param \(k): tainted variable '{\(tv)}' from read cannot be used in {=expr}") }
+        }
+        for step in steps {
+            let label = "step \(step.id)"
+            switch step.action {
+            case .key, .keydown, .keyup, .launch, .app, .call, .openFile:
+                if let v = placeholderVar(in: step.text) {
+                    issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in \(step.action.rawValue)")
+                }
+            case .menu:
+                let paths = (step.menu.map { [$0] } ?? []) + (step.menuFallbacks ?? [])
+                for path in paths {
+                    for item in path {
+                        if let v = placeholderVar(in: item) {
+                            issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in menu")
+                        }
+                    }
+                }
+            default:
+                break
+            }
+            let safeDataSink = [.type, .paste, .set].contains(step.action)
+            if let v = exprVar(in: step.text, allowNumericSanitized: safeDataSink) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            for path in (step.menu.map { [$0] } ?? []) + (step.menuFallbacks ?? []) {
+                for item in path {
+                    if let v = exprVar(in: item) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+                }
+            }
+            for (_, val) in (step.options ?? [:]).sorted(by: { $0.key < $1.key }) {
+                if let v = exprVar(in: val) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            }
+            checkTargetExprs(step.target, label: label)
+            checkTargetExprs(step.to, label: label)
+            checkCondition(step.expect, label: label)
+            checkCondition(step.guardCondition, label: label)
+        }
+        for handler in p.handlers { checkCondition(handler.when, label: "handler") }
+        checkCondition(p.doneWhen, label: "done:")
+        var unique: [String] = []
+        var seen = Set<String>()
+        for issue in issues where seen.insert(issue).inserted { unique.append(issue) }
+        return unique
     }
 
     /// A statement without its trailing comment: `#` or `//` outside quotes, with a space before it and a space or
@@ -157,40 +344,82 @@ public enum PlanDSL {
         var issues: [String] = []
         var held: [(key: String, step: Int)] = []
         var holdsModifier = false
-        for step in p.steps {
+        func checkStep(_ step: Step, parentId: Int? = nil) {
+            let sid = parentId ?? step.id
             switch step.action {
             case .keydown, .keyup:
-                guard let text = step.text else { continue }
+                if parentId != nil {
+                    issues.append("step \(sid): \(step.action.rawValue) is not allowed inside 'if'")
+                    return
+                }
+                guard let text = step.text else { return }
                 // A key an input names later is not known yet: it may be a modifier.
                 let combo = keyCombo(text, holding: true)?.combo
                 let keys = combo.map { $0.modifiers.compactMap { modifierSpelling[$0] } + [$0.key] } ?? [text]
                 held.removeAll { keys.contains($0.key) }
                 if step.action == .keydown { held += keys.map { ($0, step.id) } }
                 holdsModifier = holdsModifier || held.contains { isModifier($0.key) }
+            case .app, .launch, .openFile:
+                guard let hold = held.first else { return }
+                issues.append("step \(sid): \(step.action.rawValue) runs while \(hold.key) is held (keydown in step \(hold.step)): release it first (keyup \(hold.key))")
+            case .conditional:
+                for sub in step.branchSteps ?? [] { checkStep(sub, parentId: sid) }
             case _ where keyboard(step):
-                guard let hold = held.first(where: { isModifier($0.key) }) else { continue }
+                guard let hold = held.first(where: { isModifier($0.key) }) else { return }
                 var advice = "release it first (keyup \(hold.key))"
                 if step.action == .key, let own = step.text.flatMap({ keyCombo($0) }),
                    let whole = keyCombo((held.map(\.key).filter(isModifier) + [own.text]).joined(separator: "+")) {
                     advice = "write the shortcut as one step (key \(whole.text))"
                 }
-                issues.append("step \(step.id): \(step.action.rawValue) runs while \(hold.key) is held (keydown in step \(hold.step)): \(advice)")
+                issues.append("step \(sid): \(step.action.rawValue) runs while \(hold.key) is held (keydown in step \(hold.step)): \(advice)")
             default:
                 break
             }
         }
+        for step in p.steps { checkStep(step) }
         for hold in held { issues.append("\(hold.key) is still held when the program ends (keydown in step \(hold.step)): add keyup \(hold.key)") }
-        if holdsModifier, let step = p.handlers.flatMap(\.steps).first(where: keyboard) {
+        let handlerSteps = p.handlers.flatMap(\.steps).flatMap { [$0] + ($0.branchSteps ?? []) }
+        if holdsModifier, let step = handlerSteps.first(where: keyboard) {
             issues.append("a handler's \(step.action.rawValue) step could run while a modifier is held: handlers of a program that holds one take no key, type, paste, set, menu or call step")
         }
         return issues
+    }
+
+    /// What is wrong with an `open "/abs/path"` step's path, once placeholders are filled in.
+    public static func openFileIssue(_ step: Step) -> String? {
+        guard let raw = step.text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "needs a quoted absolute file path"
+        }
+        if Program.hasPlaceholder(raw) { return nil }
+        guard raw.hasPrefix("/") || raw.hasPrefix("~/") else {
+            return "path '\(raw)' must be absolute (starting with '/' or '~/')"
+        }
+        if raw.contains("\0") || raw.contains("\n") || raw.contains("\r") {
+            return "path contains invalid control characters"
+        }
+        if (raw as NSString).pathComponents.contains("..") {
+            return "path '\(raw)' must not contain '..' traversal"
+        }
+        return nil
     }
 
     /// What is wrong with a draw step's path data or settings, as far as they are written out.
     static func drawIssue(_ step: Step) -> String? {
         do {
             _ = try StrokeGeometry.options((step.options ?? [:]).filter { !$0.value.contains("{") })
-            if let data = step.text, !data.contains("{") { try StrokeGeometry.validate(data) }
+            if let data = step.text, !data.contains("{") {
+                let trimmed = data.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("$") {
+                    guard StrokeBank.isStrokeToken(trimmed) else {
+                        return "invalid stroke bank reference '\(trimmed)' (use $refN:ink, $refN:ink[a..b], $refN:layer_k, or $refN:layer_k[a..b])"
+                    }
+                    guard !trimmed.hasSuffix(":seeds") else {
+                        return "'\(trimmed)' names fill seed points, not strokes (use $refN:ink or $refN:layer_k)"
+                    }
+                } else {
+                    try StrokeGeometry.validate(data)
+                }
+            }
             return nil
         } catch {
             return "\(error)"
@@ -199,6 +428,7 @@ public enum PlanDSL {
 
     /// The `{=…}` expressions left over once parameters are filled in and arithmetic is worked out.
     static func invalidExpressions(_ p: Program) -> [String] {
+        let readVars = Set(allSteps(p).compactMap { $0.action == .read ? $0.text : nil }.filter { !$0.isEmpty })
         var executed = p.resolved
         executed.params = [:]
         executed.template = nil
@@ -206,9 +436,25 @@ public enum PlanDSL {
         guard text.contains("{=") else { return [] }
         var out: [String] = []
         var rest = Substring(text)
-        while let open = rest.range(of: "{="), let close = rest[open.upperBound...].firstIndex(of: "}") {
-            out.append(String(rest[open.upperBound..<close]))
-            rest = rest[rest.index(after: close)...]
+        while let open = rest.range(of: "{=") {
+            var depth = 1
+            var idx = open.upperBound
+            while idx < rest.endIndex, depth > 0 {
+                if rest[idx] == "{" { depth += 1 } else if rest[idx] == "}" { depth -= 1 }
+                if depth > 0 { idx = rest.index(after: idx) }
+            }
+            guard depth == 0 else { break }
+            let expr = String(rest[open.upperBound..<idx])
+            if !readVars.isEmpty, expr.contains(":number}") {
+                var probe = expr
+                for v in readVars { probe = probe.replacingOccurrences(of: "{\(v):number}", with: "1") }
+                if Arithmetic.evaluate(probe) != nil {
+                    rest = rest[rest.index(after: idx)...]
+                    continue
+                }
+            }
+            out.append(expr)
+            rest = rest[rest.index(after: idx)...]
         }
         return out
     }
@@ -218,11 +464,140 @@ public enum PlanDSL {
         init(_ d: String) { description = d }
     }
 
+    /// Extracts the leading step number, action word and remaining raw text of a step line before splitting on `->` or `:`.
+    private static func splitStepHead(_ line: String) throws -> (id: Int, action: StepAction, rest: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard let firstEnd = trimmed.firstIndex(where: \.isWhitespace) else { throw LineError("missing step number") }
+        let idText = String(trimmed[..<firstEnd])
+        guard let id = Int(idText.trimmingCharacters(in: CharacterSet(charactersIn: ".):"))) else { throw LineError("missing step number") }
+        let afterId = trimmed[firstEnd...].drop(while: \.isWhitespace)
+        guard !afterId.isEmpty else { throw LineError("missing action") }
+        let actEnd = afterId.firstIndex(where: \.isWhitespace) ?? afterId.endIndex
+        let actWord = String(afterId[..<actEnd])
+        guard !actWord.hasPrefix("\"") else { throw LineError("missing action") }
+        guard let action = StepAction(rawValue: actWord.lowercased()) ?? alias(actWord.lowercased()) else {
+            throw LineError("unknown action '\(actWord)'")
+        }
+        let rest = String(afterId[actEnd...]).trimmingCharacters(in: .whitespaces)
+        return (id, action, rest)
+    }
+
+    static let maxFallbackAlternatives = 4
+    static let maxBranchSteps = 6
+    static let maxOrBranches = 4
+    static let maxAndConjuncts = 6
+
     static func parseStep(_ line: String) throws -> Step {
-        var body = line
+        let (id, action, rest) = try splitStepHead(line)
+
+        if action == .conditional {
+            guard let (condRaw, bodyRaw) = splitOutsideQuotes(rest, separator: " : ") else {
+                throw LineError("if needs '<condition> : <step>' (spaces around ':')")
+            }
+            guard let guardCond = try parseCondition(condRaw) else { throw LineError("if needs a condition before ':'") }
+            guard guardCond.isDeterministic else { throw LineError("if condition must be deterministic (no check or mark\"...\")") }
+            let rawSteps = splitAllOutsideQuotes(bodyRaw, separator: " ; ").filter { !$0.isEmpty }
+            guard (1...maxBranchSteps).contains(rawSteps.count) else {
+                throw LineError("if takes 1 to \(maxBranchSteps) steps separated by ' ; '")
+            }
+            var branch: [Step] = []
+            for (i, rawSub) in rawSteps.enumerated() {
+                let sub = try parseStep("\(i + 1) " + rawSub)
+                if sub.action == .conditional { throw LineError("nested 'if' is not allowed") }
+                if sub.action == .keydown || sub.action == .keyup { throw LineError("\(sub.action.rawValue) is not allowed inside 'if'") }
+                branch.append(sub)
+            }
+            return Step(id: id, action: .conditional, guardCondition: guardCond, branchSteps: branch)
+        }
+
+        if action == .read {
+            guard let (lhs, rhs) = splitOutsideQuotes(rest, separator: "->") else {
+                throw LineError("read needs '-> {var}', e.g. read e5 -> {total} or read color canvas@(0.5,0.5) -> {bg}")
+            }
+            var tokenizer = Tokenizer(lhs)
+            var tokens = try tokenizer.tokens()
+            var readColor = false
+            if case .word(let kw)? = tokens.first, ["color", "colour"].contains(kw.lowercased()) {
+                readColor = true
+                tokens.removeFirst()
+            }
+            let t = try target(&tokens, required: true)
+            if let extra = tokens.first { throw LineError("unexpected \(extra) after the arguments of read") }
+            let dest = rhs.trimmingCharacters(in: .whitespaces)
+            guard dest.hasPrefix("{"), dest.hasSuffix("}") else {
+                throw LineError("read destination must be {var}, got '\(dest)'")
+            }
+            let name = String(dest.dropFirst().dropLast())
+            guard name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil else {
+                throw LineError("read variable name '\(name)' must be letters, digits and _")
+            }
+            return Step(id: id, action: .read, target: t, text: name, options: readColor ? ["kind": "color"] : nil)
+        }
+
+        if action == .frame {
+            var body = rest
+            var expect: Condition?
+            var timeout: Int?
+            if let (lhs, rhs) = splitOutsideQuotes(rest, separator: "->") {
+                body = lhs
+                var cond = rhs
+                let parts = splitAllOutsideQuotes(rhs, separator: " within ")
+                var limit = Tokenizer(parts[parts.count - 1])
+                if parts.count >= 2, var time = try? limit.tokens(), let ms = try milliseconds(&time, of: "within"), time.isEmpty {
+                    cond = parts.dropLast().joined(separator: " within ")
+                    timeout = Int(ms.rounded())
+                }
+                expect = try parseCondition(cond)
+            }
+            guard let (lhsRaw, rhsRaw) = splitOutsideQuotes(body, separator: "=") else {
+                throw LineError("frame needs 'canvas = w1@(x,y,w,h)' or 'canvas = r#'")
+            }
+            let lhs = lhsRaw.trimmingCharacters(in: .whitespaces).lowercased()
+            guard lhs == "canvas" else {
+                throw LineError("frame only binds 'canvas' (got '\(lhsRaw.trimmingCharacters(in: .whitespaces))')")
+            }
+            let rhs = rhsRaw.trimmingCharacters(in: .whitespaces)
+            if rhs.range(of: #"^[rR]\d+$"#, options: .regularExpression) != nil {
+                return Step(id: id, action: .frame, target: Target(canvasTarget: .region(id: rhs.lowercased(), useSeed: false)),
+                            expect: expect, timeoutMs: timeout)
+            }
+            if let at = rhs.range(of: "@(", options: .backwards), rhs.hasSuffix(")") {
+                let winPart = String(rhs[..<at.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let rectPart = String(rhs[at.upperBound..<rhs.index(before: rhs.endIndex)])
+                let nums = rectPart.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+                guard nums.count == 4, nums.allSatisfy(\.isFinite),
+                      nums[0] >= 0, nums[0] <= 1, nums[1] >= 0, nums[1] <= 1,
+                      nums[2] > 0, nums[3] > 0, nums[0] + nums[2] <= 1.0001, nums[1] + nums[3] <= 1.0001 else {
+                    throw LineError("frame canvas rect must be @(x,y,w,h) with normalized 0..1 values, got '\(rhs)'")
+                }
+                var winTarget: Target?
+                if !winPart.isEmpty {
+                    var tok = Tokenizer(winPart)
+                    var toks = try tok.tokens()
+                    winTarget = try target(&toks, required: true)
+                    if let extra = toks.first { throw LineError("unexpected \(extra) in frame canvas target") }
+                }
+                let rectStr = nums.map(number).joined(separator: ",")
+                return Step(id: id, action: .frame, target: winTarget, expect: expect, timeoutMs: timeout, options: ["rect": rectStr])
+            }
+            if rhs.hasPrefix("("), rhs.hasSuffix(")") {
+                let rectPart = String(rhs.dropFirst().dropLast())
+                let nums = rectPart.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+                guard nums.count == 4, nums.allSatisfy(\.isFinite),
+                      nums[0] >= 0, nums[0] <= 1, nums[1] >= 0, nums[1] <= 1,
+                      nums[2] > 0, nums[3] > 0, nums[0] + nums[2] <= 1.0001, nums[1] + nums[3] <= 1.0001 else {
+                    throw LineError("frame canvas rect must be (x,y,w,h) with normalized 0..1 values, got '\(rhs)'")
+                }
+                let rectStr = nums.map(number).joined(separator: ",")
+                return Step(id: id, action: .frame, target: nil, expect: expect, timeoutMs: timeout, options: ["rect": rectStr])
+            }
+            throw LineError("frame canvas expects w1@(x,y,w,h) or r#, got '\(rhs)'")
+        }
+
+        var body = rest
         var expect: Condition?
         var timeout: Int?
-        if let (lhs, rhs) = splitOutsideQuotes(line, separator: "->") {
+        if let (lhs, rhs) = splitOutsideQuotes(rest, separator: "->") {
             body = lhs
             var cond = rhs
             // `within 2500ms`, `within 2500 ms`, `within 2s`: the last one, when a time follows it.
@@ -236,13 +611,6 @@ public enum PlanDSL {
         }
         var tokenizer = Tokenizer(body)
         var tokens = try tokenizer.tokens()
-        // "1." and "1)" number a step as "1" does.
-        guard tokens.count >= 2, case .word(let idText) = tokens.removeFirst(),
-              let id = Int(idText.trimmingCharacters(in: CharacterSet(charactersIn: ".):"))) else { throw LineError("missing step number") }
-        guard case .word(let actWord) = tokens.removeFirst() else { throw LineError("missing action") }
-        guard let action = StepAction(rawValue: actWord.lowercased()) ?? alias(actWord.lowercased()) else {
-            throw LineError("unknown action '\(actWord)'")
-        }
         var step = Step(id: id, action: action, expect: expect, timeoutMs: timeout)
         switch action {
         case .press, .focus, .hover:
@@ -254,7 +622,7 @@ public enum PlanDSL {
             step.target = try target(&tokens, required: false)
             if let s = string(&tokens) {
                 step.text = s
-            } else if let label = step.target?.label {
+            } else if let label = step.target?.label, step.target?.fallbacks.isEmpty == true, step.target?.scope == nil {
                 // `type @AXTextArea"text"`: the text glued to a role reads as a label; it is the text.
                 step.text = label
                 step.target?.label = nil
@@ -277,13 +645,27 @@ public enum PlanDSL {
                 step.text = combo.text
             }
         case .menu:
-            guard let s = string(&tokens) else { throw LineError("menu needs a quoted path") }
-            step.menu = menuPath(s)
-            // The observation lists commands with their shortcut ("Neu … (cmd+n)"); a planner copies it into the path.
-            if let last = step.menu?.last, let r = last.range(of: #"\s*\((cmd|command|ctrl|control|alt|opt|option|shift|fn|⌘|⌃|⌥|⇧)\b[^)]*\)?\s*$"#,
-                                                               options: [.regularExpression, .caseInsensitive]), r.lowerBound > last.startIndex {
-                step.menu![step.menu!.count - 1] = String(last[..<r.lowerBound])
+            func normalizedMenu(_ s: String) -> [String] {
+                var items = menuPath(s)
+                // The observation lists commands with their shortcut ("Neu … (cmd+n)"); a planner copies it into the path.
+                if let last = items.last, let r = last.range(of: #"\s*\((cmd|command|ctrl|control|alt|opt|option|shift|fn|⌘|⌃|⌥|⇧)\b[^)]*\)?\s*$"#,
+                                                             options: [.regularExpression, .caseInsensitive]), r.lowerBound > last.startIndex {
+                    items[items.count - 1] = String(last[..<r.lowerBound])
+                }
+                return items
             }
+            guard let s = string(&tokens) else { throw LineError("menu needs a quoted path") }
+            step.menu = normalizedMenu(s)
+            var fallbacks: [[String]] = []
+            while case .pipe? = tokens.first {
+                tokens.removeFirst()
+                guard let alt = string(&tokens) else { throw LineError("menu fallback after '|' needs a quoted path") }
+                fallbacks.append(normalizedMenu(alt))
+                if fallbacks.count >= maxFallbackAlternatives {
+                    throw LineError("at most \(maxFallbackAlternatives) menu paths may be joined with '|'")
+                }
+            }
+            if !fallbacks.isEmpty { step.menuFallbacks = fallbacks }
         case .drag:
             step.target = try target(&tokens, required: true)
             step.to = try target(&tokens, required: true)
@@ -294,10 +676,32 @@ public enum PlanDSL {
             step.amountX = number(&tokens)
             if let issue = [step.amount, step.amountX].compactMap({ $0 }).lazy.compactMap(scrollIssue).first { throw LineError(issue) }
             step.modifiers = try modifiers(&tokens)
+        case .scrollTo:
+            step.target = try target(&tokens, required: true)
+            if case .word(let w)? = tokens.first, w.lowercased() == "in" {
+                tokens.removeFirst()
+                step.to = try target(&tokens, required: true)
+            }
+            if step.timeoutMs == nil, case .word(let w)? = tokens.first, w.lowercased() == "within" {
+                tokens.removeFirst()
+                guard let ms = try milliseconds(&tokens, of: "within") else { throw LineError("within needs a time such as 3s or 2500ms") }
+                step.timeoutMs = Int(ms.rounded())
+            }
         case .wait:
             step.amount = try milliseconds(&tokens, of: "wait") ?? 300
         case .launch:
             step.text = text(&tokens)
+        case .app:
+            guard let name = text(&tokens), !name.isEmpty else { throw LineError("app needs an app name") }
+            step.text = name
+        case .openFile:
+            guard let path = string(&tokens), !path.isEmpty else {
+                throw LineError("open needs a quoted absolute file path (e.g. open \"/path/to/file\")")
+            }
+            step.text = path
+            if !Program.hasPlaceholder(path), let issue = openFileIssue(step) {
+                throw LineError("open: \(issue)")
+            }
         case .activate:
             break
         case .escalate:
@@ -307,8 +711,20 @@ public enum PlanDSL {
             step.text = s
         case .draw:
             step.target = try target(&tokens, required: true)
-            guard let s = string(&tokens) else { throw LineError("draw needs quoted path data") }
-            step.text = s
+            if let s = string(&tokens) {
+                step.text = s
+            } else if case .word(let tok)? = tokens.first, tok.hasPrefix("$") {
+                guard StrokeBank.isStrokeToken(tok) else {
+                    throw LineError("invalid stroke bank reference '\(tok)' (use $refN:ink, $refN:ink[a..b], $refN:layer_k, or $refN:layer_k[a..b])")
+                }
+                guard !tok.hasSuffix(":seeds") else {
+                    throw LineError("'\(tok)' names fill seed points, not strokes (use $refN:ink or $refN:layer_k)")
+                }
+                tokens.removeFirst()
+                step.text = tok
+            } else {
+                throw LineError("draw needs quoted path data or a $ref stroke token")
+            }
             var options: [String: String] = [:]
             while let token = tokens.first {
                 if let held = try modifiers(&tokens) {
@@ -332,6 +748,8 @@ public enum PlanDSL {
             step.target = try target(&tokens, required: false)
             guard let s = string(&tokens) else { throw LineError("paste needs a quoted text") }
             step.text = s
+        case .read, .conditional, .frame:
+            break
         }
         // Whatever is left is something the step would not do: a third drag point, a modifier without `with`.
         if let extra = tokens.first { throw LineError("unexpected \(extra) after the arguments of \(action.rawValue)") }
@@ -349,11 +767,12 @@ public enum PlanDSL {
         case "select_menu", "menu_select": return .menu
         case "move": return .hover
         case "sleep", "pause": return .wait
-        case "open": return .launch
+        case "open_file", "openfile": return .openFile
         case "procedure", "run_procedure", "skill": return .call
         case "stroke", "sketch": return .draw
         case "key_down", "hold": return .keydown
         case "key_up", "release": return .keyup
+        case "reveal": return .scrollTo
         default: return nil
         }
     }
@@ -454,7 +873,15 @@ public enum PlanDSL {
     /// What is wrong with the amounts and points of a step, wherever it comes from (a stored procedure is not parsed).
     static func boundIssue(_ step: Step) -> String? {
         if step.action == .scroll, let issue = [step.amount, step.amountX].compactMap({ $0 }).lazy.compactMap(scrollIssue).first { return issue }
-        return [step.target?.point, step.to?.point].compactMap { $0 }.lazy.compactMap(pointIssue).first.map { "\(step.action.rawValue): \($0)" }
+        func points(_ t: Target?) -> [ScreenPoint] {
+            guard let t else { return [] }
+            var out = t.point.map { [$0] } ?? []
+            if case .inside(let inner)? = t.scope { out += points(inner) }
+            if case .spatial(_, let inner)? = t.scope { out += points(inner) }
+            for fb in t.fallbacks { out += points(fb) }
+            return out
+        }
+        return (points(step.target) + points(step.to)).lazy.compactMap(pointIssue).first.map { "\(step.action.rawValue): \($0)" }
     }
 
     /// A time in milliseconds: `500`, `500ms`, `500 ms`, `2s` or `2 s`. Nil when no number comes next. A time that
@@ -504,6 +931,7 @@ public enum PlanDSL {
             return (String(words[1]), false)
         }
         let statements = statements(text)
+        if containsExpansionDirective(statements.map(\.text)) { return text }
         let steps = statements.map { step($0.text) }
         guard steps.contains(where: { $0?.bare == true }) else { return text }
         var n = 0
@@ -590,7 +1018,7 @@ public enum PlanDSL {
         return out
     }
 
-    static let statement = try! NSRegularExpression(pattern: #"^\s*(\d+\s|on\s|done:|next:|template:|param\s)"#, options: [.caseInsensitive])
+    static let statement = try! NSRegularExpression(pattern: #"^\s*(\d+\s|on\s|done:|next:|template:|param\s|repeat\s|foreach\s|(?:export\s+)?def\s|use\s|end(?:\s|$))"#, options: [.caseInsensitive])
 
     static func startsStatement(_ line: String) -> Bool {
         statement.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
@@ -629,14 +1057,45 @@ public enum PlanDSL {
     // MARK: Expectations
 
     public static func parseCondition(_ raw: String) throws -> Condition? {
-        let parts = splitAllOutsideQuotes(raw, separator: " and ")
-        let conds = try parts.compactMap { try parseSingleCondition($0) }
-        if conds.isEmpty { return nil }
-        return conds.count == 1 ? conds[0] : .all(conds)
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return nil }
+        let orParts = splitAllOutsideQuotes(trimmed, separator: " or ")
+        guard orParts.count <= maxOrBranches else { throw LineError("at most \(maxOrBranches) conditions may be joined with 'or'") }
+        var branches: [Condition] = []
+        for orPart in orParts {
+            let andParts = splitAllOutsideQuotes(orPart, separator: " and ")
+            guard andParts.count <= maxAndConjuncts else { throw LineError("at most \(maxAndConjuncts) conditions may be joined with 'and'") }
+            var conjuncts: [Condition] = []
+            for part in andParts {
+                if let c = try parseSingleCondition(part) {
+                    conjuncts.append(c)
+                } else if orParts.count > 1 || andParts.count > 1 {
+                    throw LineError("empty condition in '\(trimmed)'")
+                }
+            }
+            if !conjuncts.isEmpty {
+                branches.append(conjuncts.count == 1 ? conjuncts[0] : .all(conjuncts))
+            }
+        }
+        if branches.isEmpty { return nil }
+        return branches.count == 1 ? branches[0] : .any(branches)
     }
 
     static func parseSingleCondition(_ raw: String) throws -> Condition? {
-        var tokenizer = Tokenizer(raw)
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("!") {
+            let innerRaw = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+            guard !innerRaw.isEmpty else { throw LineError("'!' needs a condition after it") }
+            guard !innerRaw.hasPrefix("!") else { throw LineError("double negation '!!' is not allowed") }
+            guard let inner = try parseSingleCondition(innerRaw) else { throw LineError("'!' cannot negate 'none'") }
+            switch inner {
+            case .check: throw LineError("'!' cannot negate 'check'")
+            case .regionChanged: throw LineError("'!' cannot negate 'changed'")
+            default: return .not(inner)
+            }
+        }
+        var tokenizer = Tokenizer(trimmed)
         var tokens = try tokenizer.tokens()
         guard let first = tokens.first else { return nil }
         guard case .word(let w0) = first else { throw LineError("expected an expectation, got \(first)") }
@@ -718,11 +1177,48 @@ public enum PlanDSL {
         case "color", "colour":
             var t = try target(&tokens, required: true)!
             var glued: String?
-            if tokens.isEmpty, let label = t.label, t.role != nil, ColourSample.parse(label) != nil || label.hasPrefix("{") { glued = label; t.label = nil }
+            if tokens.isEmpty, let label = t.label, t.role != nil, t.fallbacks.isEmpty, t.scope == nil,
+               ColourSample.parse(label) != nil || label.hasPrefix("{") { glued = label; t.label = nil }
             guard let hex = glued ?? string(&tokens) ?? word(&tokens), ColourSample.parse(hex) != nil || hex.contains("{") else {
                 throw LineError("color needs \"#RRGGBB\"")
             }
-            condition = .colorIs(t, hex)
+            var tol: Double?
+            if case .word(let w)? = tokens.first, w.lowercased().hasPrefix("tol=") {
+                tokens.removeFirst()
+                let rawTol = String(w.dropFirst(4))
+                guard let d = Double(rawTol), d.isFinite, d >= 0, d <= 200 else {
+                    throw LineError("color tol= needs a finite ΔE2000 number in 0..200, got '\(rawTol)'")
+                }
+                tol = d
+            }
+            condition = .colorIs(t, ColourSample.formatSpec(hex: hex, deltaE: tol))
+        case "region_color", "region_colour":
+            var t = try target(&tokens, required: true)!
+            var glued: String?
+            if tokens.isEmpty, let label = t.label, t.role != nil, t.fallbacks.isEmpty, t.scope == nil,
+               ColourSample.parse(label) != nil || label.hasPrefix("{") { glued = label; t.label = nil }
+            guard let hex = glued ?? string(&tokens) ?? word(&tokens), ColourSample.parse(hex) != nil || hex.contains("{") else {
+                throw LineError("region_color needs \"#RRGGBB\"")
+            }
+            var tol: Double?
+            if case .word(let w)? = tokens.first, w.lowercased().hasPrefix("tol=") {
+                tokens.removeFirst()
+                let rawTol = String(w.dropFirst(4))
+                guard let d = Double(rawTol), d.isFinite, d >= 0, d <= 200 else {
+                    throw LineError("region_color tol= needs a finite ΔE2000 number in 0..200, got '\(rawTol)'")
+                }
+                tol = d
+            }
+            condition = .regionColor(t, ColourSample.formatSpec(hex: hex, deltaE: tol))
+        case "ocr_contains":
+            var t = try target(&tokens, required: false)
+            var quoted = string(&tokens)
+            if quoted == nil, let label = t?.label, t?.role != nil, t?.fallbacks.isEmpty == true, t?.scope == nil {
+                quoted = label
+                t?.label = nil
+            }
+            guard let text = quoted, !text.isEmpty else { throw LineError("ocr_contains needs a quoted text") }
+            condition = .ocrContains(t, text)
         case "check":
             let question = text(&tokens)
             condition = question.flatMap { q in
@@ -766,25 +1262,36 @@ public enum PlanDSL {
     }
 
     static func target(_ tokens: inout [Token], required: Bool) throws -> Target? {
+        guard var primary = try singleTarget(&tokens, required: required, allowScope: true, allowWindow: true) else { return nil }
+        var fallbacks: [Target] = []
+        while case .pipe? = tokens.first {
+            tokens.removeFirst()
+            guard let alt = try singleTarget(&tokens, required: true, allowScope: true, allowWindow: true) else {
+                throw LineError("missing target after '|'")
+            }
+            fallbacks.append(alt)
+            if fallbacks.count >= maxFallbackAlternatives {
+                throw LineError("at most \(maxFallbackAlternatives) fallback targets may be joined with '|'")
+            }
+        }
+        primary.fallbacks = fallbacks
+        return primary
+    }
+
+    static func singleTarget(_ tokens: inout [Token], required: Bool, allowScope: Bool, allowWindow: Bool) throws -> Target? {
         guard let t = tokens.first else {
             if required { throw LineError("missing target") }
             return nil
         }
+        var result: Target?
         switch t {
-        case .target(var target):
+        case .target(let parsed):
             tokens.removeFirst()
-            // `@AXButton"OK" in "Dialog"`: the window the element must be in.
-            if case .word(let w)? = tokens.first, w.lowercased() == "in", tokens.count >= 2, case .string(let win) = tokens[1] {
-                tokens.removeFirst(2)
-                target.window = win
-            }
-            return target
-        case .word(let w) where w.range(of: #"^[ew]\d+$"#, options: .regularExpression) != nil:
-            // An element ref, or a window ref: the window itself.
+            result = parsed
+        case .word(let w) where w.lowercased() == "canvas":
             tokens.removeFirst()
-            return Target(ref: w)
-        case .word(let w) where w.range(of: #"^[ew]\d+@\("#, options: .regularExpression) != nil:
-            // `e42@(0.3,0.4)`: a point inside element (or window) e42; `(0.3, 0.4)` may be split at the space.
+            result = Target(canvasTarget: .frame)
+        case .word(let w) where w.lowercased().hasPrefix("canvas@("):
             var text = w
             var used = 1
             while !text.hasSuffix(")"), used < tokens.count, case .word(let more) = tokens[used] { text += more; used += 1 }
@@ -792,7 +1299,38 @@ public enum PlanDSL {
                 throw LineError("bad relative point in \(w)")
             }
             tokens.removeFirst(used)
-            return Target(ref: String(text[..<at.lowerBound]), relative: rel)
+            result = Target(relative: rel, canvasTarget: .frame)
+        case .word(let w) where w.range(of: #"^[rR]\d+@seed$"#, options: .regularExpression) != nil:
+            tokens.removeFirst()
+            let rid = String(w.prefix(while: { $0 != "@" })).lowercased()
+            result = Target(canvasTarget: .region(id: rid, useSeed: true))
+        case .word(let w) where w.range(of: #"^[rR]\d+$"#, options: .regularExpression) != nil:
+            tokens.removeFirst()
+            result = Target(canvasTarget: .region(id: w.lowercased(), useSeed: false))
+        case .word(let w) where w.range(of: #"^[rR]\d+@\("#, options: .regularExpression) != nil:
+            var text = w
+            var used = 1
+            while !text.hasSuffix(")"), used < tokens.count, case .word(let more) = tokens[used] { text += more; used += 1 }
+            guard let at = text.range(of: "@("), let rel = relativePoint(String(text[at.lowerBound...].dropFirst())) else {
+                throw LineError("bad relative point in \(w)")
+            }
+            tokens.removeFirst(used)
+            let rid = String(text[..<at.lowerBound]).lowercased()
+            result = Target(relative: rel, canvasTarget: .region(id: rid, useSeed: false))
+        case .word(let w) where w.range(of: #"^[ewm]\d+$"#, options: .regularExpression) != nil:
+            // An element ref, window ref, or visual mark ref (`m1`).
+            tokens.removeFirst()
+            result = Target(ref: w)
+        case .word(let w) where w.range(of: #"^[ewm]\d+@\("#, options: .regularExpression) != nil:
+            // `e42@(0.3,0.4)`: a point inside element, window or mark ref; `(0.3, 0.4)` may be split at the space.
+            var text = w
+            var used = 1
+            while !text.hasSuffix(")"), used < tokens.count, case .word(let more) = tokens[used] { text += more; used += 1 }
+            guard let at = text.range(of: "@("), let rel = relativePoint(String(text[at.lowerBound...].dropFirst())) else {
+                throw LineError("bad relative point in \(w)")
+            }
+            tokens.removeFirst(used)
+            result = Target(ref: String(text[..<at.lowerBound]), relative: rel)
         case .word(var w) where w.hasPrefix("(") || w.lowercased().hasPrefix("point("):
             // `(10,20)`, `point(10,20)` and `(10, 20)` are the same point.
             var used = 1
@@ -803,13 +1341,99 @@ public enum PlanDSL {
                 let point = ScreenPoint(x: nums[0], y: nums[1])
                 if let issue = pointIssue(point) { throw LineError(issue) }
                 tokens.removeFirst(used)
-                return Target(point: point)
+                result = Target(point: point)
             }
         default:
             break
         }
-        if required { throw LineError("expected a target, got \(t)") }
-        return nil
+        guard var base = result else {
+            if required { throw LineError("expected a target, got \(t)") }
+            return nil
+        }
+        func consumeWindow() {
+            guard allowWindow, base.ref == nil, base.point == nil, base.window == nil else { return }
+            if case .word(let w)? = tokens.first, w.lowercased() == "in", tokens.count >= 2, case .string(let win) = tokens[1] {
+                tokens.removeFirst(2)
+                base.window = win
+            }
+        }
+        consumeWindow()
+        if allowScope, base.point == nil {
+            if case .bracket(let inner, let rel)? = tokens.first {
+                tokens.removeFirst()
+                base.scope = try parseCellScope(inner)
+                if let rel {
+                    guard base.relative == nil else { throw LineError("relative point is written twice") }
+                    base.relative = rel
+                }
+            } else if case .word(let w)? = tokens.first {
+                let lower = w.lowercased()
+                if lower == "inside" {
+                    tokens.removeFirst()
+                    guard let anchor = try singleTarget(&tokens, required: true, allowScope: false, allowWindow: false) else {
+                        throw LineError("inside needs a container target")
+                    }
+                    base.scope = .inside(anchor)
+                } else if let rel = SpatialRelation(rawValue: lower) {
+                    tokens.removeFirst()
+                    guard let anchor = try singleTarget(&tokens, required: true, allowScope: false, allowWindow: false) else {
+                        throw LineError("\(lower) needs an anchor target")
+                    }
+                    base.scope = .spatial(rel, anchor)
+                } else if w.hasPrefix("#"), w.count >= 2, let ord = Int(w.dropFirst()) {
+                    guard ord != 0 else { throw LineError("ordinal '#0' is invalid: use #1, #2, … or #-1 from the end") }
+                    tokens.removeFirst()
+                    base.scope = .ordinal(ord)
+                }
+            }
+        }
+        consumeWindow()
+        return base
+    }
+
+    /// Parses `[B2]` or `[row="Total", col="Q3"]` into `.cell(row:col:)`.
+    static func parseCellScope(_ raw: String) throws -> TargetScope {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { throw LineError("empty cell selector '[]'") }
+        // Spreadsheet shorthand like `[B2]` or `[AA12]`.
+        if !trimmed.contains("="), !trimmed.contains(",") {
+            let letters = String(trimmed.prefix { $0.isASCII && $0.isLetter })
+            let digits = String(trimmed.dropFirst(letters.count))
+            if !letters.isEmpty, !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }), (Int(digits) ?? 0) >= 1 {
+                return .cell(row: digits, col: letters.uppercased())
+            }
+            throw LineError("bad cell selector '[\(trimmed)]': use [B2] or [row=\"...\", col=\"...\"]")
+        }
+        var row: String?
+        var col: String?
+        for part in splitAllOutsideQuotes(trimmed, separator: ",") {
+            let item = part.trimmingCharacters(in: .whitespaces)
+            guard let (lhs, rhs) = splitOutsideQuotes(item, separator: "=") else {
+                throw LineError("bad cell selector '[\(trimmed)]': expected row=\"...\" or col=\"...\"")
+            }
+            let key = lhs.trimmingCharacters(in: .whitespaces).lowercased()
+            let valRaw = rhs.trimmingCharacters(in: .whitespaces)
+            let value: String
+            if valRaw.hasPrefix("\"") {
+                var tok = Tokenizer(valRaw)
+                value = tok.quoted()
+            } else {
+                value = valRaw
+            }
+            guard !value.isEmpty else { throw LineError("cell selector '\(key)' cannot be empty") }
+            switch key {
+            case "row":
+                guard row == nil else { throw LineError("cell selector specifies 'row' twice") }
+                row = value
+            case "col", "column":
+                guard col == nil else { throw LineError("cell selector specifies 'col' twice") }
+                col = value
+            default:
+                throw LineError("unknown cell selector key '\(key)': use row or col")
+            }
+        }
+        guard row != nil || col != nil else { throw LineError("cell selector needs row and/or col") }
+        return .cell(row: row, col: col)
     }
 
     /// `(0.3,0.4)` with both fractions within 0…1.
@@ -891,12 +1515,17 @@ public enum PlanDSL {
         case word(String)
         case string(String)
         case target(Target)
+        case pipe
+        case bracket(String, ScreenPoint?)
 
         var description: String {
             switch self {
             case .word(let w): return w
             case .string(let s): return "\"\(s)\""
             case .target(let t): return t.description
+            case .pipe: return "|"
+            case .bracket(let inner, let rel):
+                return "[\(inner)]" + (rel.map { "@(\(PlanDSL.number($0.x)),\(PlanDSL.number($0.y)))" } ?? "")
             }
         }
     }
@@ -928,6 +1557,11 @@ public enum PlanDSL {
                 let c = chars[i]
                 if c == "\"" {
                     out.append(.string(quoted()))
+                } else if c == "|" {
+                    i += 1
+                    out.append(.pipe)
+                } else if c == "[", canAttachBracket(to: out.last), hasClosingBracket(from: i) {
+                    out.append(try bracketToken())
                 } else if c == "@" {
                     i += 1
                     if prefix("mark\"") {
@@ -939,12 +1573,62 @@ public enum PlanDSL {
                     out.append(.target(try visualTarget()))
                 } else {
                     var w = ""
-                    while i < chars.count, !chars[i].isWhitespace, chars[i] != "\"" { w.append(chars[i]); i += 1 }
+                    while i < chars.count, !chars[i].isWhitespace, chars[i] != "\"", chars[i] != "|" {
+                        if chars[i] == "[", w.range(of: #"^[ewm]\d+$"#, options: .regularExpression) != nil, hasClosingBracket(from: i) {
+                            break
+                        }
+                        w.append(chars[i])
+                        i += 1
+                    }
                     if i < chars.count, chars[i] == "\"", w.hasSuffix("\\") { strayEscape = true }
                     out.append(.word(w))
                 }
             }
             return out
+        }
+
+        private func canAttachBracket(to previous: Token?) -> Bool {
+            switch previous {
+            case .target?: return true
+            case .word(let w)?: return w.range(of: #"^[ewm]\d+$"#, options: .regularExpression) != nil
+            default: return false
+            }
+        }
+
+        private func hasClosingBracket(from start: Int) -> Bool {
+            var j = start + 1
+            var inQuote = false
+            var escaped = false
+            while j < chars.count {
+                let ch = chars[j]
+                if inQuote {
+                    if escaped { escaped = false } else if ch == "\\" { escaped = true } else if ch == "\"" { inQuote = false }
+                } else {
+                    if ch == "\"" { inQuote = true } else if ch == "]" { return true }
+                }
+                j += 1
+            }
+            return false
+        }
+
+        private mutating func bracketToken() throws -> Token {
+            precondition(chars[i] == "[")
+            i += 1
+            var inner = ""
+            while i < chars.count, chars[i] != "]" {
+                if chars[i] == "\"" {
+                    let start = i
+                    _ = quoted()
+                    inner += String(chars[start..<i])
+                } else {
+                    inner.append(chars[i])
+                    i += 1
+                }
+            }
+            guard i < chars.count, chars[i] == "]" else { throw LineError("unterminated '[' in target cell selector") }
+            i += 1
+            let rel = try relativePoint()
+            return .bracket(inner, rel)
         }
 
         func prefix(_ p: String) -> Bool {
@@ -1000,7 +1684,15 @@ public enum PlanDSL {
         /// `@Role"label"#identifier`, `@"label"`, `@Role` — repairing a missing quote after a known role.
         mutating func roleTarget() throws -> Target {
             var raw = ""
-            while i < chars.count, !chars[i].isWhitespace, chars[i] != "\"", chars[i] != "#", !atRelativePoint { raw.append(chars[i]); i += 1 }
+            while i < chars.count, !chars[i].isWhitespace, chars[i] != "\"", chars[i] != "#", !atRelativePoint {
+                if chars[i] == "[", hasClosingBracket(from: i) { break }
+                if chars[i] == "|", raw.isEmpty
+                    || PlanDSL.knownRoles.contains(where: { $0.lowercased() == raw.lowercased() })
+                    || ObservationRenderer.axRolesByShort[raw.lowercased()] != nil
+                    || (i + 1 < chars.count && chars[i + 1] == "@") { break }
+                raw.append(chars[i])
+                i += 1
+            }
             var target = Target()
             var subrole: String?
             if let slash = raw.firstIndex(of: "/"), raw.first != "/" {
@@ -1009,9 +1701,11 @@ public enum PlanDSL {
             }
             let quote = i < chars.count && chars[i] == "\""
             if !raw.isEmpty {
-                // An exact role wins ("AXTable" is no "AXTab" with a glued label "le"); otherwise the longest role it starts with.
+                // An exact role wins ("AXTable" is no "AXTab" with a glued label "le"); otherwise short role alias, then longest known prefix.
                 if let exact = PlanDSL.knownRoles.first(where: { $0.lowercased() == raw.lowercased() }) {
                     target.role = exact
+                } else if let mapped = ObservationRenderer.axRolesByShort[raw.lowercased()] {
+                    target.role = mapped
                 } else if let known = PlanDSL.knownRoles.filter({ raw.lowercased().hasPrefix($0.lowercased()) }).max(by: { $0.count < $1.count }),
                           gluesLabel(String(raw.dropFirst(known.count)), quote: quote) {
                     target.role = known
@@ -1034,7 +1728,11 @@ public enum PlanDSL {
             if i < chars.count, chars[i] == "#" {
                 i += 1
                 var id = ""
-                while i < chars.count, !chars[i].isWhitespace, chars[i] != "\"", !atRelativePoint { id.append(chars[i]); i += 1 }
+                while i < chars.count, !chars[i].isWhitespace, chars[i] != "\"", chars[i] != "|", !atRelativePoint {
+                    if chars[i] == "[", hasClosingBracket(from: i) { break }
+                    id.append(chars[i])
+                    i += 1
+                }
                 target.identifier = id
             }
             target.relative = try relativePoint()
@@ -1063,6 +1761,10 @@ public enum PlanDSL {
     }
 
     // MARK: Serialization
+
+    public static func format(_ p: Program) -> String { serialize(p) }
+
+    public static func format(_ s: Step) -> String { serialize(s) }
 
     public static func serialize(_ p: Program) -> String {
         var lines: [String] = []
@@ -1104,15 +1806,23 @@ public enum PlanDSL {
         switch s.action {
         case .menu:
             // One item whose title holds " > " is written behind a divider, or it would read back as a path.
-            let items = s.menu ?? []
-            parts.append(quote((items.count == 1 && items[0].contains(" > ") ? "› " : "") + items.joined(separator: " › ")))
+            func formatMenu(_ items: [String]) -> String {
+                quote((items.count == 1 && items[0].contains(" > ") ? "› " : "") + items.joined(separator: " › "))
+            }
+            let primary = formatMenu(s.menu ?? [])
+            if let fallbacks = s.menuFallbacks, !fallbacks.isEmpty {
+                parts.append(([primary] + fallbacks.map(formatMenu)).joined(separator: " | "))
+            } else {
+                parts.append(primary)
+            }
         case .key, .keydown, .keyup: parts.append(s.text ?? "")
         case .type, .set, .select, .paste:
             if let t = s.target { parts.append(t.description) }
             parts.append(quote(s.text ?? ""))
         case .draw:
             if let t = s.target { parts.append(t.description) }
-            parts.append(quote(s.text ?? ""))
+            let rawText = s.text ?? ""
+            parts.append(StrokeBank.isStrokeToken(rawText) ? rawText : quote(rawText))
             for (key, value) in (s.options ?? [:]).sorted(by: { $0.key < $1.key }) {
                 let plain = !value.isEmpty && !value.contains { $0.isWhitespace || $0 == "\"" || $0 == "\\" }
                 parts.append(key + "=" + (plain ? value : quote(value)))
@@ -1128,13 +1838,38 @@ public enum PlanDSL {
             if let x = s.amountX { parts.append(number(x)) }
             takesModifiers = true
         case .wait: parts.append(number(s.amount ?? 300))
-        case .launch, .escalate, .call: parts.append(quote(s.text ?? ""))
+        case .launch, .escalate, .call, .openFile: parts.append(quote(s.text ?? ""))
         case .activate: break
         case .click, .dclick, .rclick:
             if let t = s.target { parts.append(t.description) }
             takesModifiers = true
         case .press, .focus, .hover:
             if let t = s.target { parts.append(t.description) }
+        case .scrollTo:
+            if let t = s.target { parts.append(t.description) }
+            if let c = s.to { parts.append("in " + c.description) }
+        case .app:
+            parts.append(quote(s.text ?? ""))
+        case .read:
+            if s.options?["kind"] == "color" { parts.append("color") }
+            if let t = s.target { parts.append(t.description) }
+            parts.append("-> {\(s.text ?? "")}")
+        case .frame:
+            parts.append("canvas =")
+            if let t = s.target {
+                if let rect = s.options?["rect"] {
+                    parts.append("\(t.description)@(\(rect))")
+                } else {
+                    parts.append(t.description)
+                }
+            } else if let rect = s.options?["rect"] {
+                parts.append("(\(rect))")
+            }
+        case .conditional:
+            if let g = s.guardCondition { parts.append("\(g) :") }
+            if let body = s.branchSteps, !body.isEmpty {
+                parts.append(body.map { String(serialize($0).drop(while: { $0 != " " }).dropFirst()) }.joined(separator: " ; "))
+            }
         }
         if takesModifiers, let held = s.modifiers, !held.isEmpty {
             parts.append("with " + held.compactMap { modifierSpelling[$0] }.joined(separator: "+"))
@@ -1143,5 +1878,699 @@ public enum PlanDSL {
         if let e = s.expect { line += " -> \(e)" }
         if let t = s.timeoutMs { line += " within \(t)ms" }
         return line
+    }
+
+    // MARK: PlanDSL 3.0 Compile-Time Expansion
+
+    static func isDirectiveLine(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces).lowercased()
+        if t.hasPrefix("export ") {
+            let afterExport = t.dropFirst(7).trimmingCharacters(in: .whitespaces)
+            if afterExport.hasPrefix("def ") { return true }
+        }
+        return t.hasPrefix("repeat ") || t.hasPrefix("foreach ") || t.hasPrefix("def ")
+            || t.hasPrefix("use ") || t == "end" || t.hasPrefix("end ") || t.hasPrefix("end#")
+    }
+
+    static func containsExpansionDirective(_ lines: [String]) -> Bool {
+        for raw in lines {
+            let line = withoutComment(raw.trimmingCharacters(in: .whitespaces))
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
+            let stripped = stripLeadingStepNumber(line)
+            if isDirectiveLine(stripped) { return true }
+        }
+        return false
+    }
+
+    private static func stripLeadingStepNumber(_ line: String) -> String {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        let parts = t.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard parts.count == 2,
+              Int(parts[0].trimmingCharacters(in: CharacterSet(charactersIn: ".):"))) != nil else { return t }
+        return String(parts[1]).trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func isDeclarationLine(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        return lower.hasPrefix("template:") || lower.hasPrefix("param ")
+            || lower.hasPrefix("done:") || lower.hasPrefix("next:") || lower.hasPrefix("on ")
+    }
+
+    private static func collectReadVars(_ lines: [String]) -> Set<String> {
+        let re = try! NSRegularExpression(pattern: #"(?:^|\s|;\s*)read\s+.+?->\s*\{([A-Za-z_][A-Za-z0-9_]*)\}"#, options: [.caseInsensitive])
+        var vars = Set<String>()
+        for raw in lines {
+            let ns = raw as NSString
+            for m in re.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
+                vars.insert(ns.substring(with: m.range(at: 1)))
+            }
+        }
+        return vars
+    }
+
+    private static func checkNotTainted(_ raw: String, tainted: Set<String>, context: String) throws {
+        guard !tainted.isEmpty else { return }
+        let ns = raw as NSString
+        for m in Program.placeholder.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
+            let inside = ns.substring(with: m.range(at: 1))
+            if inside.hasPrefix("=") {
+                let expr = String(inside.dropFirst())
+                for v in tainted {
+                    let pat = "(?<![A-Za-z0-9_])" + NSRegularExpression.escapedPattern(for: v) + "(?![A-Za-z0-9_])"
+                    if expr.range(of: pat, options: .regularExpression) != nil {
+                        throw ParseError(issues: ["tainted variable '{\(v)}' from read cannot be used in \(context)"])
+                    }
+                }
+            } else {
+                let base = inside.hasSuffix(":number") ? String(inside.dropLast(7))
+                    : inside.hasSuffix(":name") ? String(inside.dropLast(5)) : inside
+                if tainted.contains(base) {
+                    throw ParseError(issues: ["tainted variable '{\(base)}' from read cannot be used in \(context)"])
+                }
+            }
+        }
+    }
+
+    private static func splitInlineBody(_ bodyRaw: String) -> [String] {
+        let trimmed = bodyRaw.trimmingCharacters(in: .whitespaces)
+        if trimmed.lowercased().hasPrefix("if ") { return [trimmed] }
+        return splitAllOutsideQuotes(trimmed, separator: " ; ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    private enum ExpansionNode {
+        case line(String)
+        case repeatBlock(header: String, body: [ExpansionNode])
+        case foreachBlock(header: String, body: [ExpansionNode])
+        case useCall(String)
+    }
+
+    private struct MacroDef {
+        var name: String
+        var params: [String]
+        var body: [ExpansionNode]
+        var isExported: Bool = false
+        var rawBodyLines: [String] = []
+    }
+
+    private static func inferMacroParamTypes(_ params: [String]) -> [String: String] {
+        var types: [String: String] = [:]
+        for p in params {
+            let low = p.lowercased()
+            if low.contains("hex") || low.contains("color") || low.contains("colour") {
+                types[p] = "hex"
+            } else if low.contains("path") || low.contains("file") || low.contains("dir") {
+                types[p] = "path"
+            } else if low == "n" || low == "x" || low == "y" || low == "w" || low == "h"
+                || low.contains("px") || low.contains("size") || low.contains("count")
+                || low.contains("width") || low.contains("height") || low.contains("num") {
+                types[p] = "number"
+            } else {
+                types[p] = "string"
+            }
+        }
+        return types
+    }
+
+    private static let identRegex = try! NSRegularExpression(pattern: #"^[A-Za-z_][A-Za-z0-9_]*$"#)
+
+    private static func isValidIdent(_ s: String) -> Bool {
+        let ns = s as NSString
+        return identRegex.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    /// Deterministically expands `repeat`, `foreach`, and `[export] def`/`use` into flat numbered steps before admission & `SafetyGate`.
+    static func expandStatements(_ rawLines: [String], inputs: [String: String]) throws -> (lines: [String], sealedData: [String: String], exportedMacros: [ExportedMacro]) {
+        let taintedVars = collectReadVars(rawLines)
+        // Pre-scan all top-level param declarations and merge caller inputs (inputs win).
+        var baseBindings: [String: String] = [:]
+        var cleanedLines: [String] = []
+        for raw in rawLines {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("//") { continue }
+            let line = withoutComment(trimmed)
+            if line.isEmpty { continue }
+            let lower = line.lowercased()
+            if lower.hasPrefix("param ") {
+                let body = line.dropFirst(6)
+                if let eq = body.firstIndex(of: "=") {
+                    let name = body[..<eq].trimmingCharacters(in: .whitespaces)
+                    var value = body[body.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                    if value.hasPrefix("\"") {
+                        var t = Tokenizer(value)
+                        value = t.quoted()
+                    } else {
+                        value = unescaped(value)
+                    }
+                    baseBindings[name] = value
+                }
+            }
+            cleanedLines.append(line)
+        }
+        for (k, v) in inputs { baseBindings[k] = v }
+
+        // Parse block structure and collect macro definitions.
+        var macros: [String: MacroDef] = [:]
+        var macroOrder: [String] = []
+
+        func parseNodes(_ lines: [String], from start: Int, stopAtEnd: Bool, allowDef: Bool) throws -> ([ExpansionNode], Int) {
+            var nodes: [ExpansionNode] = []
+            var idx = start
+            while idx < lines.count {
+                let raw = lines[idx]
+                let stripped = isDeclarationLine(raw) ? raw : stripLeadingStepNumber(raw)
+                let lower = stripped.lowercased()
+                if lower == "end" || lower.hasPrefix("end ") {
+                    guard stopAtEnd else { throw ParseError(issues: ["unexpected 'end' without matching repeat/foreach/def"]) }
+                    return (nodes, idx + 1)
+                }
+                func splitHeader(_ rest: String) -> (String, String)? {
+                    splitOutsideQuotes(rest, separator: " : ") ?? splitOutsideQuotes(rest, separator: ": ")
+                }
+                func stripTrailingColon(_ s: String) -> String {
+                    let t = s.trimmingCharacters(in: .whitespaces)
+                    return t.hasSuffix(":") ? String(t.dropLast()).trimmingCharacters(in: .whitespaces) : t
+                }
+                let defHead: (isExported: Bool, rest: String)? = {
+                    if lower.hasPrefix("def ") {
+                        return (false, String(stripped.dropFirst(4)).trimmingCharacters(in: .whitespaces))
+                    }
+                    if lower.hasPrefix("export ") {
+                        let afterExport = stripped.dropFirst(7).trimmingCharacters(in: .whitespaces)
+                        if afterExport.lowercased().hasPrefix("def ") {
+                            return (true, String(afterExport.dropFirst(4)).trimmingCharacters(in: .whitespaces))
+                        }
+                    }
+                    return nil
+                }()
+                if let defHead {
+                    guard allowDef else { throw ParseError(issues: ["'def' macro must be declared at top level: \(stripped)"]) }
+                    let rest = defHead.rest
+                    if let (sig, bodyRaw) = splitHeader(rest) {
+                        let (name, params) = try parseMacroSignature(sig)
+                        guard macros[name] == nil else { throw ParseError(issues: ["macro '\(name)' is defined twice"]) }
+                        let inlineLines = splitInlineBody(bodyRaw)
+                        guard !inlineLines.isEmpty else { throw ParseError(issues: ["macro '\(name)' has an empty body"]) }
+                        let (bodyNodes, _) = try parseNodes(inlineLines, from: 0, stopAtEnd: false, allowDef: false)
+                        macros[name] = MacroDef(name: name, params: params, body: bodyNodes,
+                                                isExported: defHead.isExported, rawBodyLines: inlineLines)
+                        macroOrder.append(name)
+                        idx += 1
+                    } else {
+                        let (name, params) = try parseMacroSignature(stripTrailingColon(rest))
+                        guard macros[name] == nil else { throw ParseError(issues: ["macro '\(name)' is defined twice"]) }
+                        let (bodyNodes, nextIdx) = try parseNodes(lines, from: idx + 1, stopAtEnd: true, allowDef: false)
+                        guard !bodyNodes.isEmpty else { throw ParseError(issues: ["macro '\(name)' has an empty body"]) }
+                        let rawBody = lines[(idx + 1)..<max(idx + 1, nextIdx - 1)].map { stripLeadingStepNumber($0) }
+                        macros[name] = MacroDef(name: name, params: params, body: bodyNodes,
+                                                isExported: defHead.isExported, rawBodyLines: rawBody)
+                        macroOrder.append(name)
+                        idx = nextIdx
+                    }
+                    continue
+                }
+                if lower.hasPrefix("repeat ") {
+                    let rest = String(stripped.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                    if let (header, bodyRaw) = splitHeader(rest) {
+                        let inlineLines = splitInlineBody(bodyRaw)
+                        guard !inlineLines.isEmpty else { throw ParseError(issues: ["repeat has an empty body: \(stripped)"]) }
+                        let (bodyNodes, _) = try parseNodes(inlineLines, from: 0, stopAtEnd: false, allowDef: false)
+                        nodes.append(.repeatBlock(header: header.trimmingCharacters(in: .whitespaces), body: bodyNodes))
+                        idx += 1
+                    } else {
+                        let (bodyNodes, nextIdx) = try parseNodes(lines, from: idx + 1, stopAtEnd: true, allowDef: false)
+                        guard !bodyNodes.isEmpty else { throw ParseError(issues: ["repeat block has an empty body: \(stripped)"]) }
+                        nodes.append(.repeatBlock(header: stripTrailingColon(rest), body: bodyNodes))
+                        idx = nextIdx
+                    }
+                    continue
+                }
+                if lower.hasPrefix("foreach ") {
+                    let rest = String(stripped.dropFirst(8)).trimmingCharacters(in: .whitespaces)
+                    if let (header, bodyRaw) = splitHeader(rest) {
+                        let inlineLines = splitInlineBody(bodyRaw)
+                        guard !inlineLines.isEmpty else { throw ParseError(issues: ["foreach has an empty body: \(stripped)"]) }
+                        let (bodyNodes, _) = try parseNodes(inlineLines, from: 0, stopAtEnd: false, allowDef: false)
+                        nodes.append(.foreachBlock(header: header.trimmingCharacters(in: .whitespaces), body: bodyNodes))
+                        idx += 1
+                    } else {
+                        let (bodyNodes, nextIdx) = try parseNodes(lines, from: idx + 1, stopAtEnd: true, allowDef: false)
+                        guard !bodyNodes.isEmpty else { throw ParseError(issues: ["foreach block has an empty body: \(stripped)"]) }
+                        nodes.append(.foreachBlock(header: stripTrailingColon(rest), body: bodyNodes))
+                        idx = nextIdx
+                    }
+                    continue
+                }
+                if lower.hasPrefix("use ") {
+                    nodes.append(.useCall(String(stripped.dropFirst(4)).trimmingCharacters(in: .whitespaces)))
+                    idx += 1
+                    continue
+                }
+                nodes.append(.line(stripped))
+                idx += 1
+            }
+            if stopAtEnd { throw ParseError(issues: ["unclosed repeat/foreach/def block: missing 'end'"]) }
+            return (nodes, idx)
+        }
+
+        let (topNodes, _) = try parseNodes(cleanedLines, from: 0, stopAtEnd: false, allowDef: true)
+
+        var output: [String] = []
+        var sealedData: [String: String] = [:]
+        var stepCounter = 0
+
+        func sealBraces(_ bindings: [String: String]) -> [String: String] {
+            var safe: [String: String] = [:]
+            safe.reserveCapacity(bindings.count)
+            for (k, v) in bindings {
+                if v.contains("{") || v.contains("}") {
+                    let token = "__rcu_d\(sealedData.count)"
+                    sealedData[token] = v
+                    safe[k] = "{\(token)}"
+                } else {
+                    safe[k] = v
+                }
+            }
+            return safe
+        }
+
+        func emitLine(_ raw: String, localBindings: [String: String]) throws {
+            let line = localBindings.isEmpty ? raw : substituteInLine(raw, bindings: sealBraces(localBindings))
+            if isDeclarationLine(line) {
+                output.append(line)
+                return
+            }
+            let stripped = stripLeadingStepNumber(line)
+            if startsBareStep(stripped) {
+                stepCounter += 1
+                guard stepCounter <= maxExpandedSteps else {
+                    throw ParseError(issues: ["program expands to more than \(maxExpandedSteps) steps (cap: \(maxExpandedSteps))"])
+                }
+                output.append("\(stepCounter) \(stripped)")
+            } else {
+                // Keep non-step lines (or unrecognized lines so normal parser reports clean errors if numbered).
+                output.append(line)
+            }
+        }
+
+        func expand(_ nodes: [ExpansionNode], localBindings: [String: String], activeMacros: Set<String>, depth: Int) throws {
+            let combined = baseBindings.merging(localBindings) { _, loc in loc }
+            for node in nodes {
+                switch node {
+                case .line(let raw):
+                    try emitLine(raw, localBindings: localBindings)
+                case .repeatBlock(let header, let body):
+                    try checkNotTainted(header, tainted: taintedVars, context: "repeat")
+                    let (varName, values) = try parseRepeatHeader(header, bindings: combined)
+                    for v in values {
+                        var nextLocal = localBindings
+                        nextLocal[varName] = String(v)
+                        try expand(body, localBindings: nextLocal, activeMacros: activeMacros, depth: depth)
+                    }
+                case .foreachBlock(let header, let body):
+                    try checkNotTainted(header, tainted: taintedVars, context: "foreach")
+                    let (cols, rows) = try parseForEachHeader(header, bindings: combined)
+                    for (rowIdx, row) in rows.enumerated() {
+                        var nextLocal = localBindings
+                        nextLocal["_i"] = String(rowIdx + 1)
+                        for (ci, val) in row.enumerated() { nextLocal["_\(ci)"] = val }
+                        for (ci, col) in cols.enumerated() { nextLocal[col] = row[ci] }
+                        try expand(body, localBindings: nextLocal, activeMacros: activeMacros, depth: depth)
+                    }
+                case .useCall(let callRaw):
+                    let resolvedCall = localBindings.isEmpty ? callRaw : substituteInLine(callRaw, bindings: localBindings)
+                    try checkNotTainted(resolvedCall, tainted: taintedVars, context: "macro call")
+                    let (name, args) = try parseMacroCall(resolvedCall)
+                    guard let def = macros[name] else {
+                        throw ParseError(issues: ["unknown macro '\(name)' in 'use \(resolvedCall)'"])
+                    }
+                    guard !activeMacros.contains(name) else {
+                        throw ParseError(issues: ["recursive macro '\(name)' is not allowed"])
+                    }
+                    guard depth < maxMacroDepth else {
+                        throw ParseError(issues: ["macro nesting exceeds maximum depth \(maxMacroDepth) at '\(name)'"])
+                    }
+                    guard args.count == def.params.count else {
+                        throw ParseError(issues: ["macro '\(name)' expects \(def.params.count) argument(s), got \(args.count)"])
+                    }
+                    var nextLocal = localBindings
+                    for (p, a) in zip(def.params, args) { nextLocal[p] = a }
+                    var nextActive = activeMacros
+                    nextActive.insert(name)
+                    try expand(def.body, localBindings: nextLocal, activeMacros: nextActive, depth: depth + 1)
+                }
+            }
+        }
+
+        try expand(topNodes, localBindings: [:], activeMacros: [], depth: 0)
+        let exportedMacros: [ExportedMacro] = macroOrder.compactMap { name in
+            guard let def = macros[name], def.isExported else { return nil }
+            return ExportedMacro(
+                name: def.name,
+                params: def.params,
+                paramTypes: inferMacroParamTypes(def.params),
+                bodyLines: def.rawBodyLines
+            )
+        }
+        return (output, sealedData, exportedMacros)
+    }
+
+    private static func parseMacroSignature(_ raw: String) throws -> (String, [String]) {
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        guard let open = s.firstIndex(of: "(") else {
+            guard isValidIdent(s) else { throw ParseError(issues: ["bad macro name '\(s)'"]) }
+            return (s, [])
+        }
+        guard s.hasSuffix(")") else { throw ParseError(issues: ["macro '\(s)' is missing closing ')'"]) }
+        let name = String(s[..<open]).trimmingCharacters(in: .whitespaces)
+        guard isValidIdent(name) else { throw ParseError(issues: ["bad macro name '\(name)'"]) }
+        let inside = String(s[s.index(after: open)..<s.index(before: s.endIndex)]).trimmingCharacters(in: .whitespaces)
+        if inside.isEmpty { return (name, []) }
+        let params = inside.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        var seen = Set<String>()
+        for p in params {
+            guard isValidIdent(p) else { throw ParseError(issues: ["bad macro parameter '\(p)' in '\(name)'"]) }
+            guard seen.insert(p).inserted else { throw ParseError(issues: ["duplicate macro parameter '\(p)' in '\(name)'"]) }
+        }
+        return (name, params)
+    }
+
+    private static func parseMacroCall(_ raw: String) throws -> (String, [String]) {
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        guard let open = s.firstIndex(of: "(") else {
+            guard isValidIdent(s) else { throw ParseError(issues: ["bad macro call '\(s)'"]) }
+            return (s, [])
+        }
+        guard s.hasSuffix(")") else { throw ParseError(issues: ["macro call '\(s)' is missing closing ')'"]) }
+        let name = String(s[..<open]).trimmingCharacters(in: .whitespaces)
+        guard isValidIdent(name) else { throw ParseError(issues: ["bad macro name '\(name)'"]) }
+        let inside = String(s[s.index(after: open)..<s.index(before: s.endIndex)]).trimmingCharacters(in: .whitespaces)
+        if inside.isEmpty { return (name, []) }
+        let parts = splitAllOutsideQuotes(inside, separator: ",")
+        let args = parts.map { part -> String in
+            let t = part.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("\"") && t.hasSuffix("\"") && t.count >= 2 {
+                var tok = Tokenizer(t)
+                return tok.quoted()
+            }
+            return t
+        }
+        return (name, args)
+    }
+
+    private static func evalInt(_ raw: String, bindings: [String: String], label: String) throws -> Int {
+        let sub = Program.substitute(raw.trimmingCharacters(in: .whitespaces), [:], data: bindings)
+            .trimmingCharacters(in: .whitespaces)
+        if let n = Int(sub) { return n }
+        if let d = Double(sub), d.isFinite, d.rounded() == d, abs(d) < 1e9 { return Int(d) }
+        throw ParseError(issues: ["\(label) must be an integer, got '\(raw)'"])
+    }
+
+    private static func parseRepeatHeader(_ raw: String, bindings: [String: String]) throws -> (String, [Int]) {
+        var tokens = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokens.isEmpty else { throw ParseError(issues: ["repeat needs a count or range (e.g. repeat 5 or repeat 1..10)"]) }
+        var varName = "i"
+        // Optional trailing `as {var}`
+        if tokens.count >= 2 && tokens[tokens.count - 2].lowercased() == "as" {
+            let vRaw = tokens.removeLast()
+            tokens.removeLast()
+            if vRaw.hasPrefix("{") && vRaw.hasSuffix("}") {
+                varName = String(vRaw.dropFirst().dropLast())
+            } else if !vRaw.contains("{") && !vRaw.contains("}") {
+                varName = vRaw
+            } else {
+                throw ParseError(issues: ["repeat 'as' variable must be written as {var} or var, got '\(vRaw)'"])
+            }
+            guard isValidIdent(varName) else { throw ParseError(issues: ["bad repeat variable name '\(varName)'"]) }
+        }
+        // Optional `step S`
+        var explicitStep: Int?
+        if tokens.count >= 2 && tokens[tokens.count - 2].lowercased() == "step" {
+            let sRaw = tokens.removeLast()
+            tokens.removeLast()
+            explicitStep = try evalInt(sRaw, bindings: bindings, label: "repeat step")
+        }
+        guard tokens.count == 1 else { throw ParseError(issues: ["bad repeat header '\(raw)'"]) }
+        let spec = tokens[0]
+        if let dots = spec.range(of: "..") {
+            let a = try evalInt(String(spec[..<dots.lowerBound]), bindings: bindings, label: "repeat range start")
+            let b = try evalInt(String(spec[dots.upperBound...]), bindings: bindings, label: "repeat range end")
+            let step = explicitStep ?? (a <= b ? 1 : -1)
+            guard step != 0 else { throw ParseError(issues: ["repeat step cannot be 0"]) }
+            if (step > 0 && a > b) || (step < 0 && a < b) {
+                throw ParseError(issues: ["repeat range \(a)..\(b) does not match step \(step)"])
+            }
+            var out: [Int] = []
+            var cur = a
+            while (step > 0 ? cur <= b : cur >= b) {
+                out.append(cur)
+                if out.count > maxRepeatCount {
+                    throw ParseError(issues: ["repeat exceeds maximum count \(maxRepeatCount)"])
+                }
+                cur += step
+            }
+            return (varName, out)
+        } else {
+            guard explicitStep == nil else { throw ParseError(issues: ["repeat step requires a range A..B"]) }
+            let n = try evalInt(spec, bindings: bindings, label: "repeat count")
+            guard n >= 1 && n <= maxRepeatCount else {
+                throw ParseError(issues: ["repeat count must be 1..\(maxRepeatCount), got \(n)"])
+            }
+            return (varName, Array(1...n))
+        }
+    }
+
+    private static func parseForEachHeader(_ raw: String, bindings: [String: String]) throws -> ([String], [[String]]) {
+        guard let inRange = raw.range(of: " in ", options: [.caseInsensitive]) else {
+            throw ParseError(issues: ["foreach needs '{vars} in <source>', got '\(raw)'"])
+        }
+        let lhs = String(raw[..<inRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+        let rhs = String(raw[inRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        let rawCols: String
+        if lhs.hasPrefix("{") && lhs.hasSuffix("}") {
+            rawCols = String(lhs.dropFirst().dropLast())
+        } else if !lhs.contains("{") && !lhs.contains("}") {
+            rawCols = lhs
+        } else {
+            throw ParseError(issues: ["foreach variables must be {a, b} or a, b, got '\(lhs)'"])
+        }
+        let cols = rawCols.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard !cols.isEmpty else { throw ParseError(issues: ["foreach needs at least one variable"]) }
+        var seen = Set<String>()
+        for c in cols {
+            guard isValidIdent(c) else { throw ParseError(issues: ["bad foreach variable '\(c)'"]) }
+            guard seen.insert(c).inserted else { throw ParseError(issues: ["duplicate foreach variable '\(c)'"]) }
+        }
+        var rows: [[String]]
+        if rhs.hasPrefix("{") && rhs.hasSuffix("}") {
+            let key = String(rhs.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            guard let tableText = bindings[key] else {
+                throw ParseError(issues: ["foreach source '{\(key)}' not found in inputs or params"])
+            }
+            rows = parseTabularData(tableText)
+            if let first = rows.first,
+               first.count >= cols.count,
+               zip(first.prefix(cols.count), cols).allSatisfy({ $0.trimmingCharacters(in: .whitespaces).lowercased() == $1.lowercased() }) {
+                rows.removeFirst()
+            }
+        } else if rhs.hasPrefix("[") && rhs.hasSuffix("]") {
+            rows = try parseInlineList(String(rhs.dropFirst().dropLast()), colCount: cols.count)
+        } else if rhs.hasPrefix("$ref") && rhs.lowercased().hasSuffix(":seeds") {
+            guard let pts = StrokeBank.shared.seeds(for: rhs) else {
+                throw ParseError(issues: ["seed bank token '\(rhs)' not found (call decompose_image first)"])
+            }
+            func fmtCoord(_ v: Double) -> String { String(format: "%.3f", v) }
+            switch cols.count {
+            case 1:
+                rows = pts.map { ["canvas@(\(fmtCoord($0.x)),\(fmtCoord($0.y)))"] }
+            case 2:
+                rows = pts.map { [fmtCoord($0.x), fmtCoord($0.y)] }
+            default:
+                throw ParseError(issues: ["foreach over seed bank token '\(rhs)' takes 1 ({seed}) or 2 ({x, y}) variables, got \(cols.count)"])
+            }
+        } else {
+            throw ParseError(issues: ["foreach source must be {input_name}, inline [...], or $refN:layer_k:seeds, got '\(rhs)'"])
+        }
+        guard rows.count <= maxForEachRows else {
+            throw ParseError(issues: ["foreach exceeds maximum row count \(maxForEachRows) (got \(rows.count))"])
+        }
+        for (i, row) in rows.enumerated() where row.count < cols.count {
+            throw ParseError(issues: ["foreach row \(i + 1) has \(row.count) column(s), expected at least \(cols.count)"])
+        }
+        return (cols, rows)
+    }
+
+    private static func parseTabularData(_ raw: String) -> [[String]] {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        if normalized.contains("\t") {
+            return normalized.split(separator: "\n", omittingEmptySubsequences: true).map { line in
+                line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            }
+        }
+        // RFC-4180 CSV parser (handles quoted commas and "" escapes).
+        var rows: [[String]] = []
+        var row: [String] = []
+        var field = ""
+        var inQuote = false
+        let chars = Array(normalized)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if inQuote {
+                if ch == "\"" {
+                    if i + 1 < chars.count && chars[i + 1] == "\"" { field.append("\""); i += 2; continue }
+                    inQuote = false
+                } else {
+                    field.append(ch)
+                }
+            } else {
+                if ch == "\"" && field.isEmpty {
+                    inQuote = true
+                } else if ch == "," {
+                    row.append(field.trimmingCharacters(in: .whitespaces))
+                    field = ""
+                } else if ch == "\n" {
+                    row.append(field.trimmingCharacters(in: .whitespaces))
+                    if !(row.count == 1 && row[0].isEmpty) { rows.append(row) }
+                    row = []
+                    field = ""
+                } else {
+                    field.append(ch)
+                }
+            }
+            i += 1
+        }
+        if !field.isEmpty || !row.isEmpty {
+            row.append(field.trimmingCharacters(in: .whitespaces))
+            if !(row.count == 1 && row[0].isEmpty) { rows.append(row) }
+        }
+        return rows
+    }
+
+    private static func parseInlineList(_ inside: String, colCount: Int) throws -> [[String]] {
+        let trimmed = inside.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return [] }
+        // Split top-level items by comma outside quotes and parentheses.
+        var items: [String] = []
+        var cur = ""
+        var inQuote = false
+        var parenDepth = 0
+        let chars = Array(trimmed)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if inQuote {
+                cur.append(ch)
+                if ch == "\\" && i + 1 < chars.count { cur.append(chars[i + 1]); i += 2; continue }
+                if ch == "\"" { inQuote = false }
+            } else {
+                if ch == "\"" { inQuote = true; cur.append(ch) }
+                else if ch == "(" { parenDepth += 1; cur.append(ch) }
+                else if ch == ")" { parenDepth = max(0, parenDepth - 1); cur.append(ch) }
+                else if ch == "," && parenDepth == 0 {
+                    items.append(cur.trimmingCharacters(in: .whitespaces))
+                    cur = ""
+                } else {
+                    cur.append(ch)
+                }
+            }
+            i += 1
+        }
+        if !cur.trimmingCharacters(in: .whitespaces).isEmpty { items.append(cur.trimmingCharacters(in: .whitespaces)) }
+        func decodeAtom(_ s: String) -> String {
+            let t = s.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("\"") && t.hasSuffix("\"") && t.count >= 2 {
+                var tok = Tokenizer(t)
+                return tok.quoted()
+            }
+            return t
+        }
+        var rows: [[String]] = []
+        for item in items {
+            if item.hasPrefix("(") && item.hasSuffix(")") {
+                let inner = String(item.dropFirst().dropLast())
+                let cols = splitAllOutsideQuotes(inner, separator: ",").map(decodeAtom)
+                rows.append(cols)
+            } else {
+                guard colCount == 1 else {
+                    throw ParseError(issues: ["foreach with \(colCount) variables needs tuple items like [(a, b), ...], got '\(item)'"])
+                }
+                rows.append([decodeAtom(item)])
+            }
+        }
+        return rows
+    }
+
+    private static func escapeForQuotedDSL(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\t", with: "\\t")
+    }
+
+    /// Quote-aware single-pass substitution for compile-time expansion (`repeat`/`foreach`/`def`):
+    /// inside `"..."` substituted values are DSL-escaped; values containing `{` or `}` are sealed and never re-expanded;
+    /// numeric bindings also substitute into `{=expr}` arithmetic expressions.
+    private static func substituteInLine(_ line: String, bindings: [String: String]) -> String {
+        guard !bindings.isEmpty, line.contains("{") else { return line }
+        let numbers = bindings.filter { $0.value.range(of: #"^-?\d+(\.\d+)?$"#, options: .regularExpression) != nil }
+        let chars = Array(line)
+        var out = ""
+        var inQuote = false
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if inQuote && ch == "\\" && i + 1 < chars.count {
+                out.append(ch); out.append(chars[i + 1]); i += 2; continue
+            }
+            if ch == "\"" {
+                inQuote.toggle(); out.append(ch); i += 1; continue
+            }
+            if ch == "{" {
+                // Find matching closing brace (supports nested braces in `{={i}+1}`).
+                var depth = 1
+                var j = i + 1
+                while j < chars.count && depth > 0 {
+                    if chars[j] == "{" { depth += 1 }
+                    else if chars[j] == "}" { depth -= 1 }
+                    if depth > 0 { j += 1 }
+                }
+                if depth == 0 {
+                    let inside = String(chars[(i + 1)..<j])
+                    if inside.hasPrefix("=") {
+                        // Evaluate arithmetic expression using known numeric bindings; leave unresolved expressions intact.
+                        var expr = String(inside.dropFirst())
+                        // Replace any `{name}` inside `{=...}` if bound.
+                        let ns = expr as NSString
+                        var replaced = ""
+                        var at = 0
+                        for m in Program.placeholder.matches(in: expr, range: NSRange(location: 0, length: ns.length)) {
+                            let k = ns.substring(with: m.range(at: 1))
+                            guard let val = numbers[k] else { continue }
+                            replaced += ns.substring(with: NSRange(location: at, length: m.range.location - at)) + val
+                            at = m.range.location + m.range.length
+                        }
+                        expr = replaced + ns.substring(from: at)
+                        for (k, v) in numbers {
+                            expr = expr.replacingOccurrences(of: "\\b" + NSRegularExpression.escapedPattern(for: k) + "\\b", with: v, options: .regularExpression)
+                        }
+                        let evaluated = Arithmetic.substitute("{=\(expr)}")
+                        out += inQuote ? escapeForQuotedDSL(evaluated) : evaluated
+                        i = j + 1
+                        continue
+                    } else {
+                        let key = bindings[inside] != nil ? inside : (inside.hasSuffix(":name") ? String(inside.dropLast(5)) : inside)
+                        if var val = bindings[key] {
+                            if key != inside { val = (val as NSString).lastPathComponent }
+                            out += inQuote ? escapeForQuotedDSL(val) : val
+                            i = j + 1
+                            continue
+                        }
+                    }
+                }
+            }
+            out.append(ch)
+            i += 1
+        }
+        return out
     }
 }

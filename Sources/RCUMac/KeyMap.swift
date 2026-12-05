@@ -43,6 +43,11 @@ final class KeyMap: @unchecked Sendable {
     /// Keys a Command combo takes instead of the typing key, where the layout reads Command combos by another key.
     private var commandKeys: [Character: Stroke] = [:]
     private var layoutId: String = ""
+    private var dirty = true
+    private var observerInstalled = false
+    private var lastCheckedNs: UInt64 = 0
+    /// Fallback interval (500 ms) in case CF distributed notifications are not pumped on a headless main run loop.
+    private static let recheckIntervalNs: UInt64 = 500_000_000
     private let lock = NSLock()
     /// Text Input Sources abort the process when two threads call them at once; every call here holds this lock.
     private static let inputSources = NSLock()
@@ -129,16 +134,32 @@ final class KeyMap: @unchecked Sendable {
     }
 
     func refreshIfNeeded() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let (needsRefresh, shouldInstall) = lock.withLock { () -> (Bool, Bool) in
+            let install = !observerInstalled
+            if install { observerInstalled = true }
+            let fresh = !dirty && !layoutId.isEmpty && now >= lastCheckedNs && (now - lastCheckedNs) < Self.recheckIntervalNs
+            return (!fresh, install)
+        }
+        if shouldInstall {
+            AXEventCenter.shared.observeDistributed(name: kTISNotifySelectedKeyboardInputSourceChanged as String) { [weak self] in
+                self?.lock.withLock { self?.dirty = true }
+            }
+        }
+        guard needsRefresh else { return }
         Self.inputSources.withLock { refreshHoldingInputSources() }
     }
 
     private func refreshHoldingInputSources() {
+        let now = DispatchTime.now().uptimeNanoseconds
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return }
         let id = Self.id(of: source)
-        lock.lock()
-        let current = layoutId
-        lock.unlock()
-        if id == current { return }
+        let same = lock.withLock { () -> Bool in
+            lastCheckedNs = now
+            dirty = false
+            return id == layoutId
+        }
+        if same { return }
         guard let (map, remapped) = Self.withTranslator(source, { translate in
             let typing = Self.table(states: Self.typingStates, translate: translate)
             return (typing, Self.commandKeys(characters: typing, translate: translate))
@@ -154,6 +175,8 @@ final class KeyMap: @unchecked Sendable {
         shortcuts = cuts
         commandKeys = remapped
         layoutId = id
+        lastCheckedNs = DispatchTime.now().uptimeNanoseconds
+        dirty = false
         lock.unlock()
     }
 

@@ -78,8 +78,11 @@ enum ColourPanel {
                 let row = toolbar.min { $0.frame!.y < $1.frame!.y }.map { top in toolbar.filter { abs($0.frame!.y - top.frame!.y) < 4 }.sorted { $0.frame!.x < $1.frame!.x } } ?? []
                 if let button = named(sliders, in: current, window: panel) ?? (row.count >= 5 ? row[1] : nil) {
                     try await act(.press(ElementHandle(snapshotId: current.id, ref: button.ref)), current, in: panel)
-                    _ = try await until(1500, { s in s.elements.first { $0.windowRef == panel && $0.role == "AXPopUpButton" } })
-                    current = try await snap()
+                    if let (_, s) = try await until(1500, { s in s.elements.first { $0.windowRef == panel && $0.role == "AXPopUpButton" } }) {
+                        current = s
+                    } else {
+                        current = try await snap()
+                    }
                 }
                 if field("hex", current) == nil, let mode = current.elements.first(where: { $0.windowRef == panel && $0.role == "AXPopUpButton" }) {
                     try await act(.setValue(ElementHandle(snapshotId: current.id, ref: mode.ref), "RGB"), current, in: panel)
@@ -95,10 +98,9 @@ enum ColourPanel {
             let s = try await snap()
             guard let f = field(id, s), let frame = f.frame else { throw DesktopError.failed("the Colors panel has no \(id) field") }
             try await act(.click(frame.center), s, in: f.windowRef, .foreground)
-            guard try await until(1000, { s in TaskEngine.focusedElement(s).flatMap { $0.identifier == id ? $0 : nil } }) != nil else {
+            guard let (_, now) = try await until(1000, { s in TaskEngine.focusedElement(s).flatMap { $0.identifier == id ? $0 : nil } }) else {
                 throw DesktopError.failed("the Colors panel's \(id) field did not take keyboard focus, so nothing was typed")
             }
-            let now = try await snap()
             let window = field(id, now)?.windowRef
             try await act(.key(KeyCombo(key: "a", modifiers: [.command])), now, in: window, .foreground)
             try await act(.type(text), now, in: window, .foreground)

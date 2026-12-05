@@ -167,4 +167,29 @@ func sampleResult(_ status: GoalStatus, summary: String = "goal completed in 2 s
         #expect(job["structuredContent"]?["status"] == "completed" && job["structuredContent"]?["job"]?["state"] == "completed")
         #expect(job["structuredContent"]?["job"]?["id"]?.string == id)
     }
+
+    @Test func permissionMissingFormatsActionableNeedsPermissionResult() throws {
+        let result = GoalPresentation.permissionMissing(
+            detail: "Screen Recording for Terminal",
+            hostName: "Terminal",
+            hostBundlePath: "/System/Applications/Utilities/Terminal.app",
+            missingAccessibility: true,
+            missingScreenRecording: true,
+            openedPane: "Privacy & Security › Accessibility"
+        )
+        #expect(result.isError)
+        #expect(result.outcome == "needs_permission")
+        #expect(result.text.contains("status: needs_permission"))
+        #expect(result.text.contains("Accessibility, Screen Recording"))
+        #expect(result.text.contains("Terminal (/System/Applications/Utilities/Terminal.app)"))
+        #expect(result.text.contains("opened System Settings › Privacy & Security › Accessibility"))
+        #expect(result.text.contains("quit and restart Terminal"))
+        #expect(result.text.contains("rcu doctor --fix --wait"))
+        let s = try #require(result.structured?.object)
+        #expect(s["status"] == "needs_permission")
+        #expect(s["host"] == "Terminal")
+        #expect(s["host_bundle_path"] == "/System/Applications/Utilities/Terminal.app")
+        #expect(s["opened_settings_pane"] == "Privacy & Security › Accessibility")
+        #expect(s["requires_restart_for_screen_recording"] == true)
+    }
 }

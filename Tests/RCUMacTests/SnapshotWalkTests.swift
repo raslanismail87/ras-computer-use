@@ -351,7 +351,7 @@ final class FakeAXTree: AXSource {
         #expect(s.elements[3].label == "Opacity:" && s.elements[3].nearbyLabel == "Opacity:", "the text beside a control names it before its tooltip does")
         #expect(s.elements[3].minValue == 0 && s.elements[3].maxValue == 100 && s.elements[3].orientation == "horizontal")
         let text = ObservationRenderer().render(s)
-        #expect(text.contains("e1 AXButton \"Freehand Brush Tool\"(tip) [press]"))
+        #expect(text.contains("e1 AXButton \"Freehand Brush Tool\"(tip)"))
         #expect(text.contains("e4 AXSlider \"Opacity:\"(label) value=\"50\" range 0..100 horizontal [inc,dec]"))
     }
 

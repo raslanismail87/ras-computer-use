@@ -51,13 +51,18 @@ Finish with the structured result.`
 
 // The arguments are the output of \`hostbench.py workflow-args\`, as an object or as its JSON text.
 const A = typeof args === 'string' ? JSON.parse(args) : args
+const model = A.host || 'opus'
+const runs = Number(A.runs || 1)
 
 phase('Drive')
 const out = []
-for (const t of A.tasks) {
-  const r = await agent(prompt(A, t), { label: t.id, phase: 'Drive', model: 'opus', schema: SCHEMA })
-  out.push({ task: t.id, app: t.app, result: r })
-  log(`${t.id} → ${r ? (r.blocked ? 'blocked: ' + r.blocked_reason : (r.claimed_success ? 'claims success' : 'claims failure')) + `, ${r.tool_calls} calls` : 'no result'}`)
+for (let rep = 1; rep <= runs; rep++) {
+  for (const t of A.tasks) {
+    const label = runs > 1 ? `${t.id}#${rep}` : t.id
+    const r = await agent(prompt(A, t), { label, phase: 'Drive', model, schema: SCHEMA })
+    out.push({ task: t.id, app: t.app, rep, model, result: r })
+    log(`${label} → ${r ? (r.blocked ? 'blocked: ' + r.blocked_reason : (r.claimed_success ? 'claims success' : 'claims failure')) + `, ${r.tool_calls} calls` : 'no result'}`)
+  }
 }
 // The caller saves this as the run's host-results.json (A.results), which \`hostbench.py report\` reads.
 return out

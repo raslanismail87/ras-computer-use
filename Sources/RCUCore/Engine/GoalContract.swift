@@ -29,6 +29,26 @@ public struct GoalContract: Codable, Hashable, Sendable {
         self.activation = activation
     }
 
+    /// Whether a planned run may open `path`: it must be named by the contract's `inputs`/`outputs` or by `goal` itself.
+    public func allowsOpening(_ path: String, goal: String) -> Bool {
+        let raw = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return false }
+        let expanded = (raw as NSString).expandingTildeInPath
+        let standardized = (expanded as NSString).standardizingPath
+        let known = (inputs ?? []) + outputs
+        if known.contains(where: {
+            let kExpanded = ($0 as NSString).expandingTildeInPath
+            return kExpanded == expanded || (kExpanded as NSString).standardizingPath == standardized
+        }) {
+            return true
+        }
+        let file = (standardized as NSString).lastPathComponent
+        guard !file.isEmpty, file != "/" else { return false }
+        return SafetyGate.containsPhrase(SafetyGate.folded(goal), SafetyGate.folded(raw))
+            || SafetyGate.containsPhrase(SafetyGate.folded(goal), SafetyGate.folded(expanded))
+            || SafetyGate.names(goal, document: file)
+    }
+
     public var isEmpty: Bool { outputs.isEmpty && criterion == nil && activation == nil }
 
     /// The obligations, in words, for results that list what is still unproven.
@@ -48,9 +68,10 @@ public struct GoalContract: Codable, Hashable, Sendable {
     /// `inputs` are the values the caller supplied by name: a goal refers to them, it does not quote them as content.
     public static func derive(goal: String, criterion: String?, inputs: [String: String] = [:]) -> GoalContract {
         var c = GoalContract(outputs: outputPaths(in: goal), criterion: criterion.flatMap { $0.isEmpty ? nil : $0 }, activation: activationTarget(goal))
-        let texts = contentTexts(in: goal, inputs: inputs)
+        let scoped = scopedContentTexts(in: goal, outputs: c.outputs, inputs: inputs)
         var contents: [String: [String]] = [:]
         for path in c.outputs where textFormats.contains((path as NSString).pathExtension.lowercased()) {
+            let texts = scoped[path] ?? []
             // RTF escapes non-ASCII letters and braces, so only plain names are looked for there.
             let wanted = (path as NSString).pathExtension.lowercased() == "rtf"
                 ? texts.filter { $0.allSatisfy { $0.isASCII && !"\\{}".contains($0) } } : texts
@@ -91,14 +112,19 @@ public struct GoalContract: Codable, Hashable, Sendable {
         return lines
     }
 
+    static let negatableTraits = ["bold", "italic", "underline", "strikethrough", "centered"]
+    static let traitContinuationGlue = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:and|or|und|oder|in|at|with|mit|size|font|set|to|also|auch|plus)\b"#)
+
     /// What the goal's formatting leaves alone: when every clause that formats names one entered line (by its place,
     /// "the first line", or by quoting it), the other lines it quotes must not show the traits that line was given.
+    /// Negated traits are bound per clause rather than globally across the whole goal, and any formatting clause whose
+    /// subject cannot be tied to an entered line aborts derivation.
     static func unformattedLines(in goal: String, inputs: [String: String] = [:]) -> [String: [String]]? {
-        let negatable = PlanScore.formats(goal).filter { ["bold", "italic", "underline", "strikethrough", "centered"].contains($0) }
         let lines = contentTexts(in: goal, inputs: inputs)
-        guard !negatable.isEmpty, lines.count >= 2, let scope = formattedLine(in: goal, lines: lines) else { return nil }
+        guard lines.count >= 2, let (scope, traits) = formattedLineAndTraits(in: goal, lines: lines), !traits.isEmpty else { return nil }
         let others = lines.filter { $0 != scope }
-        return others.isEmpty ? nil : Dictionary(uniqueKeysWithValues: others.map { ($0, negatable.map { "!" + $0 }) })
+        return others.isEmpty ? nil : Dictionary(uniqueKeysWithValues: others.map { ($0, traits.map { "!" + $0 }) })
     }
 
     static let formatWord = try! NSRegularExpression(
@@ -110,8 +136,22 @@ public struct GoalContract: Codable, Hashable, Sendable {
     static let clauseBreak = try! NSRegularExpression(pattern: #"[,;.:]|\b(?:and then|then|dann)\b"#, options: [.caseInsensitive])
     static let wholeText = try! NSRegularExpression(pattern: #"(?i)\b(?:all|everything|whole|entire|both|every|each|text|document|alle[ns]?|ganze[nrs]?|beide)\b"#)
 
+    /// True when a comma-separated fragment holds only formatting traits and list glue (", centred and 24 points"),
+    /// continuing the immediately preceding formatting clause's subject rather than introducing an unnamed target.
+    private static func isTraitListContinuation(_ clause: String) -> Bool {
+        let ns = clause as NSString
+        let noFormats = formatWord.stringByReplacingMatches(in: clause, range: NSRange(location: 0, length: ns.length), withTemplate: " ")
+        let noGlue = traitContinuationGlue.stringByReplacingMatches(
+            in: noFormats, range: NSRange(location: 0, length: (noFormats as NSString).length), withTemplate: " ")
+        return noGlue.unicodeScalars.allSatisfy { !CharacterSet.letters.contains($0) && !CharacterSet.decimalDigits.contains($0) }
+    }
+
     /// The one entered line the goal's formatting clauses name, nil when they name none, several, or all of the text.
     static func formattedLine(in goal: String, lines: [String]) -> String? {
+        formattedLineAndTraits(in: goal, lines: lines)?.line
+    }
+
+    private static func formattedLineAndTraits(in goal: String, lines: [String]) -> (line: String, traits: [String])? {
         // Quotes become markers, so their commas and words split and match nothing.
         var masked = goal
         var marked: [String: String] = [:]
@@ -121,18 +161,25 @@ public struct GoalContract: Codable, Hashable, Sendable {
             marked["Q\(k)Q"] = q.text
         }
         var named = Set<String>()
+        var traitsForNamed = Set<String>()
         let whole = masked as NSString
-        var clauses: [String] = []
+        var clauses: [(sep: String, text: String)] = []
         var start = 0
+        var prevSep = ""
         for m in clauseBreak.matches(in: masked, range: NSRange(location: 0, length: whole.length)) {
-            clauses.append(whole.substring(with: NSRange(location: start, length: m.range.location - start)))
+            clauses.append((prevSep, whole.substring(with: NSRange(location: start, length: m.range.location - start))))
+            prevSep = whole.substring(with: m.range)
             start = m.range.upperBound
         }
-        clauses.append(whole.substring(from: start))
-        for clause in clauses {
+        clauses.append((prevSep, whole.substring(from: start)))
+        var lastTargets = Set<String>()
+        for (sep, clause) in clauses {
             let ns = clause as NSString
             let all = NSRange(location: 0, length: ns.length)
-            guard formatWord.firstMatch(in: clause, range: all) != nil else { continue }
+            guard formatWord.firstMatch(in: clause, range: all) != nil else {
+                lastTargets.removeAll()
+                continue
+            }
             var here = Set<String>()
             for m in ordinalLine.matches(in: clause, range: all) {
                 let word = ns.substring(with: m.range(at: 1)).lowercased()
@@ -143,10 +190,26 @@ public struct GoalContract: Codable, Hashable, Sendable {
             }
             for (marker, text) in marked where clause.contains(marker) && lines.contains(text) { here.insert(text) }
             let unquoted = marked.keys.reduce(clause) { $0.replacingOccurrences(of: $1, with: " ") }
-            if here.isEmpty, wholeText.firstMatch(in: unquoted, range: NSRange(location: 0, length: (unquoted as NSString).length)) != nil { return nil }
+            if here.isEmpty {
+                if sep == ",", !lastTargets.isEmpty, isTraitListContinuation(unquoted) {
+                    here = lastTargets
+                } else {
+                    // Any formatting clause whose subject is not tied to an entered line (e.g. "bold the heading"
+                    // or "make everything bold") aborts unformatted-line derivation.
+                    return nil
+                }
+            } else if wholeText.firstMatch(in: unquoted, range: NSRange(location: 0, length: (unquoted as NSString).length)) != nil {
+                // Keep ordinal/quoted targets when a phrase like "bold only the first line of the document" names one line.
+            }
+            lastTargets = here
             named.formUnion(here)
+            for trait in PlanScore.formats(unquoted) where negatableTraits.contains(trait) {
+                traitsForNamed.insert(trait)
+            }
         }
-        return named.count == 1 ? named.first : nil
+        guard named.count == 1, let target = named.first else { return nil }
+        let ordered = negatableTraits.filter(traitsForNamed.contains)
+        return (target, ordered)
     }
 
     /// Every quote of the goal (double or single) with the range it takes, quotes included.
@@ -185,6 +248,18 @@ public struct GoalContract: Codable, Hashable, Sendable {
     /// Words that introduce a quote as data for a table or a drawing ("the rows "…"", "draw the path "…"", "cell "B2"").
     static let dataCue = try! NSRegularExpression(pattern: #"(?i)\b(?:draw|sketch|trace|zeichne\w*|paths?|pfad|strokes?|points|punkte|shape|outline|tables?|tabelle|rows?|zeilen?|cells?|zellen?|columns?|spalten?|data|daten|values|werte)\b\s*(?:(?:the|a|an|with|of|from|along|mit|den|die|das|aus)\s+)?(?:(?:paths?|strokes?|points|shape|outline|rows?|cells?|values|data)\s*)?:?\s*$"#)
 
+    /// Quotes that name the *source* text being replaced or searched for ("replace "old" with "new"", "change 'a' to 'b'").
+    static let replaceFromBefore = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:replace|change|turn|rename|substitute|swap|find|search(?:\s+for)?|ersetze\w*|ändere\w*|suche(?:\s+nach)?)\s+(?:all\s+)?(?:(?:occurrences?|instances?|every\s+occurrence)\s+of\s+|the\s+(?:word|text|string|token|symbol|identifier|line|value)\s+)?$"#)
+    static let replaceFromAfter = try! NSRegularExpression(
+        pattern: #"(?i)^\s*(?:with|to|into|by|durch|mit|zu|and\s+replace(?:\s+(?:it|them|all))?\s+(?:with|by))\b"#)
+
+    /// Quotes that name a UI control or navigation target ("click "Replace All"", "open the "Settings" tab", "the "File" menu").
+    static let uiActionBefore = try! NSRegularExpression(
+        pattern: #"(?i)(?:\b(?:click|press|tap|hit|push|toggle|uncheck|klicke?\w*|drücke?\w*)\s+(?:(?:on|the|a|an|auf|den|die|das)\s+){0,2}|\b(?:the|a|an|in|from|on|to|open|close|switch\s+to|go\s+to|navigate\s+to|choose|pick|select|öffne\w*|wähle\w*)\s+(?:(?:the|a|an|den|die|das)\s+)?(?:button|tab|menu(?:\s+item)?|command|icon|link|checkbox|switch|option|pane|panel|sidebar|section|toolbar|window|dialog|sheet|dropdown|popup|schaltfläche|reiter|menü|fenster|symbol)\s+)$"#)
+    static let uiControlAfter = try! NSRegularExpression(
+        pattern: #"(?i)^\s*(?:button|tab|menu(?:\s+item)?|command|icon|link|checkbox|switch|option|pane|panel|sidebar|section|toolbar|window|dialog|sheet|dropdown|popup|schaltfläche|reiter|menü|fenster|symbol)\b"#)
+
     /// Text that is data by its own shape: a block of cells (tabs or line breaks, real or written as `\t` and `\n`), SVG
     /// path data, or a list of points.
     static func isDataBlock(_ text: String) -> Bool {
@@ -194,22 +269,66 @@ public struct GoalContract: Codable, Hashable, Sendable {
         return text.range(of: path, options: .regularExpression) != nil || text.range(of: points, options: .regularExpression) != nil
     }
 
-    /// Quoted texts of the goal that a text output must hold: what the goal has entered into the document. Paths are
-    /// not content; neither is a value supplied by name (`{rows}`, or an input's name), nor data for a table or a
-    /// drawing, which the saved file holds in another form (cells apart, path data transformed).
-    static func contentTexts(in goal: String, inputs: [String: String] = [:]) -> [String] {
+    private static func contentQuoteEntries(in goal: String, inputs: [String: String]) -> [(text: String, location: Int)] {
         let ns = goal as NSString
         let names = Set(inputs.keys.map { $0.lowercased() })
-        var out: [String] = []
-        for (text, location) in quotes(in: goal) {
+        var out: [(text: String, location: Int)] = []
+        for q in quoteRanges(in: goal) {
+            let text = q.text
             guard (1...80).contains(text.count), !text.hasPrefix("/"), !text.hasPrefix("~"), !text.contains("/"), !isDataBlock(text),
                   text.range(of: #"\{[A-Za-z_][A-Za-z0-9_]*\}"#, options: .regularExpression) == nil,
                   !names.contains(text.trimmingCharacters(in: .whitespaces).lowercased()) else { continue }
-            let before = ns.substring(to: location)
-            if dataCue.firstMatch(in: before, range: NSRange(location: 0, length: (before as NSString).length)) != nil { continue }
-            if !out.contains(text) { out.append(text) }
+            let before = ns.substring(to: q.range.location)
+            let after = q.range.upperBound < ns.length ? ns.substring(from: q.range.upperBound) : ""
+            let beforeRange = NSRange(location: 0, length: (before as NSString).length)
+            let afterRange = NSRange(location: 0, length: (after as NSString).length)
+            if dataCue.firstMatch(in: before, range: beforeRange) != nil { continue }
+            if replaceFromBefore.firstMatch(in: before, range: beforeRange) != nil,
+               replaceFromAfter.firstMatch(in: after, range: afterRange) != nil { continue }
+            if uiActionBefore.firstMatch(in: before, range: beforeRange) != nil
+                || uiControlAfter.firstMatch(in: after, range: afterRange) != nil { continue }
+            out.append((text, q.range.location))
         }
         return out
+    }
+
+    /// Quoted texts of the goal that a text output must hold: what the goal has entered into the document. Paths are
+    /// not content; neither is a value supplied by name (`{rows}`, or an input's name), data for a table or a
+    /// drawing, text being replaced away, or names of UI controls.
+    static func contentTexts(in goal: String, inputs: [String: String] = [:]) -> [String] {
+        var out: [String] = []
+        for entry in contentQuoteEntries(in: goal, inputs: inputs) {
+            if !out.contains(entry.text) { out.append(entry.text) }
+        }
+        return out
+    }
+
+    /// Associates quoted content texts with their output path. When a goal names multiple outputs, each quote is scoped
+    /// to the output written in its own segment so file A is not required to contain text meant for file B.
+    private static func scopedContentTexts(in goal: String, outputs: [String], inputs: [String: String]) -> [String: [String]] {
+        guard !outputs.isEmpty else { return [:] }
+        let entries = contentQuoteEntries(in: goal, inputs: inputs)
+        if outputs.count == 1 {
+            var dedup: [String] = []
+            for e in entries where !dedup.contains(e.text) { dedup.append(e.text) }
+            return [outputs[0]: dedup]
+        }
+        let outputLocs = outputPathLocations(in: goal).sorted { $0.location < $1.location }
+        guard outputLocs.count > 1 else {
+            var dedup: [String] = []
+            for e in entries where !dedup.contains(e.text) { dedup.append(e.text) }
+            return Dictionary(uniqueKeysWithValues: outputs.map { ($0, dedup) })
+        }
+        var perOutput: [String: [String]] = [:]
+        for entry in entries {
+            // A quote belongs to the first output mentioned after it ("write 'A' to /a.txt and 'B' to /b.txt");
+            // quotes after the last output belong to that last output ("save /b.txt with 'B'").
+            let owner = outputLocs.first(where: { $0.location >= entry.location })?.path ?? outputLocs.last!.path
+            if !(perOutput[owner]?.contains(entry.text) ?? false) {
+                perOutput[owner, default: []].append(entry.text)
+            }
+        }
+        return perOutput
     }
 
     /// A path in single quotes. An apostrophe is no quote: the opening one stands where no word runs into it, and a
@@ -239,24 +358,47 @@ public struct GoalContract: Codable, Hashable, Sendable {
 
     static let pathPattern = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}/.~_\\-])(?:~|/(?!/))(?:\\ |[^\s"“”'’,;])*[^\s"“”'’,;.:)\\]"#)
     static let writeVerbs = try! NSRegularExpression(pattern: #"(?i)\b(save|saving|saved|export|exporting|exported|write|writing|store|speicher\w*|sicher\w*|exportier\w*|schreib\w*|ablegen|enregistr\w*|guard\w*)\b"#)
-    static let readVerbs = try! NSRegularExpression(pattern: #"(?i)\b(open|opens|load|import|reproduce|copy from|from|read|öffne\w*|lade\w*|importier\w*)\b"#)
+    static let readVerbs = try! NSRegularExpression(pattern: #"(?i)\b(open|opens|load|import|reproduce|read|öffne\w*|lade\w*|importier\w*)\b"#)
+    static let immediateFromCue = try! NSRegularExpression(pattern: #"(?i)\bfrom\s*$"#)
     static let openVerbs = try! NSRegularExpression(pattern: #"(?i)\b(open|opens|load|import|öffne\w*|lade\w*|importier\w*|ouvr\w*|abr\w*)\b"#)
+    static let folderOutputCue = try! NSRegularExpression(pattern: #"(?i)\b(?:into|to|in|as)\s+(?:(?:the|a|an|new|den|einen|neuen)\s+){0,2}(?:folder|directory|dir|ordner|verzeichnis)\s*:?\s*$"#)
 
     /// Where the last match of `verbs` starts in `text` (-1 when there is none).
     static func last(_ verbs: NSRegularExpression, in text: String) -> Int {
         verbs.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length)).last?.range.location ?? -1
     }
 
-    /// Absolute paths the goal names as something to save or export: the closest verb before the path is a writing verb.
-    static func outputPaths(in goal: String) -> [String] {
+    private static func outputPathLocations(in goal: String) -> [(path: String, location: Int)] {
         let ns = goal as NSString
-        var out: [String] = []
-        for (path, location) in paths(in: goal) where path.count > 1 && !(path as NSString).pathExtension.isEmpty {
+        let all = paths(in: goal)
+        var out: [(path: String, location: Int)] = []
+        for (path, location) in all where path.count > 1 {
             let before = ns.substring(to: location)
+            let beforeRange = NSRange(location: 0, length: (before as NSString).length)
+            if immediateFromCue.firstMatch(in: before, range: beforeRange) != nil { continue }
+            let hasExt = !(path as NSString).pathExtension.isEmpty
+            if !hasExt {
+                guard folderOutputCue.firstMatch(in: before, range: beforeRange) != nil else { continue }
+                let prefix = path.hasSuffix("/") ? path : path + "/"
+                if all.contains(where: { $0.path != path && $0.path.hasPrefix(prefix) }) { continue }
+            }
             let lastWrite = last(writeVerbs, in: before)
-            if lastWrite >= 0, lastWrite > last(readVerbs, in: before), !out.contains(path) { out.append(path) }
+            if lastWrite >= 0, lastWrite > last(readVerbs, in: before) {
+                if let idx = out.firstIndex(where: { $0.path == path }) {
+                    out[idx] = (path, location)
+                } else {
+                    out.append((path, location))
+                }
+            }
         }
         return out
+    }
+
+    /// Absolute paths the goal names as something to save or export: the closest verb before the path is a writing verb.
+    /// Folder outputs ("export into the folder /tmp/slides") are recognized even without a filename extension when no
+    /// child path inside that folder is named separately.
+    static func outputPaths(in goal: String) -> [String] {
+        outputPathLocations(in: goal).map(\.path)
     }
 
     /// Absolute paths of files the goal opens: the closest verb before the path is an opening verb.

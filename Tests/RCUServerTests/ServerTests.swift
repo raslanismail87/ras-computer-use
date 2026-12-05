@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import RCUCore
 @testable import RCUServer
 
 final class MemoryTransport: MessageTransport, @unchecked Sendable {
@@ -77,14 +78,16 @@ func start(_ backend: FakeBackend = FakeBackend(), deadlineMs: Int = 45_000) -> 
         t.receive(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#)
         t.receive(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         let tools = try #require(await t.response(2)?["result"]?["tools"]?.array)
-        #expect(tools.compactMap { $0["name"]?.string } == ["do", "look", "ask", "act", "job"])
+        #expect(tools.compactMap { $0["name"]?.string } == ["do", "look", "ask", "act", "decompose_image", "job"])
         for tool in tools {
             #expect(tool["inputSchema"]?["type"] == "object")
             #expect((tool["description"]?.string?.count ?? 0) > 40)
         }
         let byName = Dictionary(uniqueKeysWithValues: tools.map { ($0["name"]!.string!, $0) })
-        for name in ["do", "look", "ask", "act", "job"] { #expect(byName[name]?["_meta"]?["anthropic/alwaysLoad"] == true) }
+        for name in ["look", "act"] { #expect(byName[name]?["_meta"]?["anthropic/alwaysLoad"] == true) }
+        for name in ["do", "ask", "decompose_image", "job"] { #expect(byName[name]?["_meta"]?["anthropic/alwaysLoad"] == nil) }
         #expect(byName["look"]?["annotations"]?["readOnlyHint"] == true)
+        #expect(byName["decompose_image"]?["annotations"]?["readOnlyHint"] == true)
         #expect(byName["do"]?["annotations"]?["readOnlyHint"] == false)
         #expect(byName["do"]?["inputSchema"]?["required"] == ["goal"])
         #expect(await t.response(2)?["result"]?["resultType"] == nil, "legacy results carry no modern fields")
@@ -154,7 +157,7 @@ func start(_ backend: FakeBackend = FakeBackend(), deadlineMs: Int = 45_000) -> 
         #expect(d["ttlMs"]?.number != nil && d["cacheScope"] == "public" && d["capabilities"]?["tools"] != nil)
         t.receive(#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{\#(Self.meta)}}"#)
         let list = try #require(await t.response(2)?["result"])
-        #expect(list["tools"]?.array?.count == 5)
+        #expect(list["tools"]?.array?.count == 6)
         #expect(list["resultType"] == "complete" && list["ttlMs"]?.number != nil && list["cacheScope"] == "public")
         t.receive(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"do","arguments":{"goal":"g"},\#(Self.meta)}}"#)
         #expect(await t.response(3)?["result"]?["resultType"] == "complete")
@@ -171,5 +174,77 @@ func start(_ backend: FakeBackend = FakeBackend(), deadlineMs: Int = 45_000) -> 
         #expect(await t.response(2)?["error"]?["code"] == -32602)
         t.receive(#"{"jsonrpc":"2.0","id":3,"method":"server/discover","params":{}}"#)
         #expect(await t.response(3)?["error"]?["code"] == -32602)
+    }
+}
+
+@Suite struct RCU2ServerSchemaTests {
+    @Test func alwaysLoadedToolsStayWithinTokenBudget() throws {
+        let always = ToolCatalog.all.filter(\.alwaysLoad)
+        let deferred = ToolCatalog.all.filter { !$0.alwaysLoad }
+        #expect(Set(always.map(\.name)) == ["look", "act"])
+        #expect(Set(deferred.map(\.name)) == ["do", "ask", "decompose_image", "job"])
+
+        let encoded = try JSONEncoder().encode(always.map(\.json))
+        let chars = String(decoding: encoded, as: UTF8.self).count
+        #expect(chars < 4_500, "always-loaded tool catalog must stay under 4,500 chars (got \(chars))")
+
+        let allEncoded = try JSONEncoder().encode(ToolCatalog.all.map(\.json))
+        let allChars = String(decoding: allEncoded, as: UTF8.self).count
+        #expect(allChars < 6_800, "full tool catalog must stay under 6,800 chars (got \(allChars))")
+    }
+
+    @Test func lookSchemaValidatesRegionOverlayAndUnder() {
+        #expect(ToolCatalog.invalidArgument("look", args(#"{"region":"0.1,0.2,0.5,0.4","overlay":"grid+marks","under":"e12","image":true}"#)) == nil)
+        #expect(ToolCatalog.invalidArgument("look", args(#"{"overlay":"none"}"#)) == nil)
+        #expect(ToolCatalog.invalidArgument("look", args(#"{"overlay":"grid"}"#)) == nil)
+        #expect(ToolCatalog.invalidArgument("look", args(#"{"overlay":"marks"}"#)) == nil)
+        #expect(ToolCatalog.invalidArgument("look", args(#"{"overlay":"canvas"}"#)) == nil)
+
+        #expect(ToolCatalog.invalidArgument("look", args(#"{"overlay":"boxes"}"#))?.contains("must be one of") == true)
+        #expect(ToolCatalog.invalidArgument("look", args(#"{"region":"0.8,0.8,0.5,0.5"}"#))?.contains("`region`") == true)
+        #expect(ToolCatalog.invalidArgument("look", args(#"{"region":"0,0,0,0.5"}"#))?.contains("`region`") == true)
+        #expect(ToolCatalog.invalidArgument("look", args(#"{"region":"not-a-box"}"#))?.contains("`region`") == true)
+        #expect(ToolCatalog.invalidArgument("look", args(#"{"under":12}"#))?.contains("`under` must be a string") == true)
+
+        let parsed = ToolCatalog.parseNormalizedRegion("0.25,0.5,0.5,0.25")
+        #expect(parsed == ScreenRect(x: 0.25, y: 0.5, width: 0.5, height: 0.25))
+        #expect(ToolCatalog.parseNormalizedRegion("-0.1,0,0.5,0.5") == nil)
+    }
+
+    @Test func lookOverlayCanvasDispatchesCleanlyThroughMCPServer() async throws {
+        let backend = ScriptedBackend { tool, a, _ in
+            #expect(tool == "look")
+            #expect(a["overlay"] == "canvas")
+            return .text("canvas (w1): viewport 0,0 800×600 bg=#FFFFFF\nregions: r1 seed=w1@(0.30,0.40) box=0.10,0.10,0.40,0.40 area=0.16 #2244CC")
+        }
+        let (_, t) = serve(backend)
+        t.receive(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":{"app":"CanvasApp","overlay":"canvas"}}}"#)
+        let result = try #require(await t.response(1)?["result"])
+        #expect(result["isError"] == nil)
+        let text = try #require(result["content"]?.array?.first?["text"]?.string)
+        #expect(text.contains("canvas (w1):") && text.contains("seed=w1@(0.30,0.40)"))
+    }
+
+    @Test func goalArgumentsEmitsActionableSyntaxHintsWithoutLeakingFileContent() {
+        func errorText(_ program: String, fromFile: Bool = false) -> String {
+            do {
+                _ = try GoalArguments.act(program: program, app: nil, fromFile: fromFile)
+                return ""
+            } catch {
+                return "\(error)"
+            }
+        }
+
+        #expect(errorText("1 tap e1").contains("hint:"))
+        #expect(errorText("1 read e5").contains("read e5 -> {name}"))
+        #expect(errorText("1 switch_app \"Notes\"").contains("app \"Name\""))
+        #expect(errorText("1 if exists @AXSheet: click e1").contains("hint:"))
+        #expect(errorText("1 read e5 -> {k}\n2 key {k}").contains("data-only"))
+
+        // When loaded from a file, syntax hints are suppressed and secret-looking stray lines are never echoed.
+        let fileErr = errorText("1 tap e1", fromFile: true)
+        #expect(!fileErr.contains("hint:"))
+        let strayFileErr = errorText("SECRET_LINE_DO_NOT_ECHO\n1 key a", fromFile: true)
+        #expect(!strayFileErr.contains("SECRET_LINE_DO_NOT_ECHO"))
     }
 }

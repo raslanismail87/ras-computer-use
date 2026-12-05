@@ -3,15 +3,22 @@ import Foundation
 /// Toolkits that expose no selection for list rows (Qt item views) show it only as a highlight: the selected row's
 /// background stands apart from its same-sized neighbours. A click on such a row is confirmed by that highlight.
 enum RowHighlight {
-    /// `el` and its row-like siblings (same role, column, size and depth, stacked without overlap), top to bottom.
-    /// Narrow cells (eye or lock icons beside a name) are not rows: clicking them toggles instead of selecting.
+    /// Whether `other` belongs to the same vertical list or indented tree column as `el`.
+    private static func isRowSibling(_ o: UIElement, of el: UIElement, frame f: ScreenRect) -> Bool {
+        guard o.role == el.role, o.windowRef == el.windowRef, let g = o.frame,
+              abs(g.height - f.height) <= 2, g.width >= 3 * g.height else { return false }
+        if o.depth == el.depth && abs(g.x - f.x) <= 1 && abs(g.width - f.width) <= 1 { return true }
+        // Indented tree rows share the column's right edge while stepping inward from the left.
+        return abs(o.depth - el.depth) <= 3 && abs(g.maxX - f.maxX) <= 2 && abs(g.x - f.x) <= 96
+    }
+
+    /// `el` and its row-like siblings (same role, column, size and depth, or indented tree siblings sharing a right
+    /// edge, stacked without overlap), top to bottom. Narrow cells (eye or lock icons beside a name) are not rows:
+    /// clicking them toggles instead of selecting.
     static func rows(of el: UIElement, in snap: Snapshot) -> [UIElement]? {
         guard ["AXGroup", "AXRow", "AXCell", "AXStaticText"].contains(el.role), !el.selected, let f = el.frame,
               f.height >= 12, f.height <= 64, f.width >= 3 * f.height else { return nil }
-        let rows = snap.elements.filter { o in
-            guard o.role == el.role, o.depth == el.depth, o.windowRef == el.windowRef, let g = o.frame else { return false }
-            return abs(g.x - f.x) <= 1 && abs(g.width - f.width) <= 1 && abs(g.height - f.height) <= 2
-        }.sorted { $0.frame!.y < $1.frame!.y }
+        let rows = snap.elements.filter { isRowSibling($0, of: el, frame: f) }.sorted { $0.frame!.y < $1.frame!.y }
         guard rows.count >= 3, rows.contains(where: { $0.ref == el.ref }) else { return nil }
         for (a, b) in zip(rows, rows.dropFirst()) where b.frame!.y < a.frame!.maxY - 2 { return nil }
         return rows
@@ -22,10 +29,7 @@ enum RowHighlight {
     static func shortList(of el: UIElement, in snap: Snapshot) -> (rows: [UIElement], background: ScreenRect)? {
         guard ["AXGroup", "AXRow", "AXCell", "AXStaticText"].contains(el.role), !el.selected, let f = el.frame,
               f.height >= 12, f.height <= 64, f.width >= 3 * f.height else { return nil }
-        let rows = snap.elements.filter { o in
-            guard o.role == el.role, o.depth == el.depth, o.windowRef == el.windowRef, let g = o.frame else { return false }
-            return abs(g.x - f.x) <= 1 && abs(g.width - f.width) <= 1 && abs(g.height - f.height) <= 2
-        }.sorted { $0.frame!.y < $1.frame!.y }
+        let rows = snap.elements.filter { isRowSibling($0, of: el, frame: f) }.sorted { $0.frame!.y < $1.frame!.y }
         guard rows.count == 2, let last = rows.last?.frame, let parent = el.parentRef.flatMap({ snap.element($0)?.frame }) else { return nil }
         let strip = ScreenRect(x: last.x, y: last.maxY + 2, width: last.width, height: last.height)
         guard parent.contains(ScreenPoint(x: strip.minX, y: strip.minY)), parent.contains(ScreenPoint(x: strip.maxX - 1, y: strip.maxY - 1)),
@@ -35,17 +39,33 @@ enum RowHighlight {
     }
 
     /// The index of the one row whose mean colour stands clearly apart from the rest, if there is exactly one.
+    /// Falls back to same-parity median comparison on alternating ("zebra") lists of 6+ rows.
     static func highlighted(_ rows: [ScreenRect], in image: CapturedImage) -> Int? {
         let means = rows.compactMap { mean($0, image) }
         guard means.count == rows.count, rows.count >= 3 else { return nil }
-        let median = (0..<3).map { c -> Double in
-            let v = means.map { $0[c] }.sorted()
-            return v[v.count / 2]
+        func channelMedian(_ group: [[Double]]) -> [Double] {
+            (0..<3).map { c in
+                let v = group.map { $0[c] }.sorted()
+                return v[v.count / 2]
+            }
         }
-        let distance = means.map { m in (0..<3).map { pow(m[$0] - median[$0], 2) }.reduce(0, +).squareRoot() }
-        let order = distance.indices.sorted { distance[$0] > distance[$1] }
-        guard distance[order[0]] >= 12, distance[order[1]] < distance[order[0]] / 3 else { return nil }
-        return order[0]
+        func outlier(_ distances: [Double]) -> Int? {
+            let order = distances.indices.sorted { distances[$0] > distances[$1] }
+            guard distances[order[0]] >= 12, distances[order[1]] < distances[order[0]] / 3 else { return nil }
+            return order[0]
+        }
+        let median = channelMedian(means)
+        let globalDist = means.map { m in (0..<3).map { pow(m[$0] - median[$0], 2) }.reduce(0, +).squareRoot() }
+        if let hit = outlier(globalDist) { return hit }
+        // Zebra-striped lists alternate two backgrounds: compare each row against its own parity band.
+        guard rows.count >= 6 else { return nil }
+        let evenMedian = channelMedian(means.indices.filter { $0.isMultiple(of: 2) }.map { means[$0] })
+        let oddMedian = channelMedian(means.indices.filter { !$0.isMultiple(of: 2) }.map { means[$0] })
+        let parityDist = means.indices.map { i -> Double in
+            let ref = i.isMultiple(of: 2) ? evenMedian : oddMedian
+            return (0..<3).map { pow(means[i][$0] - ref[$0], 2) }.reduce(0, +).squareRoot()
+        }
+        return outlier(parityDist)
     }
 
     static func mean(_ r: ScreenRect, _ img: CapturedImage) -> [Double]? {
@@ -85,7 +105,7 @@ enum RowHighlight {
         var last = first
         var watched = false
         while left() >= minWatchMs, !WaitHub.stopped {
-            guard let watch = await startWatch(region, app: app, desktop: desktop, withinMs: left()) else {
+            guard let watch = await startWatch(region, app: app, window: window, desktop: desktop, withinMs: left()) else {
                 return watched ? (last == nil ? .unreadable : .notMoved) : .unreadable
             }
             watched = true
@@ -118,10 +138,10 @@ enum RowHighlight {
     static let minWatchMs = 100
 
     /// Starts a region watch within `withinMs`. A watch that comes up after that is stopped as soon as it exists.
-    static func startWatch(_ region: ScreenRect, app: AppRef, desktop: DesktopIO, withinMs: Int) async -> (any RegionWatch)? {
+    static func startWatch(_ region: ScreenRect, app: AppRef, window: UInt32? = nil, desktop: DesktopIO, withinMs: Int) async -> (any RegionWatch)? {
         let late = LateWatch()
         return await Deadline.race(ms: withinMs, {
-            guard let w = try? await desktop.watchRegion(region, app: app) else { return nil }
+            guard let w = try? await desktop.watchRegion(region, app: app, window: window) else { return nil }
             return late.keep(w) ? w : nil
         }, fallback: { late.abandon(); return nil })
     }

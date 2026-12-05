@@ -13,6 +13,7 @@ struct Surface: AsyncParsableCommand {
     @Option var task: BenchKind
     @Option var level = 1
     @Option var seed: UInt64 = 1
+    @Option(help: "Optional JSONL file path to mirror pointer events to disk.") var record: String?
 
     @MainActor
     func run() async throws {
@@ -20,7 +21,7 @@ struct Surface: AsyncParsableCommand {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         NSEvent.isMouseCoalescingEnabled = false
-        let controller = SurfaceController(task: spec)
+        let controller = SurfaceController(task: spec, recordPath: record)
         SurfaceController.shared = controller
         controller.show()
         // A window whose runner died would stay open for good.
@@ -42,17 +43,34 @@ final class SurfaceController: NSObject, NSWindowDelegate {
     private(set) var ink: [[ScreenPoint]] = []
     private(set) var drag: DragState?
     private(set) var chase: ChaseState?
+    private(set) var regions: RegionsState?
     private var window: NSWindow!
     private var canvas: SurfaceCanvas!
     private var status: NSTextField!
     private var pressed = false
     private let encoder = JSONEncoder()
+    private let recordHandle: FileHandle?
 
-    init(task: BenchTask) {
+    init(task: BenchTask, recordPath: String? = nil) {
         self.task = task
-        outline = task.trace.map(BenchScoring.outline) ?? []
+        if let trace = task.trace {
+            outline = BenchScoring.outline(trace)
+        } else if let scene = task.scene {
+            outline = BenchScoring.sceneOutlines(scene).flatMap { $0 }
+        } else {
+            outline = []
+        }
         drag = task.drag.map(DragState.init)
         chase = task.chase.map(ChaseState.init)
+        regions = task.regions.map(RegionsState.init)
+        if let recordPath {
+            let url = URL(fileURLWithPath: recordPath)
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: recordPath, contents: nil)
+            recordHandle = try? FileHandle(forWritingTo: url)
+        } else {
+            recordHandle = nil
+        }
     }
 
     var elapsed: Double { ProcessInfo.processInfo.systemUptime - started }
@@ -103,17 +121,21 @@ final class SurfaceController: NSObject, NSWindowDelegate {
         }
         drag?.apply(event)
         chase?.apply(event)
+        regions?.apply(event)
         updateStatus()
         canvas.needsDisplay = true
     }
 
     private func updateStatus() {
         if let chase { status.stringValue = "Hits: \(chase.hits) of \(chase.task.hitsWanted)" }
+        if let regions { status.stringValue = "Hits: \(regions.hits) of \(regions.task.targets.count)" }
     }
 
     private func emit(_ event: BenchEvent) {
         guard let data = try? encoder.encode(event) else { return }
-        FileHandle.standardOutput.write(data + Data([0x0A]))
+        let line = data + Data([0x0A])
+        FileHandle.standardOutput.write(line)
+        recordHandle?.write(line)
     }
 
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
@@ -148,9 +170,23 @@ final class SurfaceCanvas: NSView {
         NSColor.white.setFill()
         bounds.fill()
         guard let c = controller else { return }
-        if c.task.trace != nil {
+        if c.task.trace != nil || c.task.scene != nil {
             Self.stroke(c.outline, Self.grey, width: 3)
             Self.stroke(c.ink, Self.blue, width: 2)
+        }
+        if let spec = c.task.regions, let state = c.regions {
+            for target in spec.targets {
+                guard let first = target.polygon.first else { continue }
+                let poly = NSBezierPath()
+                poly.move(to: NSPoint(x: first.x, y: first.y))
+                for pt in target.polygon.dropFirst() { poly.line(to: NSPoint(x: pt.x, y: pt.y)) }
+                poly.close()
+                let color = state.hitIds.contains(target.id)
+                    ? NSColor(srgbRed: 0.16, green: 0.68, blue: 0.28, alpha: 1)
+                    : Self.red
+                color.setFill()
+                poly.fill()
+            }
         }
         if let spec = c.task.drag, let drag = c.drag {
             let ring = NSBezierPath(ovalIn: NSRect(x: spec.target.x - spec.ringRadius, y: spec.target.y - spec.ringRadius,

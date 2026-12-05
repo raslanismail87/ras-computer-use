@@ -8,7 +8,7 @@
     {
       "name": "ras-computer-use",
       "source": "./plugin/ras-computer-use",
-      "description": "Fast macOS computer use for Claude Code and Codex: one call per UI task."
+      "description": "Fast, zero-key macOS computer use for Claude Code and Codex: inspect apps via accessibility + Vision and run multi-step PlanDSL 2.0 programs in the background."
     }
   ]
 }

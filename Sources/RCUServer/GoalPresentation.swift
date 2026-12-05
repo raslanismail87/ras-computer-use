@@ -10,11 +10,30 @@ public enum GoalPresentation {
     public static func note(_ r: GoalResult) -> String? { r.status == .completed ? completedNote : nil }
 
     public static func text(_ r: GoalResult) -> String {
-        if r.reportsAfter == true { return r.briefText }
+        if r.reportsAfter == true {
+            if isCleanAfterReport(r) {
+                let count = r.steps.count
+                let totalMs = r.timing.totalMs.isFinite ? Int(r.timing.totalMs.rounded()) : 0
+                let label = r.status == .succeeded ? "verified" : "ok"
+                let header = "status: \(r.status.rawValue): \(label) \(count)/\(count) steps (\(totalMs) ms)"
+                if let obs = r.observation, !obs.isEmpty { return "\(header)\n\(obs)" }
+                return header
+            }
+            return r.briefText
+        }
         guard let note = note(r) else { return r.compactText }
         var lines = r.compactText.components(separatedBy: "\n")
         lines.insert("note: \(note)", at: min(1, lines.count))
         return lines.joined(separator: "\n")
+    }
+
+    private static func isCleanAfterReport(_ r: GoalResult) -> Bool {
+        guard r.reportsAfter == true else { return false }
+        guard r.status == .completed || r.status == .succeeded else { return false }
+        guard r.pending == nil, r.cancellation == nil else { return false }
+        guard r.verification != .answerShown else { return false }
+        guard !r.steps.isEmpty else { return false }
+        return r.steps.allSatisfy { $0.outcome == "ok" }
     }
 
     /// A run that stopped short gets a picture of what the app shows, so the host can see why. A run that finished
@@ -35,9 +54,13 @@ public enum GoalPresentation {
         r.cancellation != nil ? JobManager.State.cancelled.rawValue : r.status.rawValue
     }
 
-    public static func structured(_ r: GoalResult) -> JSONValue {
+    public static func structured(_ r: GoalResult, visualDiff: VisualDiffSummary? = nil) -> JSONValue {
         // A number that is not finite cannot be written as JSON and would cost the whole response.
         func ms(_ value: Double) -> JSONValue { .number(value.isFinite ? value.rounded() : 0) }
+        func finite(_ value: Double) -> JSONValue { .number(value.isFinite ? value : 0) }
+        func rectJSON(_ rect: ScreenRect) -> JSONValue {
+            ["x": finite(rect.x), "y": finite(rect.y), "width": finite(rect.width), "height": finite(rect.height)]
+        }
         var o: [String: JSONValue] = ["status": .string(r.status.rawValue), "summary": .string(r.summary)]
         if let note = note(r) { o["note"] = .string(note) }
         if let v = r.verification { o["verification"] = .string(v.rawValue) }
@@ -63,15 +86,114 @@ public enum GoalPresentation {
         if !failures.isEmpty { timing["request_failures"] = .object(failures.mapValues { .number(Double($0)) }) }
         o["timing"] = .object(timing)
         if let obs = r.observation { o["observation"] = .string(obs) }
+        if let diff = visualDiff {
+            var d: [String: JSONValue] = [
+                "changed_fraction": finite(diff.changedFraction),
+                "changed_pixels": .number(Double(diff.changedPixels)),
+                "mean_delta_e": finite(diff.meanDeltaE),
+                "omitted_image": .bool(diff.omittedImage),
+                "cropped": .bool(diff.cropped),
+                "summary": .string(diff.summaryLine),
+            ]
+            if let wb = diff.windowBox { d["window_box"] = rectJSON(wb) }
+            if let cb = diff.canvasBox { d["canvas_box"] = rectJSON(cb) }
+            o["visual_diff"] = .object(d)
+        }
+        if !r.steps.isEmpty || visualDiff != nil {
+            o["narrative"] = .string(BehaviorNarrative.distill(steps: r.steps, visualDiff: visualDiff, outcome: outcome(r)))
+        }
         return .object(o)
     }
 
-    /// `image` is a JPEG of the app's focused window, when one belongs with the result. A result with a picture
-    /// carries no structured content (see `ToolResult.structured`).
-    public static func toolResult(_ r: GoalResult, image: Data? = nil) -> ToolResult {
-        var blocks: [ContentBlock] = [.text(text(r))]
-        if let image { blocks.append(.image(image, mimeType: "image/jpeg")) }
-        return ToolResult(blocks, isError: r.status == .failed, outcome: outcome(r), structured: structured(r))
+    /// `image` is a JPEG of the app's focused window (or cropped diff/canvas/ROI), when one belongs with the result.
+    /// When `visualDiff.omittedImage` is true, the image payload is omitted (0 vision tokens) while keeping the 1-line
+    /// `visual_diff:` summary in text and structured output. A result with a picture carries no structured content.
+    public static func toolResult(_ r: GoalResult, image: Data? = nil, visualDiff: VisualDiffSummary? = nil) -> ToolResult {
+        var body = text(r)
+        if let visualDiff {
+            body += "\n" + visualDiffLine(visualDiff)
+        }
+        if r.reportsAfter == true, !r.steps.isEmpty || visualDiff != nil {
+            body += "\n" + narrativeLine(r, visualDiff: visualDiff)
+        }
+        let attachedImage = (visualDiff?.omittedImage == true) ? nil : image
+        var blocks: [ContentBlock] = [.text(body)]
+        if let attachedImage { blocks.append(.image(attachedImage, mimeType: "image/jpeg")) }
+        return ToolResult(blocks, isError: r.status == .failed, outcome: outcome(r), structured: structured(r, visualDiff: visualDiff))
+    }
+
+    /// Compact Agent S3-style `action -> verified effect` narrative line for `act` results.
+    public static func narrativeLine(_ r: GoalResult, visualDiff: VisualDiffSummary? = nil) -> String {
+        "narrative: " + BehaviorNarrative.distill(steps: r.steps, visualDiff: visualDiff, outcome: outcome(r))
+    }
+
+    /// Concise 1-line `visual_diff:` summary for `act` output.
+    public static func visualDiffLine(_ diff: VisualDiffSummary) -> String {
+        diff.summaryLine
+    }
+
+    /// Concise 1-line `probe:` summaries for `look(probe: ...)` output (0 vision tokens).
+    public static func probeLines(_ results: [ColorProbeResult]) -> [String] {
+        results.map(\.summaryLine)
+    }
+
+    /// Compact `r# seed=...`, `gaps:`, and `preview_fill:` lines for `look(topology: ...)` output.
+    public static func topologyLines(_ topology: CanvasTopologyResult, frame: CanvasFrame? = nil) -> [String] {
+        var lines: [String] = []
+        for region in topology.regions {
+            let sx = String(format: "%.3f", region.interiorSeed.x)
+            let sy = String(format: "%.3f", region.interiorSeed.y)
+            let area = String(format: "%.1f%%", region.areaFraction * 100.0)
+            var parts = ["\(region.id) seed=canvas@(\(sx),\(sy)) area=\(area)"]
+            if region.clearancePx > 0 {
+                parts.append(String(format: "clear=%.0fpx", region.clearancePx))
+            }
+            let b = region.normalizedRect
+            parts.append(String(format: "box=%.2f,%.2f,%.2f,%.2f", b.x, b.y, b.width, b.height))
+            if !region.avgRGB.isEmpty { parts.append(region.avgRGB) }
+            lines.append(parts.joined(separator: " "))
+        }
+        if !topology.gaps.isEmpty {
+            let formatted = topology.gaps.map { g -> String in
+                let gx = String(format: "%.3f", g.point.x)
+                let gy = String(format: "%.3f", g.point.y)
+                let w = String(format: "%.0fpx", g.widthPx)
+                let leak = g.leaksTo.map { " leaks_to=\($0)" } ?? ""
+                let repair = g.repair.isEmpty ? "" : " repair=\"\(g.repair)\""
+                return "\(g.id)@canvas@(\(gx),\(gy)) width=\(w)\(leak)\(repair)"
+            }
+            lines.append("gaps: " + formatted.joined(separator: "; "))
+        } else if !topology.regions.isEmpty || topology.previewEnclosed != nil {
+            lines.append("gaps: none")
+        }
+        if topology.previewEnclosed != nil || topology.previewLeaksTo != nil || topology.previewAreaFraction != nil || topology.previewSeed != nil {
+            var parts: [String] = []
+            if let enc = topology.previewEnclosed { parts.append("enclosed=\(enc)") }
+            if let leak = topology.previewLeaksTo { parts.append("leaks_to=\(leak)") }
+            if let area = topology.previewAreaFraction { parts.append(String(format: "area=%.1f%%", area * 100.0)) }
+            if let seed = topology.previewSeed {
+                parts.append(String(format: "seed=canvas@(%.3f,%.3f)", seed.x, seed.y))
+            }
+            if !topology.previewGapIds.isEmpty {
+                parts.append("gaps=[\(topology.previewGapIds.joined(separator: ","))]")
+            }
+            lines.append("preview_fill: " + parts.joined(separator: " "))
+        }
+        _ = frame
+        return lines
+    }
+
+    /// Compact unzoomed coordinate header for `look(region:, zoom:)` Retina crops.
+    public static func zoomRegionHeader(windowRect: ScreenRect, canvasRect: ScreenRect?, zoom: Int?) -> String {
+        func fmt(_ r: ScreenRect) -> String {
+            String(format: "(%.3f,%.3f,%.3f,%.3f)", r.x, r.y, r.width, r.height)
+        }
+        var parts: [String] = []
+        if let zoom { parts.append("zoom=\(zoom)x") }
+        if let canvasRect { parts.append("canvas=\(fmt(canvasRect))") }
+        parts.append("win=\(fmt(windowRect))")
+        parts.append("coords=unzoomed")
+        return "crop: " + parts.joined(separator: " ")
     }
 
     /// A call that could not start (the desktop was not available, the call was cancelled while it waited).
@@ -79,5 +201,47 @@ public enum GoalPresentation {
         let summary = "not started: \(error)"
         return ToolResult([.text("status: failed\nsummary: \(summary)")], isError: true, outcome: JobManager.State.failed.rawValue,
                           structured: ["status": "failed", "summary": .string(summary)])
+    }
+
+    /// Actionable response when macOS Accessibility or Screen Recording permission is missing.
+    public static func permissionMissing(detail: String, hostName: String, hostBundlePath: String?,
+                                         missingAccessibility: Bool, missingScreenRecording: Bool,
+                                         openedPane: String?) -> ToolResult {
+        var missing: [String] = []
+        if missingAccessibility { missing.append("Accessibility") }
+        if missingScreenRecording { missing.append("Screen Recording") }
+        if missing.isEmpty { missing.append(detail) }
+        let hostLabel = hostBundlePath.map { "\(hostName) (\($0))" } ?? hostName
+        var panes: [String] = []
+        if missingAccessibility { panes.append("Privacy & Security › Accessibility") }
+        if missingScreenRecording { panes.append("Privacy & Security › Screen & System Audio Recording") }
+        var lines = [
+            "status: needs_permission",
+            "missing: \(missing.joined(separator: ", "))",
+            "host: \(hostLabel)",
+        ]
+        if let openedPane {
+            lines.append("settings: opened System Settings › \(openedPane)")
+        } else if !panes.isEmpty {
+            lines.append("settings: System Settings › \(panes.joined(separator: " and "))")
+        }
+        var action = "Enable \"\(hostName)\" in System Settings › \(panes.isEmpty ? "Privacy & Security" : panes.joined(separator: " & "))."
+        if missingScreenRecording {
+            action += " Note: after enabling Screen Recording, quit and restart \(hostName) so macOS applies it."
+        }
+        action += " Or run `rcu doctor --fix --wait`."
+        lines.append("action: \(action)")
+
+        var structured: [String: JSONValue] = [
+            "status": "needs_permission",
+            "missing": .array(missing.map { .string($0) }),
+            "host": .string(hostName),
+            "detail": .string(detail),
+            "action": .string(action),
+        ]
+        if let hostBundlePath { structured["host_bundle_path"] = .string(hostBundlePath) }
+        if let openedPane { structured["opened_settings_pane"] = .string(openedPane) }
+        if missingScreenRecording { structured["requires_restart_for_screen_recording"] = true }
+        return ToolResult([.text(lines.joined(separator: "\n"))], isError: true, outcome: "needs_permission", structured: .object(structured))
     }
 }

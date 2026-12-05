@@ -11,6 +11,8 @@ enum Apps {
             case .appKit: return "appkit"
             case .qt: return "qt"
             case .electron: return "electron"
+            case .chromium: return "chromium"
+            case .jvm: return "jvm"
             case .other: return "other"
             }
         }()
@@ -32,11 +34,14 @@ enum Apps {
     /// as its bundle states it (CFBundleDisplayName and CFBundleName, in the user's languages), then through the
     /// installed apps and Launch Services; only then does a name that merely contains the query count.
     static func running(_ query: String) -> NSRunningApplication? {
+        if let pid = Int32(query), pid > 0, let byPid = NSRunningApplication(processIdentifier: pid),
+           !byPid.isTerminated, byPid.activationPolicy != .prohibited {
+            return byPid
+        }
         let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
             .sorted { $0.activationPolicy == .regular && $1.activationPolicy != .regular }
         let shown = apps.map { AppIdentity(names: [$0.localizedName].compactMap { $0 }, bundleId: $0.bundleIdentifier) }
         if let i = AppMatch.best(query, in: shown) { return apps[i] }
-        if let pid = Int32(query), let byPid = apps.first(where: { $0.processIdentifier == pid }) { return byPid }
         let stated = apps.map { app in AppIdentity(names: app.bundleURL.map(AppNames.of) ?? [], bundleId: app.bundleIdentifier) }
         if let i = AppMatch.best(query, in: stated) { return apps[i] }
         if let url = installedURL(query), let byURL = apps.first(where: { $0.bundleURL?.standardizedFileURL == url.standardizedFileURL }) {
@@ -109,6 +114,26 @@ enum Apps {
         let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         try await waitReady(app.processIdentifier, timeout: timeout, freshlyLaunched: true)
         return ref(app)
+    }
+
+    /// Opens `path` in `app` via the sanctioned `NSWorkspace.shared.open(_:withApplicationAt:configuration:)` API
+    /// without activating the target app (zero focus steals, zero TCC prompts).
+    static func openFile(path: String, inApp app: AppRef) async throws {
+        let expanded = (path as NSString).expandingTildeInPath
+        guard FileManager.default.fileExists(atPath: expanded) else {
+            throw DesktopError.failed("file not found: \(path)")
+        }
+        let fileURL = URL(fileURLWithPath: expanded)
+        let appURL: URL? = NSRunningApplication(processIdentifier: app.pid)?.bundleURL
+            ?? app.bundleId.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+            ?? installedURL(app.name)
+        guard let appURL else {
+            throw DesktopError.appNotFound("could not locate application bundle for '\(app.name)'")
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.addsToRecentItems = false
+        _ = try await NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: config)
     }
 
     /// Ready = finished launching and answering accessibility. A freshly launched app is also given a few seconds

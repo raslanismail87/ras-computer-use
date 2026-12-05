@@ -27,9 +27,16 @@ enum AX {
         static let focused = 18, parent = 19, singleSelectedCells = 20
     }
 
-    static func attribute(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+    static func attribute(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> CFTypeRef? {
+        AXUIElementSetMessagingTimeout(el, timeout)
         var value: CFTypeRef?
         return AXUIElementCopyAttributeValue(el, name as CFString, &value) == .success ? value : nil
+    }
+
+    static func parameterized(_ el: AXUIElement, _ name: String, _ parameter: CFTypeRef, timeout: Float = messagingTimeout) -> CFTypeRef? {
+        AXUIElementSetMessagingTimeout(el, timeout)
+        var value: CFTypeRef?
+        return AXUIElementCopyParameterizedAttributeValue(el, name as CFString, parameter, &value) == .success ? value : nil
     }
 
     static func string(_ el: AXUIElement, _ name: String) -> String? { stringValue(attribute(el, name)) }
@@ -86,7 +93,7 @@ enum AX {
         if err == .cannotComplete { return stalled(err, after: seconds(since: start)) ? .stalled : .gone }
         if err == .invalidUIElement { return .gone }
         if debugCounters { counterLock.withLock { batchFallbacks += 1 } }
-        return .values(names.map { attribute(el, $0) })
+        return .values(names.map { attribute(el, $0, timeout: timeout) })
     }
 
     /// Fetches many attributes in one IPC round trip; missing attributes come back as nil. The whole result is nil
@@ -122,9 +129,9 @@ enum AX {
         spread(els, workers: workers, halted: nil, halts: { $0 == nil }) { actionNames($0) }.map { $0 ?? [] }
     }
 
-    /// Runs `body` over `items` on `workers` threads, results in input order. Once a result `halts`, the items not yet
-    /// started get `halted` without running `body`: an app that did not answer one request in time would make every
-    /// further request wait out the timeout too.
+    /// Runs `body` over `items` on `workers` threads via dynamic work-stealing, returning results in input order.
+    /// Once a result `halts`, unclaimed items keep `halted` without calling `body`: an app that did not answer one
+    /// request in time would make every further request wait out the timeout too.
     static func spread<E, T>(_ items: [E], workers: Int, halted: T, halts: @Sendable (T) -> Bool,
                              _ body: @Sendable (E) -> T) -> [T] {
         let stop = Latch()
@@ -134,20 +141,46 @@ enum AX {
             if halts(result) { stop.set() }
             return result
         }
-        guard workers > 1, items.count >= 8 else { return items.map(run) }
-        let box = Results<T>(count: items.count)
-        let chunk = (items.count + workers - 1) / workers
-        DispatchQueue.concurrentPerform(iterations: workers) { w in
-            for i in stride(from: w * chunk, to: min(items.count, (w + 1) * chunk), by: 1) { box.set(i, run(items[i])) }
+        guard workers > 1, items.count >= 4 else { return items.map(run) }
+        let source = Items(items)
+        let box = Results<T>(count: items.count, initial: halted)
+        let cursor = WorkCursor(limit: items.count)
+        let activeWorkers = min(workers, items.count)
+        DispatchQueue.concurrentPerform(iterations: activeWorkers) { _ in
+            while let i = cursor.next(stopped: { stop.isSet }) {
+                let result = body(source[i])
+                if halts(result) { stop.set() }
+                box.set(i, result)
+            }
         }
-        return box.values.map { $0! }
+        return box.values
+    }
+
+    private final class Items<E>: @unchecked Sendable {
+        let values: [E]
+        init(_ values: [E]) { self.values = values }
+        subscript(_ i: Int) -> E { values[i] }
     }
 
     private final class Results<T>: @unchecked Sendable {
         private let lock = NSLock()
-        private(set) var values: [T?]
-        init(count: Int) { values = Array(repeating: nil, count: count) }
+        private(set) var values: [T]
+        init(count: Int, initial: T) { values = Array(repeating: initial, count: count) }
         func set(_ i: Int, _ v: T) { lock.withLock { values[i] = v } }
+    }
+
+    private final class WorkCursor: @unchecked Sendable {
+        private let lock = NSLock()
+        private var index = 0
+        private let limit: Int
+        init(limit: Int) { self.limit = limit }
+        func next(stopped: () -> Bool) -> Int? {
+            lock.withLock {
+                if stopped() || index >= limit { return nil }
+                defer { index += 1 }
+                return index
+            }
+        }
     }
 
     private final class Latch: @unchecked Sendable {
@@ -222,7 +255,8 @@ enum AX {
     }
 
     /// How many values an array attribute holds, without transferring them.
-    static func count(_ el: AXUIElement, _ name: String) -> Int? {
+    static func count(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> Int? {
+        AXUIElementSetMessagingTimeout(el, timeout)
         var n: CFIndex = 0
         return AXUIElementGetAttributeValueCount(el, name as CFString, &n) == .success ? n : nil
     }
@@ -241,16 +275,19 @@ enum AX {
     }
 
     @discardableResult
-    static func perform(_ el: AXUIElement, _ action: String) -> AXError {
-        AXUIElementPerformAction(el, action as CFString)
+    static func perform(_ el: AXUIElement, _ action: String, timeout: Float = messagingTimeout) -> AXError {
+        AXUIElementSetMessagingTimeout(el, timeout)
+        return AXUIElementPerformAction(el, action as CFString)
     }
 
     @discardableResult
-    static func set(_ el: AXUIElement, _ name: String, _ value: CFTypeRef) -> AXError {
-        AXUIElementSetAttributeValue(el, name as CFString, value)
+    static func set(_ el: AXUIElement, _ name: String, _ value: CFTypeRef, timeout: Float = messagingTimeout) -> AXError {
+        AXUIElementSetMessagingTimeout(el, timeout)
+        return AXUIElementSetAttributeValue(el, name as CFString, value)
     }
 
-    static func isSettable(_ el: AXUIElement, _ name: String) -> Bool {
+    static func isSettable(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> Bool {
+        AXUIElementSetMessagingTimeout(el, timeout)
         var settable: DarwinBoolean = false
         return AXUIElementIsAttributeSettable(el, name as CFString, &settable) == .success && settable.boolValue
     }

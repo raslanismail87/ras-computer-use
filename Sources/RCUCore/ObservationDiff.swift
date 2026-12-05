@@ -73,14 +73,26 @@ public enum ObservationDiff {
         let controls = Set(before.elements.filter { Self.isWindowControl($0, in: before) }.map(\.ref))
             .union(after.elements.filter { Self.isWindowControl($0, in: after) }.map(\.ref))
         // What a changed element shows now is told without where it is: the caller has its place already.
+        let compact = renderer.compact
+        let maxWholeWindowTokens = compact ? 1000 : wholeWindowTokens
+        let maxDiffLines = compact ? 25 : lineLimit
+        let maxGoneLines = compact ? 8 : goneLimit
         var placeless = renderer
         placeless.includeFrames = false
         var whole = renderer
-        whole.tokenBudget = min(renderer.tokenBudget, wholeWindowTokens)
+        whole.tokenBudget = min(renderer.tokenBudget, maxWholeWindowTokens)
         whole.menuTokenBudget = 0
         let old = Dictionary(before.elements.map { ($0.ref, $0) }, uniquingKeysWith: { a, _ in a })
         let now = Dictionary(after.elements.map { ($0.ref, $0) }, uniquingKeysWith: { a, _ in a })
-        let order = Self.readingOrder(after)
+        let oldByWindow = Dictionary(grouping: before.elements.filter { !controls.contains($0.ref) }) { $0.windowRef ?? "" }
+        let nowByWindow = Dictionary(grouping: after.elements.filter { !controls.contains($0.ref) }) { $0.windowRef ?? "" }
+        var cachedOrder: [UIElement]?
+        func readingOrder() -> [UIElement] {
+            if let cachedOrder { return cachedOrder }
+            let computed = Self.readingOrder(after)
+            cachedOrder = computed
+            return computed
+        }
         var told = Set<String>()
         var wholeWindows = Set<String>()
 
@@ -116,7 +128,7 @@ public enum ObservationDiff {
             // A window listed by its header before (another document) and read now is new to the caller in all it
             // holds; one no longer read tells nothing about what it held.
             if w.walked, was?.walked == false {
-                shownWhole(w, mark: "~", notes(w) + ["its elements are listed for the first time"])
+                shownWhole(w, mark: "~", notes(w) + [compact ? "first read" : "its elements are listed for the first time"])
                 continue
             }
             guard w.walked, let was, was.walked else {
@@ -128,13 +140,26 @@ public enum ObservationDiff {
                 continue
             }
 
+            // Lossless per-window unchanged fast-path: skip tree walks when title/focus/placement and all element
+            // refs, parents, focus states and visible Faces match identically.
+            if notes(w).isEmpty {
+                let oldEls = oldByWindow[w.ref] ?? []
+                let newEls = nowByWindow[w.ref] ?? []
+                if oldEls.count == newEls.count,
+                   zip(oldEls, newEls).allSatisfy({ a, b in
+                       a.ref == b.ref && a.parentRef == b.parentRef && a.focused == b.focused && Face(a) == Face(b)
+                   }) {
+                    continue
+                }
+            }
+
             // An element is shown when a line stands for it: before, for what it was; after, for what it is.
             let entries = renderer.lines(of: w, in: after)
             let covered = Set(entries.flatMap(\.refs))
             let coveredBefore = Set(renderer.lines(of: was, in: before).flatMap(\.refs))
             func listed(_ el: UIElement) -> Bool { (covered.contains(el.ref) || el.focused) && !controls.contains(el.ref) }
             func listedBefore(_ el: UIElement) -> Bool { (coveredBefore.contains(el.ref) || el.focused) && !controls.contains(el.ref) }
-            let inWindowNow = order.filter { $0.windowRef == w.ref }
+            let inWindowNow = readingOrder().filter { $0.windowRef == w.ref }
             let inWindow = before.elements.filter { $0.windowRef == w.ref }
             var added: [UIElement] = [], changed: [(was: UIElement, now: UIElement)] = []
             // Every element of the window that is new, listed by a line of its own or by its row's.
@@ -148,10 +173,27 @@ public enum ObservationDiff {
                     if listed(el) { added.append(el) }
                 }
             }
+            // Virtualized/culled containers (hiddenRows > 0 before or after) drop off-viewport rows on scroll:
+            // never report their disappeared children as `- gone` while the container itself still exists.
+            let culledContainers = Set(
+                inWindow.filter { ($0.hiddenRows ?? 0) > 0 }.map(\.ref)
+                + inWindowNow.filter { ($0.hiddenRows ?? 0) > 0 }.map(\.ref)
+            )
+            func culledAncestor(_ el: UIElement) -> String? {
+                guard !culledContainers.isEmpty else { return nil }
+                var ref = el.parentRef
+                var seen = Set<String>()
+                while let r = ref, seen.insert(r).inserted {
+                    if culledContainers.contains(r), now[r] != nil { return r }
+                    ref = old[r]?.parentRef
+                }
+                return nil
+            }
             // Of what is gone, the outermost element stands for what was inside it (a sheet for its fields and buttons).
             // What a row held is told by the row's line as long as the row is there.
             var gone: [(UIElement, inside: Int)] = []
             var goneRefs = Set<String>()
+            var culledOutByContainer: [String: Int] = [:]
             func inLastingRow(_ el: UIElement) -> Bool {
                 var ref = el.parentRef
                 var seen = Set<String>()
@@ -165,6 +207,10 @@ public enum ObservationDiff {
                 for el in inWindow {
                     if let still = now[el.ref], still.role == el.role { continue }
                     if inLastingRow(el) { continue }
+                    if let container = culledAncestor(el) {
+                        culledOutByContainer[container, default: 0] += 1
+                        continue
+                    }
                     goneRefs.insert(el.ref)
                 }
             }
@@ -251,10 +297,28 @@ public enum ObservationDiff {
             var single: [String] = []
             for (was, el) in changed where !grouped.contains(el.ref) {
                 if el.role != "AXRow", differsOnly(was, el, in: \.selected), inReselectedRow(el) { continue }
-                // A table's row is told by its line, which shows what is in it.
-                let shows = (el.role == "AXRow" ? rowLines[el.ref] : nil).map { $0.trimmingCharacters(in: .whitespaces) } ?? placeless.describe(el)
-                single.append("~ " + shows + " (" + Self.difference(was, el) + ")")
+                let shift = culledOutByContainer[el.ref].map { $0 > 0 ? "; viewport shifted" : "" } ?? ""
+                if compact, el.role != "AXRow",
+                   was.label == el.label, was.visibleText == el.visibleText, was.enabled == el.enabled,
+                   was.selected == el.selected, was.hiddenRows == el.hiddenRows, was.value != el.value {
+                    let roleToken = ObservationRenderer.shortRole(el.role)
+                    let lbl = el.label.map { " \"\(ObservationRenderer.clip($0, 48))\"" } ?? ""
+                    let oldV = ObservationRenderer.clip(was.value ?? "", 48)
+                    let newV = ObservationRenderer.clip(el.value ?? "", 48)
+                    single.append("~ \(el.ref) \(roleToken)\(lbl) \"\(oldV)\"→\"\(newV)\"\(shift)")
+                } else {
+                    // A table's row is told by its line, which shows what is in it.
+                    let shows = (el.role == "AXRow" ? rowLines[el.ref] : nil).map { $0.trimmingCharacters(in: .whitespaces) } ?? placeless.describe(el)
+                    single.append("~ " + shows + " (" + Self.difference(was, el) + shift + ")")
+                }
                 bodyTold.insert(el.ref)
+            }
+            for (ref, count) in culledOutByContainer.sorted(by: { $0.key < $1.key }) where count > 0 && !bodyTold.contains(ref) {
+                guard let container = now[ref] else { continue }
+                let hidden = container.hiddenRows ?? 0
+                let note = hidden > 0 ? "viewport shifted; \(hidden) rows out of view" : "viewport shifted"
+                single.append("~ " + placeless.describe(container) + " (\(note))")
+                bodyTold.insert(ref)
             }
 
             // What is new, as the observation lists it, under the lines that say where it is. A row is new when its
@@ -284,10 +348,13 @@ public enum ObservationDiff {
             }
             var tree: [String] = []
             var news = 0
+            let indentDrop = compact ? 1 : 2
+            let contextPad = compact ? " " : "  "
             for i in entries.indices where selected[i] || context[i] {
-                let text = String(entries[i].text.dropFirst(2))
+                let rawText = entries[i].text
+                let text = rawText.count >= indentDrop ? String(rawText.dropFirst(indentDrop)) : rawText
                 bodyTold.formUnion(entries[i].refs)
-                guard selected[i] else { tree.append("  " + text); continue }
+                guard selected[i] else { tree.append(contextPad + text); continue }
                 news += 1
                 if let ref = entries[i].refs.first, let was = replacedBy[ref], let el = now[ref] {
                     let difference = Face(was) == Face(el) ? "" : ", " + Self.difference(was, el)
@@ -298,20 +365,25 @@ public enum ObservationDiff {
             }
 
             let header = notes(w)
-            if news > lineLimit || single.count > lineLimit {
-                shownWhole(w, mark: "~", header + ["much of it changed; as it is now"])
+            if news > maxDiffLines || single.count > maxDiffLines {
+                shownWhole(w, mark: "~", header + [compact ? "re-rendered" : "much of it changed; as it is now"])
                 continue
             }
             body.append(contentsOf: single)
             body.append(contentsOf: groups)
             body.append(contentsOf: tree)
-            for (el, inside) in gone.prefix(goneLimit) {
-                let role = el.role + (el.subrole.flatMap { $0 == "AXUnknown" ? nil : "/" + $0.replacingOccurrences(of: "AX", with: "") } ?? "")
+            for (el, inside) in gone.prefix(maxGoneLines) {
+                let role: String
+                if compact {
+                    role = ObservationRenderer.shortRole(el.role)
+                } else {
+                    role = el.role + (el.subrole.flatMap { $0 == "AXUnknown" ? nil : "/" + $0.replacingOccurrences(of: "AX", with: "") } ?? "")
+                }
                 let shown = el.label ?? (el.role == "AXStaticText" ? el.value.flatMap { $0.isEmpty ? nil : $0 } : nil)
-                body.append("- \(el.ref) \(role)" + (shown.map { " \"\(ObservationRenderer.clip($0, 60))\"" } ?? "")
-                            + (inside > 0 ? " and \(inside) element\(inside == 1 ? "" : "s") in it" : ""))
+                let insideText = inside > 0 ? (compact ? " (+\(inside) inside)" : " and \(inside) element\(inside == 1 ? "" : "s") in it") : ""
+                body.append("- \(el.ref) \(role)" + (shown.map { " \"\(ObservationRenderer.clip($0, compact ? 48 : 60))\"" } ?? "") + insideText)
             }
-            if gone.count > goneLimit { body.append("- and \(gone.count - goneLimit) more gone") }
+            if gone.count > maxGoneLines { body.append("- and \(gone.count - maxGoneLines) more gone") }
 
             if !header.isEmpty {
                 lines.append("~ window \(w.ref) \"\(w.title)\" (\(header.joined(separator: ", ")))")
@@ -333,7 +405,7 @@ public enum ObservationDiff {
                     shownRefs.insert(ref)
                 }
             } else if before.focusedRef != nil, !cut {
-                lines.append("focus: no element has the keyboard")
+                lines.append(compact ? "focus: none" : "focus: no element has the keyboard")
             }
         }
 
@@ -345,20 +417,28 @@ public enum ObservationDiff {
         let drawn = !drawnWindows.isEmpty || !canvases.isEmpty
         let unchanged = lines.isEmpty && !cut && !drawn
         if lines.isEmpty {
-            lines.append(cut ? "no change in what could be read of the app" : drawn ? "no change in what the app exposes to accessibility" : "no change in what the app shows")
+            if compact {
+                lines.append(cut ? "no change (truncated)" : drawn ? "no change in AX (canvas not diffed)" : "no change")
+            } else {
+                lines.append(cut ? "no change in what could be read of the app" : drawn ? "no change in what the app exposes to accessibility" : "no change in what the app shows")
+            }
         }
         if !drawnWindows.isEmpty {
             let named = drawnWindows.map { "window \($0)" }.joined(separator: ", ")
-            lines.append("(the content of \(named) is drawn by the app and not exposed to accessibility: what changed there is not compared; a picture shows it)")
+            lines.append(compact ? "(canvas \(named) not diffed; image:true)"
+                         : "(the content of \(named) is drawn by the app and not exposed to accessibility: what changed there is not compared; a picture shows it)")
             shownRefs.formUnion(drawnWindows)
         } else if !canvases.isEmpty {
-            lines.append("(\(canvases.joined(separator: ", ")) [canvas] is drawn by the app: what changed in it is not compared; a picture shows it)")
+            lines.append(compact ? "(\(canvases.joined(separator: ", ")) [canvas] not diffed; image:true)"
+                         : "(\(canvases.joined(separator: ", ")) [canvas] is drawn by the app: what changed in it is not compared; a picture shows it)")
             shownRefs.formUnion(canvases)
         }
         if after.unanswered {
-            lines.append("(the app did not answer in time: what is missing here may still be there, and nothing is reported as gone or closed)")
+            lines.append(compact ? "(unanswered; nothing reported gone)"
+                         : "(the app did not answer in time: what is missing here may still be there, and nothing is reported as gone or closed)")
         } else if after.truncated {
-            lines.append("(the app's tree was read up to a limit: elements beyond it are not compared, and nothing is reported as gone)")
+            lines.append(compact ? "(truncated; nothing reported gone)"
+                         : "(the app's tree was read up to a limit: elements beyond it are not compared, and nothing is reported as gone)")
         }
         let text = lines.joined(separator: "\n")
         return text.count > tokenBudget * 4 ? nil : Report(text: text, unchanged: unchanged, refs: shownRefs)

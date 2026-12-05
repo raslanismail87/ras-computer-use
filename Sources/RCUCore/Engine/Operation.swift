@@ -8,6 +8,7 @@ public final class OperationSignal: @unchecked Sendable {
     private var reason: String?
     private var active = 0
     private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var revocationWaiters: [UUID: @Sendable () -> Void] = [:]
 
     public init() {}
 
@@ -15,7 +16,36 @@ public final class OperationSignal: @unchecked Sendable {
     public var revocationReason: String? { lock.withLock { reason } }
     public var activeMutations: Int { lock.withLock { active } }
 
-    public func revoke(_ why: String) { lock.withLock { if reason == nil { reason = why } } }
+    public func revoke(_ why: String) {
+        let callbacks: [@Sendable () -> Void] = lock.withLock {
+            if reason == nil { reason = why }
+            defer { revocationWaiters.removeAll() }
+            return Array(revocationWaiters.values)
+        }
+        for cb in callbacks { cb() }
+    }
+
+    /// Registers a callback invoked immediately if already revoked, or once when `revoke(_:)` fires.
+    /// Returns a token for `removeRevocationWaiter(_:)`, or `nil` when invoked immediately.
+    @discardableResult
+    public func addRevocationWaiter(_ callback: @escaping @Sendable () -> Void) -> UUID? {
+        let id = UUID()
+        let alreadyRevoked: Bool = lock.withLock {
+            if reason != nil { return true }
+            revocationWaiters[id] = callback
+            return false
+        }
+        if alreadyRevoked {
+            callback()
+            return nil
+        }
+        return id
+    }
+
+    public func removeRevocationWaiter(_ id: UUID?) {
+        guard let id else { return }
+        _ = lock.withLock { revocationWaiters.removeValue(forKey: id) }
+    }
 
     public func check() throws {
         if let r = revocationReason { throw DesktopError.cancelled(r) }

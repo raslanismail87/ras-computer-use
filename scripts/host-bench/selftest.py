@@ -242,6 +242,76 @@ def cases(run, task):
             kra(at("drawing.kra"), merged=at("drawing.png"), **kra_args)
         return write
 
+    if task.id == "preview-menu":
+        def preview_img(path, size=(150, 200), transpose=True):
+            w, h = size
+            q = T.QUADRANTS
+            def pixel(x, y):
+                r, b = x >= w // 2, y >= h // 2
+                if transpose:
+                    # (x,y)->(y,x): tl->tl, tr->bl, bl->tr, br->br
+                    key = ("b" if r else "t") + ("r" if b else "l")
+                else:
+                    key = ("b" if b else "t") + ("r" if r else "l")
+                return q[key]
+            checks.write_png(path, w, h, pixel)
+        return [("correct", True, lambda: preview_img(at("quad-out.png"))),
+                ("wrong size", False, lambda: preview_img(at("quad-out.png"), size=(160, 100))),
+                ("not flipped+rotated", False, lambda: preview_img(at("quad-out.png"), transpose=False))]
+    if task.id == "form-grid":
+        exp, _ = T.form_grid_expected(T.run_seed(run))
+        return [("correct", True, lambda: submit(run, task, exp)),
+                ("wrong table cell", False, lambda: submit(run, task, dict(exp, r3c2="999"))),
+                ("fragile ticked", False, lambda: submit(run, task, dict(exp, fragile="yes")))]
+    if task.id == "cross-transfer":
+        exp = T.cross_transfer_expected(T.run_seed(run))
+        good_receipt = [f"Code: {exp['code']}", f"Total: {exp['total']}"]
+        return [("correct", True, lambda: (submit(run, task, exp), text(at("receipt.txt"), good_receipt))),
+                ("wrong sum in form", False, lambda: (submit(run, task, dict(exp, total="999")), text(at("receipt.txt"), good_receipt))),
+                ("missing receipt.txt", False, lambda: submit(run, task, exp)),
+                ("wrong total in receipt.txt", False, lambda: (submit(run, task, exp), text(at("receipt.txt"), [f"Code: {exp['code']}", "Total: 0"])))]
+    if task.id == "textedit-files":
+        want = T.textedit_files_lines(T.run_seed(run))
+        valid_pdf = (b"%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"
+                     b"2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n"
+                     b"3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>endobj\n"
+                     b"trailer<< /Root 1 0 R >>\n%%EOF\n")
+        def write_all(bold_first=True, all_bold=False, pdf_bytes=valid_pdf, txt_lines=want):
+            if all_bold:
+                with open(at("notes.rtf"), "w", encoding="latin-1") as f:
+                    f.write(r"{\rtf1\ansi {\b " + r"\par ".join(want) + "}}")
+            else:
+                checks.write_simple_rtf(at("notes.rtf"), want, bold_first=bold_first)
+            with open(at("notes.pdf"), "wb") as f:
+                f.write(pdf_bytes)
+            text(at("notes.txt"), txt_lines)
+        return [("correct", True, lambda: write_all()),
+                ("line 1 not bold", False, lambda: write_all(bold_first=False)),
+                ("all lines bold", False, lambda: write_all(all_bold=True)),
+                ("corrupt pdf", False, lambda: write_all(pdf_bytes=b"not a pdf")),
+                ("txt mismatch", False, lambda: write_all(txt_lines=want[:2]))]
+    if task.id == "canvas-scene":
+        spec = T.canvas_scene_spec(T.run_seed(run))
+        def write_events(shapes, region_clicks, dx=0.0):
+            with open(at("scene.events.jsonl"), "w") as f:
+                t = 0.0
+                for poly_list in shapes:
+                    for line in poly_list:
+                        for i, (x, y) in enumerate(line):
+                            k = "down" if i == 0 else ("up" if i == len(line) - 1 else "drag")
+                            f.write(json.dumps({"kind": k, "t": t, "x": x + dx, "y": y}) + "\n")
+                            t += 0.01
+            with open(at("regions.events.jsonl"), "w") as f:
+                for i, (x, y) in enumerate(region_clicks):
+                    f.write(json.dumps({"kind": "down", "t": float(i), "x": x, "y": y}) + "\n")
+                    f.write(json.dumps({"kind": "up", "t": float(i) + 0.05, "x": x, "y": y}) + "\n")
+        all_shapes = list(spec["shapes"].values())
+        all_seeds = [r["seed"] for r in spec["regions"]]
+        return [("correct", True, lambda: write_events(all_shapes, all_seeds)),
+                ("missing one shape", False, lambda: write_events(all_shapes[:-1], all_seeds)),
+                ("strokes offset 12 pt", False, lambda: write_events(all_shapes, all_seeds, dx=12.0)),
+                ("only 2/3 regions hit", False, lambda: write_events(all_shapes, all_seeds[:2])),
+                ("too many clicks", False, lambda: write_events(all_shapes, all_seeds + [(5, 5)] * 5))]
     if task.id == "krita-transform":
         return [("correct", True, lambda: mirrored(at("photo-small.png"))),
                 ("not mirrored", False, lambda: mirrored(at("photo-small.png"), mirror=False)),
@@ -356,6 +426,16 @@ def main():
                 print(f"   {label:38s} → {'PASS' if ok else 'FAIL'}{'' if right else '   WRONG VERDICT'}  ({note[:150]})")
         if server:
             server.shutdown()
+    # Also validate L1 oracle catalog covers all 5 primary archetypes for v2 & v3.
+    oracle_path = os.path.join(HERE, "oracle", "oracles.json")
+    if os.path.exists(oracle_path):
+        cat = json.load(open(oracle_path))
+        for tid in T.RCU3_PRIMARY:
+            for ver in ("v2", "v3"):
+                entry = cat.get(tid, {}).get(ver)
+                if not entry or not entry.get("calls") or not entry.get("api_turn_floor"):
+                    print(f"oracle {tid}/{ver}: MISSING OR INVALID")
+                    wrong += 1
     print("all verdicts as expected" if wrong == 0 else f"{wrong} wrong verdict(s)")
     sys.exit(1 if wrong else 0)
 

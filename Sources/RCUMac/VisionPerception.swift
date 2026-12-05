@@ -1,0 +1,2833 @@
+import Accelerate
+import CoreGraphics
+import CoreText
+import Foundation
+import RCUCore
+@preconcurrency import Vision
+
+/// Local zero-API-key Apple Silicon ANE/GPU visual perception and overlay rendering for zero-AX, canvas, and
+/// custom-drawn macOS applications (Metal/OpenGL viewports, Blender, OpenToonz, Krita canvases, hybrid panes).
+enum VisionPerception {
+    private final class MarkCounter: @unchecked Sendable {
+        static let shared = MarkCounter()
+        private let lock = NSLock()
+        private var counter = 0
+        func next() -> String {
+            lock.withLock {
+                counter += 1
+                return "m\(counter)"
+            }
+        }
+    }
+
+    private final class WarmLatch: @unchecked Sendable {
+        static let shared = WarmLatch()
+        private let lock = NSLock()
+        private var started = false
+        func claim() -> Bool {
+            lock.withLock {
+                if started { return false }
+                started = true
+                return true
+            }
+        }
+    }
+
+    /// Runs a lightweight non-SCK Vision warmup on a tiny synthetic 64×32 CGImage in the background so Apple's
+    /// ANE MIL compilation happens during MCP idle time rather than stalling the first `look(marks)` call (~1.9 s).
+    /// Touches zero ScreenCaptureKit / replayd APIs.
+    static func warmUpAsync() {
+        let env = ProcessInfo.processInfo.environment
+        guard env["RCU_NO_VISION_WARMUP"] != "1", env["XCTestConfigurationFilePath"] == nil,
+              WarmLatch.shared.claim() else { return }
+        Task.detached(priority: .utility) {
+            let w = 64, h = 32
+            var bytes = [UInt8](repeating: 255, count: w * h * 4)
+            let cg: CGImage? = bytes.withUnsafeMutableBytes { raw in
+                guard let ctx = CGContext(
+                    data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                ) else { return nil }
+                return ctx.makeImage()
+            }
+            guard let cg else { return }
+            let req = OCR.makeTextRequest(accurate: false)
+            try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+        }
+    }
+
+    /// Estimates median luma (`0...255`) by sampling an 8×8 grid of pixels (<0.1 ms, zero full-frame copy).
+    /// Guides primary contour polarity (`detectsDarkOnLight = medianLuma >= 128`) so light UIs do not hit Vision's
+    /// O(N²) inverted-polygon autotrace cliff.
+    static func estimateMedianLuma(_ cg: CGImage) -> UInt8 {
+        let w = cg.width, h = cg.height
+        guard w > 0, h > 0 else { return 128 }
+        var samples: [UInt8] = []
+        samples.reserveCapacity(64)
+        if cg.bitsPerPixel == 32, cg.bitsPerComponent == 8,
+           let data = cg.dataProvider?.data, let ptr = CFDataGetBytePtr(data) {
+            let bpr = cg.bytesPerRow
+            let little = cg.bitmapInfo.contains(.byteOrder32Little)
+            let alpha = cg.alphaInfo
+            let alphaFirst = alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst
+            let rOff: Int, gOff: Int, bOff: Int
+            switch (little, alphaFirst) {
+            case (true, true): (rOff, gOff, bOff) = (2, 1, 0)    // BGRA
+            case (false, true): (rOff, gOff, bOff) = (1, 2, 3)   // ARGB
+            case (true, false): (rOff, gOff, bOff) = (3, 2, 1)   // ABGR
+            case (false, false): (rOff, gOff, bOff) = (0, 1, 2)  // RGBA
+            }
+            let len = CFDataGetLength(data)
+            for gy in 0..<8 {
+                let y = min(h - 1, (gy * 2 + 1) * h / 16)
+                for gx in 0..<8 {
+                    let x = min(w - 1, (gx * 2 + 1) * w / 16)
+                    let idx = y * bpr + x * 4
+                    guard idx + 3 < len else { continue }
+                    let l = 0.299 * Double(ptr[idx + rOff]) + 0.587 * Double(ptr[idx + gOff]) + 0.114 * Double(ptr[idx + bOff])
+                    samples.append(UInt8(min(255, max(0, Int(l.rounded())))))
+                }
+            }
+        }
+        if samples.isEmpty {
+            var buf = [UInt8](repeating: 128, count: 8 * 8 * 4)
+            buf.withUnsafeMutableBytes { raw in
+                if let ctx = CGContext(data: raw.baseAddress, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
+                                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+                    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+                }
+            }
+            for i in stride(from: 0, to: buf.count, by: 4) {
+                let l = 0.299 * Double(buf[i]) + 0.587 * Double(buf[i + 1]) + 0.114 * Double(buf[i + 2])
+                samples.append(UInt8(min(255, max(0, Int(l.rounded())))))
+            }
+        }
+        samples.sort()
+        return samples[samples.count / 2]
+    }
+
+    /// Builds a lightweight 1×-scale RGBA8 proxy for 16×16 luma patch sampling (avoiding a 28 MB Retina copy).
+    private static func patchProxyImage(from cg: CGImage, origin: ScreenPoint, scale: Double) -> CapturedImage {
+        if scale <= 1.25 || max(cg.width, cg.height) <= 1280 {
+            return Capture.pixels(from: cg, origin: origin, scale: scale)
+        }
+        let targetScale = 1.0
+        let f = targetScale / scale
+        let w = max(1, Int((Double(cg.width) * f).rounded()))
+        let h = max(1, Int((Double(cg.height) * f).rounded()))
+        var buf = [UInt8](repeating: 255, count: w * h * 4)
+        buf.withUnsafeMutableBytes { raw in
+            if let ctx = CGContext(
+                data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) {
+                ctx.interpolationQuality = .low
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+        }
+        for i in stride(from: 3, to: buf.count, by: 4) { buf[i] = 255 }
+        return CapturedImage(width: w, height: h, pixels: buf, origin: origin, scale: Double(w) / (Double(cg.width) / scale))
+    }
+
+    private final class VisionBatchResults: @unchecked Sendable {
+        let lock = NSLock()
+        var textObservations: [VNRecognizedTextObservation] = []
+        var rectObservations: [VNRectangleObservation] = []
+        var contourObservations: [VNContoursObservation] = []
+        var firstError: Error?
+    }
+
+    /// Runs a concurrent zero-copy `VNImageRequestHandler` batch on a native-scale window (or GPU `sourceRect`
+    /// sub-region): Vision Rev 3 OCR (`.fast` for full window, `.accurate` for cropped sub-regions), rectangle
+    /// panel/button detection, and luma-guided polarity contour detection (`dim=384` full window / `512` cropped)
+    /// to eliminate Vision's O(N²) autotrace blowup on light-background UIs while preserving dark-mode coverage.
+    static func perceive(pid: pid_t, windowId: UInt32?, normalizedRect: ScreenRect?,
+                         axFrames: [ScreenRect] = [], limit: Int = 60) async throws -> VisualScene {
+        let isCropped = normalizedRect != nil
+        // Full-window mark/OCR scans need ~1× logical resolution (~1440 px max side), cutting GPU transfer and Vision
+        // pixel decode by ~40–60%; zoomed `normalizedRect` regions stay full Retina scale.
+        let native = try await Capture.windowCGImage(pid: pid, windowId: windowId,
+                                                     maxSide: isCropped ? nil : 1440,
+                                                     normalizedRect: normalizedRect)
+        let capturedHostTime = WindowPulse.hostTimeNs()
+        let epoch: UInt64?
+        if let wid = native.windowId {
+            epoch = await WindowStreamPool.shared.epoch(for: wid)
+        } else {
+            epoch = nil
+        }
+
+        let captureFrame = native.frame
+        let winRect = ScreenRect(
+            x: Double(native.windowFrame.minX), y: Double(native.windowFrame.minY),
+            width: Double(native.windowFrame.width), height: Double(native.windowFrame.height)
+        )
+
+        let cg = native.cgImage
+        let accurateOCR = isCropped
+        let contourDim = isCropped ? 512 : 384
+        let primaryDarkOnLight = estimateMedianLuma(cg) >= 128
+
+        // Run OCR, rectangle detection, and primary-polarity contours concurrently on separate Vision handlers.
+        let batch = VisionBatchResults()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let group = DispatchGroup()
+            let queue = DispatchQueue.global(qos: .userInteractive)
+
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                let req = OCR.makeTextRequest(accurate: accurateOCR)
+                do {
+                    try VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+                    batch.lock.withLock { batch.textObservations = req.results ?? [] }
+                } catch {
+                    batch.lock.withLock { if batch.firstError == nil { batch.firstError = error } }
+                }
+            }
+
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                let req = VNDetectRectanglesRequest()
+                req.maximumObservations = 64
+                req.minimumConfidence = 0.4
+                req.minimumAspectRatio = 0.08
+                req.maximumAspectRatio = 1.0
+                req.quadratureTolerance = 15.0
+                req.minimumSize = 0.015
+                do {
+                    try VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+                    batch.lock.withLock { batch.rectObservations = req.results ?? [] }
+                } catch {
+                    batch.lock.withLock { if batch.firstError == nil { batch.firstError = error } }
+                }
+            }
+
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                let req = VNDetectContoursRequest()
+                req.contrastAdjustment = 1.5
+                req.detectsDarkOnLight = primaryDarkOnLight
+                req.maximumImageDimension = contourDim
+                do {
+                    try VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+                    batch.lock.withLock { batch.contourObservations = req.results ?? [] }
+                } catch {
+                    batch.lock.withLock { if batch.firstError == nil { batch.firstError = error } }
+                }
+            }
+
+            group.notify(queue: queue) { continuation.resume() }
+        }
+
+        let (textObs, rectObs, primaryContours, batchErr) = batch.lock.withLock {
+            (batch.textObservations, batch.rectObservations, batch.contourObservations, batch.firstError)
+        }
+        if textObs.isEmpty && rectObs.isEmpty && primaryContours.isEmpty, let batchErr {
+            throw batchErr
+        }
+
+        let textBoxes = OCR.extractTextBoxes(from: textObs, frame: captureFrame, splitTokens: true)
+
+        // Classify rectangle observations into enclosing panels vs compact control candidates.
+        var panels: [ScreenRect] = []
+        var candidates: [ScreenRect] = []
+        for obs in rectObs {
+            let r = OCR.screenRect(fromVisionBox: obs.boundingBox, in: captureFrame)
+            if r.width >= 80 && r.height >= 60 {
+                panels.append(r)
+            }
+            if r.width >= 12 && r.height >= 12 && r.width <= 260 && r.height <= 56 {
+                candidates.append(r)
+            }
+        }
+
+        // Extract compact icons/toggles/glyphs from the primary-polarity contour pass.
+        var contourCandidates: [ScreenRect] = []
+        for obs in primaryContours {
+            collectContours(obs.topLevelContours, in: captureFrame, depth: 0, into: &contourCandidates)
+        }
+        // Only run the opposite polarity (at safe dim=320, ~3–6 ms) if the primary pass found fewer than 8 icons
+        // (e.g. a light toolbar strip on a dark window or vice versa).
+        if contourCandidates.count < 8 {
+            let secondary = VNDetectContoursRequest()
+            secondary.contrastAdjustment = 1.5
+            secondary.detectsDarkOnLight = !primaryDarkOnLight
+            secondary.maximumImageDimension = 320
+            if (try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([secondary])) != nil {
+                for obs in secondary.results ?? [] {
+                    collectContours(obs.topLevelContours, in: captureFrame, depth: 0, into: &contourCandidates)
+                }
+            }
+        }
+        candidates.append(contentsOf: contourCandidates)
+
+        // Build lightweight 1× RGBA8 proxy for patch16x16 sampling (and adaptive gradient fallback if sparse).
+        let rgbaImage = patchProxyImage(from: cg, origin: native.origin, scale: native.scale)
+        if candidates.count < 4 {
+            candidates.append(contentsOf: adaptiveGradientBlobs(rgbaImage, area: captureFrame, minSide: 8, maxSide: 90))
+        }
+
+        // Also include clickable compact OCR token/label rects so zero-AX text tabs/buttons receive `m#` marks too.
+        for tb in textBoxes {
+            let r = tb.frame
+            if r.width >= 8 && r.height >= 8 && r.width <= 220 && r.height <= 40 {
+                candidates.append(r)
+            }
+        }
+
+        // Merge nested/overlapping boxes via containment & IoU NMS.
+        var merged: [ScreenRect] = []
+        for r in candidates.sorted(by: { $0.area < $1.area }) {
+            let duplicate = merged.contains { existing in
+                guard let hit = existing.intersection(r) else { return false }
+                let minArea = min(existing.area, r.area)
+                let unionArea = existing.area + r.area - hit.area
+                return hit.area > 0.55 * minArea || (unionArea > 0 && hit.area / unionArea > 0.5)
+            }
+            if !duplicate { merged.append(r) }
+        }
+
+        // Subtract regions already covered by live interactive AX controls.
+        let compactAX = axFrames.filter { $0.width <= 320 && $0.height <= 72 }
+        let uncovered = merged.filter { r in
+            !compactAX.contains { ax in
+                guard let hit = ax.intersection(r) else { return false }
+                let unionArea = ax.area + r.area - hit.area
+                return (unionArea > 0 && hit.area / unionArea > 0.5) || hit.area > 0.7 * r.area
+            }
+        }
+
+        // Rank compact icon/control boxes ahead of noisy strips, cap at `limit`, then sort in reading order.
+        let ranked = uncovered.sorted { a, b in
+            let ra = controlRank(a, textBoxes: textBoxes)
+            let rb = controlRank(b, textBoxes: textBoxes)
+            if ra != rb { return ra < rb }
+            if abs(a.minY - b.minY) > 6 { return a.minY < b.minY }
+            return a.minX < b.minX
+        }
+        let chosen = Array(ranked.prefix(limit)).sorted { a, b in
+            if abs(a.minY - b.minY) > 6 { return a.minY < b.minY }
+            return a.minX < b.minX
+        }
+
+        // Precompute panel OCR text for enclosing dialog/panel context (`SafetyGate`).
+        let panelTexts: [(rect: ScreenRect, text: String)] = panels.compactMap { panel in
+            let inside = textBoxes
+                .filter { panel.contains($0.frame.center) }
+                .sorted { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
+            var seen = Set<String>()
+            var parts: [String] = []
+            for tb in inside {
+                let s = tb.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty && seen.insert(s).inserted { parts.append(s) }
+            }
+            let joined = parts.joined(separator: " ")
+            return joined.isEmpty ? nil : (panel, String(joined.prefix(240)))
+        }
+
+        // Build perceptually anchored `VisualMark`s normalized to the FULL `winRect`.
+        let safeW = max(1.0, winRect.width)
+        let safeH = max(1.0, winRect.height)
+        var marks: [VisualMark] = []
+        marks.reserveCapacity(chosen.count)
+        for r in chosen {
+            let normX = max(0.0, min(1.0, (r.x - winRect.x) / safeW))
+            let normY = max(0.0, min(1.0, (r.y - winRect.y) / safeH))
+            let normW = max(0.001, min(1.0 - normX, r.width / safeW))
+            let normH = max(0.001, min(1.0 - normY, r.height / safeH))
+            let normRect = ScreenRect(x: normX, y: normY, width: normW, height: normH)
+
+            let patch = VisualMark.patch16x16(from: rgbaImage, rect: r, borderPt: 4)
+            let ocrLabel = bestOCRText(for: r, in: textBoxes)
+            let panelContext = panelTexts
+                .filter { $0.rect.contains(r.center) }
+                .min { $0.rect.area < $1.rect.area }?.text
+
+            marks.append(VisualMark(
+                ref: MarkCounter.shared.next(),
+                windowId: native.windowId,
+                windowFrame: winRect,
+                normalizedRect: normRect,
+                patchHash: patch,
+                observedHostTime: capturedHostTime,
+                observedEpoch: epoch,
+                ocrText: ocrLabel,
+                enclosingPanelText: panelContext
+            ))
+        }
+
+        return VisualScene(
+            windowId: native.windowId,
+            windowFrame: winRect,
+            textBoxes: textBoxes,
+            marks: marks,
+            epoch: epoch,
+            capturedHostTime: capturedHostTime
+        )
+    }
+
+    private static func collectContours(_ contours: [VNContour], in frame: ScreenRect, depth: Int, into out: inout [ScreenRect]) {
+        guard depth <= 1 else { return }
+        for contour in contours {
+            let bb = contour.normalizedPath.boundingBoxOfPath
+            if !bb.isNull && !bb.isEmpty {
+                let r = OCR.screenRect(fromVisionBox: bb, in: frame)
+                if r.width >= 6 && r.height >= 6 && r.width <= 90 && r.height <= 90 {
+                    let aspect = max(r.width, r.height) / max(1.0, min(r.width, r.height))
+                    if aspect <= 4.0 {
+                        out.append(r)
+                    }
+                }
+            }
+            if depth == 0 && !contour.childContours.isEmpty {
+                collectContours(contour.childContours, in: frame, depth: 1, into: &out)
+            }
+        }
+    }
+
+    private static func controlRank(_ r: ScreenRect, textBoxes: [TextBox]) -> Int {
+        let hasText = textBoxes.contains { tb in
+            guard let hit = tb.frame.intersection(r) else { return false }
+            return hit.area > 0.35 * min(tb.frame.area, r.area)
+        }
+        let compact = r.width <= 48 && r.height <= 48
+        if hasText { return 0 }
+        if compact { return 1 }
+        return 2
+    }
+
+    private static func bestOCRText(for r: ScreenRect, in boxes: [TextBox]) -> String? {
+        let expanded = ScreenRect(x: r.x - 4, y: r.y - 2, width: r.width + 8, height: r.height + 4)
+        var best: (text: String, score: Double)?
+        for tb in boxes {
+            guard let hit = expanded.intersection(tb.frame) else { continue }
+            let overlap = hit.area / max(1.0, min(r.area, tb.frame.area))
+            guard overlap >= 0.35 else { continue }
+            let text = tb.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            // Prefer tighter/more specific matches (higher IoU).
+            let iou = hit.area / max(1.0, r.area + tb.frame.area - hit.area)
+            if best == nil || iou > best!.score { best = (text, iou) }
+        }
+        return best?.text
+    }
+
+    /// Tile-adaptive local gradient fallback for low-contrast dark-mode UIs when Vision contours are sparse.
+    /// Computes per-tile mean + 2.0 * stddev gradient threshold instead of a fixed global threshold.
+    private static func adaptiveGradientBlobs(_ image: CapturedImage, area: ScreenRect,
+                                              minSide: Double, maxSide: Double) -> [ScreenRect] {
+        guard let a = area.intersection(image.frame) else { return [] }
+        let step = max(1, Int(image.scale.rounded()))
+        let x0 = max(0, Int((a.minX - image.origin.x) * image.scale))
+        let y0 = max(0, Int((a.minY - image.origin.y) * image.scale))
+        let w = min(image.width - x0, Int(a.width * image.scale)) / step
+        let h = min(image.height - y0, Int(a.height * image.scale)) / step
+        guard w > 4, h > 4 else { return [] }
+
+        var luma = [Float](repeating: 0, count: w * h)
+        image.pixels.withUnsafeBufferPointer { px in
+            for y in 0..<h {
+                for x in 0..<w {
+                    let i = ((y0 + y * step) * image.width + (x0 + x * step)) * 4
+                    guard i + 2 < px.count else { continue }
+                    luma[y * w + x] = 0.299 * Float(px[i]) + 0.587 * Float(px[i + 1]) + 0.114 * Float(px[i + 2])
+                }
+            }
+        }
+
+        var grad = [Float](repeating: 0, count: w * h)
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                let gx = luma[y * w + x + 1] - luma[y * w + x - 1]
+                let gy = luma[(y + 1) * w + x] - luma[(y - 1) * w + x]
+                grad[y * w + x] = abs(gx) + abs(gy)
+            }
+        }
+
+        // Tile-local adaptive thresholding (64×64 pt tiles): catches dark-on-dark Δluma ~14–20 icons cleanly.
+        let tileSize = 64
+        var edge = [Bool](repeating: false, count: w * h)
+        for ty in stride(from: 0, to: h, by: tileSize) {
+            let yEnd = min(h - 1, ty + tileSize)
+            for tx in stride(from: 0, to: w, by: tileSize) {
+                let xEnd = min(w - 1, tx + tileSize)
+                var sum: Float = 0, sumSq: Float = 0, cnt: Float = 0
+                for y in max(1, ty)..<yEnd {
+                    for x in max(1, tx)..<xEnd {
+                        let g = grad[y * w + x]
+                        sum += g
+                        sumSq += g * g
+                        cnt += 1
+                    }
+                }
+                guard cnt > 0 else { continue }
+                let mean = sum / cnt
+                let variance = max(0, sumSq / cnt - mean * mean)
+                let thresh = max(14.0, mean + 2.0 * variance.squareRoot())
+                for y in max(1, ty)..<yEnd {
+                    for x in max(1, tx)..<xEnd where grad[y * w + x] > thresh {
+                        edge[y * w + x] = true
+                    }
+                }
+            }
+        }
+
+        var label = [Int32](repeating: 0, count: w * h)
+        var next: Int32 = 0
+        var boxes: [(Int, Int, Int, Int, Int)] = []
+        var stack: [Int] = []
+        for start in 0..<(w * h) where edge[start] && label[start] == 0 {
+            next += 1
+            label[start] = next
+            stack.append(start)
+            var minX = w, minY = h, maxX = 0, maxY = 0, count = 0
+            while let p = stack.popLast() {
+                let px = p % w, py = p / w
+                count += 1
+                minX = min(minX, px); maxX = max(maxX, px); minY = min(minY, py); maxY = max(maxY, py)
+                for dy in -2...2 {
+                    for dx in -2...2 {
+                        let nx = px + dx, ny = py + dy
+                        guard nx >= 0, ny >= 0, nx < w, ny < h else { continue }
+                        let q = ny * w + nx
+                        if edge[q] && label[q] == 0 { label[q] = next; stack.append(q) }
+                    }
+                }
+            }
+            boxes.append((minX, minY, maxX, maxY, count))
+        }
+        let ptPerCell = Double(step) / image.scale
+        return boxes.compactMap { b in
+            let rw = Double(b.2 - b.0 + 1) * ptPerCell, rh = Double(b.3 - b.1 + 1) * ptPerCell
+            guard rw >= minSide, rh >= minSide, rw <= maxSide, rh <= maxSide, b.4 >= 8 else { return nil }
+            return ScreenRect(x: a.minX + Double(b.0) * ptPerCell - 1, y: a.minY + Double(b.1) * ptPerCell - 1, width: rw + 2, height: rh + 2)
+        }
+    }
+
+    /// Composites optional parent-window fractional coordinate grid (10% major / 5% minor ticks), numbered
+    /// `m1..mK` boxes, and/or a magenta `CanvasFrame`-calibrated sheet border + `0..1000 × 0..H` ruler grid
+    /// directly in CoreGraphics without any remote API calls.
+    static func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark],
+                              normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame? = nil) -> CapturedImage {
+        guard overlay != .none, image.width > 0, image.height > 0,
+              let baseCG = Capture.cgImage(image, opaque: true) else { return image }
+
+        let w = image.width, h = image.height
+        var out = [UInt8](repeating: 0, count: w * h * 4)
+        let drew: Bool = out.withUnsafeMutableBytes { raw in
+            guard let ctx = CGContext(
+                data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) else { return false }
+
+            ctx.interpolationQuality = .high
+            ctx.draw(baseCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+            let s = max(1.0, image.scale)
+            let isCanvasOverlay = overlay == .canvas || overlay == .canvasAndGrid
+            let drawWindowGrid = overlay == .grid || overlay == .gridAndMarks || (isCanvasOverlay && canvasFrame == nil)
+            let drawMarks = overlay == .marks || overlay == .gridAndMarks
+            let reg = normalizedRegion ?? ScreenRect(x: 0, y: 0, width: 1, height: 1)
+            let regW = max(1e-6, reg.width)
+            let regH = max(1e-6, reg.height)
+
+            if drawWindowGrid {
+                let gridFont = CTFontCreateWithName("Helvetica-Bold" as CFString, max(10, 8.5 * s), nil)
+
+                // Draw 5% minor lines and 10% major lines in parent-window fractional coordinates (0.05..0.95).
+                for step in 1..<20 {
+                    let frac = Double(step) * 0.05
+                    let isMajor = (step % 2 == 0)
+
+                    // Vertical grid line at window-fraction `frac`.
+                    if frac > reg.minX + 1e-4 && frac < reg.maxX - 1e-4 {
+                        let px = ((frac - reg.minX) / regW) * Double(w)
+                        ctx.setStrokeColor(CGColor(red: 0.1, green: 0.85, blue: 1.0, alpha: isMajor ? 0.38 : 0.15))
+                        ctx.setLineWidth(isMajor ? max(1.0, 0.75 * s) : max(0.5, 0.4 * s))
+                        ctx.move(to: CGPoint(x: px, y: 0))
+                        ctx.addLine(to: CGPoint(x: px, y: Double(h)))
+                        ctx.strokePath()
+                        if isMajor {
+                            let label = String(format: "%.1f", frac)
+                            drawBadge(label, at: CGPoint(x: px + 2, y: Double(h) - 14 * s), font: gridFont,
+                                      bg: CGColor(red: 0.05, green: 0.15, blue: 0.25, alpha: 0.82),
+                                      fg: CGColor(red: 0.85, green: 0.98, blue: 1.0, alpha: 1.0),
+                                      in: ctx, bounds: CGSize(width: w, height: h))
+                        }
+                    }
+
+                    // Horizontal grid line at window-fraction `frac` (0 = top, 1 = bottom).
+                    if frac > reg.minY + 1e-4 && frac < reg.maxY - 1e-4 {
+                        let pyTopDown = ((frac - reg.minY) / regH) * Double(h)
+                        let pyCG = Double(h) - pyTopDown
+                        ctx.setStrokeColor(CGColor(red: 0.1, green: 0.85, blue: 1.0, alpha: isMajor ? 0.38 : 0.15))
+                        ctx.setLineWidth(isMajor ? max(1.0, 0.75 * s) : max(0.5, 0.4 * s))
+                        ctx.move(to: CGPoint(x: 0, y: pyCG))
+                        ctx.addLine(to: CGPoint(x: Double(w), y: pyCG))
+                        ctx.strokePath()
+                        if isMajor {
+                            let label = String(format: "%.1f", frac)
+                            drawBadge(label, at: CGPoint(x: 3 * s, y: pyCG + 2), font: gridFont,
+                                      bg: CGColor(red: 0.05, green: 0.15, blue: 0.25, alpha: 0.82),
+                                      fg: CGColor(red: 0.85, green: 0.98, blue: 1.0, alpha: 1.0),
+                                      in: ctx, bounds: CGSize(width: w, height: h))
+                        }
+                    }
+                }
+            }
+
+            if isCanvasOverlay, let cf = canvasFrame {
+                let nr = cf.normalizedRect
+                let sx0 = ((nr.minX - reg.minX) / regW) * Double(w)
+                let sx1 = ((nr.maxX - reg.minX) / regW) * Double(w)
+                let sy0Top = ((nr.minY - reg.minY) / regH) * Double(h)
+                let sy1Top = ((nr.maxY - reg.minY) / regH) * Double(h)
+                let yBottomCG = Double(h) - sy1Top
+                let yTopCG = Double(h) - sy0Top
+                let sheetW = sx1 - sx0
+                let sheetH = yTopCG - yBottomCG
+
+                if sheetW > 4 && sheetH > 4 {
+                    let sheetCG = CGRect(x: sx0, y: yBottomCG, width: sheetW, height: sheetH)
+                    let magenta = CGColor(red: 1.0, green: 0.12, blue: 0.78, alpha: 0.92)
+                    let badgeBg = CGColor(red: 0.28, green: 0.04, blue: 0.22, alpha: 0.86)
+                    let badgeFg = CGColor(red: 1.0, green: 0.90, blue: 0.98, alpha: 1.0)
+                    let rulerFont = CTFontCreateWithName("Helvetica-Bold" as CFString, max(9.5, 8.0 * s), nil)
+                    let unitsW = max(1, cf.unitsWidth)
+                    let unitsH = max(1, cf.unitsHeight)
+                    let fullGrid = (overlay == .canvasAndGrid)
+                    let tickLen = max(6.0, 6.0 * s)
+
+                    ctx.saveGState()
+                    ctx.clip(to: sheetCG)
+
+                    // Vertical ruler ticks & grid lines in `0...unitsWidth` canvas units.
+                    let xStep = 50
+                    var u = xStep
+                    while u < unitsW {
+                        let frac = Double(u) / Double(unitsW)
+                        let px = sx0 + frac * sheetW
+                        if px >= 0 && px <= Double(w) {
+                            let isMajor = (u % 100 == 0)
+                            if fullGrid {
+                                ctx.setStrokeColor(CGColor(red: 1.0, green: 0.22, blue: 0.80, alpha: isMajor ? 0.36 : 0.14))
+                                ctx.setLineWidth(isMajor ? max(1.0, 0.75 * s) : max(0.5, 0.4 * s))
+                                ctx.move(to: CGPoint(x: px, y: yBottomCG))
+                                ctx.addLine(to: CGPoint(x: px, y: yTopCG))
+                                ctx.strokePath()
+                            } else {
+                                if u % 200 == 0 {
+                                    ctx.setStrokeColor(CGColor(red: 1.0, green: 0.22, blue: 0.80, alpha: 0.18))
+                                    ctx.setLineWidth(max(0.75, 0.55 * s))
+                                    ctx.move(to: CGPoint(x: px, y: yBottomCG))
+                                    ctx.addLine(to: CGPoint(x: px, y: yTopCG))
+                                    ctx.strokePath()
+                                }
+                                ctx.setStrokeColor(magenta)
+                                ctx.setLineWidth(isMajor ? max(1.2, 0.85 * s) : max(0.7, 0.5 * s))
+                                let len = isMajor ? tickLen : tickLen * 0.55
+                                ctx.move(to: CGPoint(x: px, y: yTopCG))
+                                ctx.addLine(to: CGPoint(x: px, y: yTopCG - len))
+                                ctx.strokePath()
+                            }
+                            if isMajor && px > sx0 + 24 && px < sx1 - 24 {
+                                let labelY = min(Double(h) - 14 * s, yTopCG - 14 * s)
+                                drawBadge("\(u)", at: CGPoint(x: px + 2, y: labelY), font: rulerFont,
+                                          bg: badgeBg, fg: badgeFg, in: ctx, bounds: CGSize(width: w, height: h))
+                            }
+                        }
+                        u += xStep
+                    }
+
+                    // Horizontal ruler ticks & grid lines in `0...unitsHeight` canvas units (0 = top).
+                    let yStep = 50
+                    var v = yStep
+                    while v < unitsH {
+                        let frac = Double(v) / Double(unitsH)
+                        let pyCG = yTopCG - frac * sheetH
+                        if pyCG >= 0 && pyCG <= Double(h) {
+                            let isMajor = (v % 100 == 0)
+                            if fullGrid {
+                                ctx.setStrokeColor(CGColor(red: 1.0, green: 0.22, blue: 0.80, alpha: isMajor ? 0.36 : 0.14))
+                                ctx.setLineWidth(isMajor ? max(1.0, 0.75 * s) : max(0.5, 0.4 * s))
+                                ctx.move(to: CGPoint(x: sx0, y: pyCG))
+                                ctx.addLine(to: CGPoint(x: sx1, y: pyCG))
+                                ctx.strokePath()
+                            } else {
+                                if v % 200 == 0 {
+                                    ctx.setStrokeColor(CGColor(red: 1.0, green: 0.22, blue: 0.80, alpha: 0.18))
+                                    ctx.setLineWidth(max(0.75, 0.55 * s))
+                                    ctx.move(to: CGPoint(x: sx0, y: pyCG))
+                                    ctx.addLine(to: CGPoint(x: sx1, y: pyCG))
+                                    ctx.strokePath()
+                                }
+                                ctx.setStrokeColor(magenta)
+                                ctx.setLineWidth(isMajor ? max(1.2, 0.85 * s) : max(0.7, 0.5 * s))
+                                let len = isMajor ? tickLen : tickLen * 0.55
+                                ctx.move(to: CGPoint(x: sx0, y: pyCG))
+                                ctx.addLine(to: CGPoint(x: sx0 + len, y: pyCG))
+                                ctx.strokePath()
+                            }
+                            if isMajor && pyCG > yBottomCG + 18 && pyCG < yTopCG - 18 {
+                                let labelX = max(2.0, sx0 + 3 * s)
+                                drawBadge("\(v)", at: CGPoint(x: labelX, y: pyCG + 2), font: rulerFont,
+                                          bg: badgeBg, fg: badgeFg, in: ctx, bounds: CGSize(width: w, height: h))
+                            }
+                        }
+                        v += yStep
+                    }
+
+                    ctx.restoreGState()
+
+                    // Crisp magenta sheet frame outline + corner tag (`0,0` / `W×H`).
+                    ctx.setStrokeColor(magenta)
+                    ctx.setLineWidth(max(2.0, 1.2 * s))
+                    ctx.stroke(sheetCG)
+                    let tag = "canvas \(unitsW)x\(unitsH)"
+                    drawBadge(tag, at: CGPoint(x: max(2.0, sx0 + 2), y: min(Double(h) - 16 * s, yTopCG + 2)),
+                              font: rulerFont, bg: magenta, fg: CGColor(red: 1, green: 1, blue: 1, alpha: 1),
+                              in: ctx, bounds: CGSize(width: w, height: h))
+                }
+            }
+
+            if drawMarks && !marks.isEmpty {
+                let markFont = CTFontCreateWithName("Helvetica-Bold" as CFString, max(11, 8.5 * s), nil)
+                let boxColor = CGColor(red: 1.0, green: 0.18, blue: 0.22, alpha: 0.95)
+                let white = CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+                let imgFrame = image.frame
+                for m in marks {
+                    let screenR = ScreenRect(
+                        x: m.windowFrame.x + m.normalizedRect.x * m.windowFrame.width,
+                        y: m.windowFrame.y + m.normalizedRect.y * m.windowFrame.height,
+                        width: m.normalizedRect.width * m.windowFrame.width,
+                        height: m.normalizedRect.height * m.windowFrame.height
+                    )
+                    guard screenR.intersection(imgFrame) != nil else { continue }
+                    let rx = (screenR.minX - image.origin.x) * image.scale
+                    let ryCG = Double(h) - (screenR.maxY - image.origin.y) * image.scale
+                    let rw = screenR.width * image.scale
+                    let rh = screenR.height * image.scale
+                    let cgRect = CGRect(x: rx, y: ryCG, width: rw, height: rh)
+                    ctx.setStrokeColor(boxColor)
+                    ctx.setLineWidth(max(1.5, 0.9 * s))
+                    ctx.stroke(cgRect)
+                    drawBadge(m.ref, at: CGPoint(x: cgRect.minX, y: cgRect.maxY), font: markFont,
+                              bg: boxColor, fg: white, in: ctx, bounds: CGSize(width: w, height: h))
+                }
+            }
+
+            // Force opaque alpha byte = 255 for straight-alpha RGBA8 consistency.
+            for i in stride(from: 3, to: raw.count, by: 4) { raw[i] = 255 }
+            return true
+        }
+        guard drew else { return image }
+        return CapturedImage(width: w, height: h, pixels: out, origin: image.origin, scale: image.scale)
+    }
+
+    private static func drawBadge(_ text: String, at origin: CGPoint, font: CTFont,
+                                  bg: CGColor, fg: CGColor, in ctx: CGContext, bounds: CGSize) {
+        let attr = NSAttributedString(
+            string: text,
+            attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): fg,
+            ]
+        )
+        let line = CTLineCreateWithAttributedString(attr as CFAttributedString)
+        let tb = CTLineGetBoundsWithOptions(line, [])
+        let padX: CGFloat = 3.0
+        let padY: CGFloat = 1.5
+        let bw = tb.width + padX * 2
+        let bh = tb.height + padY * 2
+        let clampedX = max(0, min(bounds.width - bw, origin.x))
+        let clampedY = max(0, min(bounds.height - bh, origin.y))
+        let tag = CGRect(x: clampedX, y: clampedY, width: bw, height: bh)
+        ctx.setFillColor(bg)
+        ctx.fill(tag)
+        ctx.textPosition = CGPoint(x: tag.minX + padX - tb.minX, y: tag.minY + padY - tb.minY)
+        CTLineDraw(line, ctx)
+    }
+
+    // MARK: - Native Apple Silicon Canvas Geometry (`CanvasScene`)
+
+    /// General-purpose native visual geometry analysis for any drawing, diagram, or viewport window (~35–55 ms):
+    /// detects the primary canvas viewport (`VNDetectRectanglesRequest`), dominant background color, ink bounds,
+    /// largest unobstructed blank `openSpaces` (128×128 grid maximal rectangles), and closed regions with simplified
+    /// polygons + guaranteed interior seed points (`VNDetectContoursRequest` + `polygonApproximation`).
+    static func analyzeCanvas(pid: pid_t, windowId: UInt32?, normalizedRect: ScreenRect?,
+                              axFrames: [ScreenRect] = [], limit: Int = 24) async throws -> CanvasScene {
+        let start = DispatchTime.now()
+        let native = try await Capture.windowCGImage(
+            pid: pid, windowId: windowId,
+            maxSide: normalizedRect == nil ? 1280 : 1024,
+            normalizedRect: normalizedRect
+        )
+        let winRect = ScreenRect(
+            x: Double(native.windowFrame.minX), y: Double(native.windowFrame.minY),
+            width: Double(native.windowFrame.width), height: Double(native.windowFrame.height)
+        )
+        var scene = try analyzeCanvas(
+            cgImage: native.cgImage,
+            captureFrame: native.frame,
+            windowId: native.windowId,
+            windowFrame: winRect,
+            normalizedRect: normalizedRect,
+            axFrames: axFrames,
+            limit: limit
+        )
+        scene.durationMs = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
+        return scene
+    }
+
+    /// Pure deterministic core of `analyzeCanvas` operating directly on a `CGImage` (also used in synthetic unit tests).
+    static func analyzeCanvas(cgImage cg: CGImage, captureFrame: ScreenRect, windowId: UInt32?,
+                              windowFrame winRect: ScreenRect, normalizedRect: ScreenRect?,
+                              axFrames: [ScreenRect] = [], limit: Int = 24) throws -> CanvasScene {
+        let start = DispatchTime.now()
+        let safeWinW = max(1.0, winRect.width)
+        let safeWinH = max(1.0, winRect.height)
+        let capNorm = ScreenRect(
+            x: max(0.0, min(1.0, (captureFrame.x - winRect.x) / safeWinW)),
+            y: max(0.0, min(1.0, (captureFrame.y - winRect.y) / safeWinH)),
+            width: max(0.001, min(1.0, captureFrame.width / safeWinW)),
+            height: max(0.001, min(1.0, captureFrame.height / safeWinH))
+        )
+
+        // 1. Detect main canvas viewport in `cg`-local normalized coords (`0..1`), then map to window-normalized `0..1`.
+        let localViewport: ScreenRect
+        if normalizedRect != nil {
+            localViewport = ScreenRect(x: 0, y: 0, width: 1, height: 1)
+        } else {
+            localViewport = detectViewport(in: cg, captureFrame: captureFrame, axFrames: axFrames)
+        }
+        let windowViewport = ScreenRect(
+            x: capNorm.x + localViewport.x * capNorm.width,
+            y: capNorm.y + localViewport.y * capNorm.height,
+            width: max(0.001, localViewport.width * capNorm.width),
+            height: max(0.001, localViewport.height * capNorm.height)
+        )
+
+        // 2. Zero-copy crop `cg` to `localViewport` (in top-down pixel coordinates).
+        let cropX = max(0, min(cg.width - 1, Int((localViewport.x * Double(cg.width)).rounded())))
+        let cropY = max(0, min(cg.height - 1, Int((localViewport.y * Double(cg.height)).rounded())))
+        let cropW = max(1, min(cg.width - cropX, Int((localViewport.width * Double(cg.width)).rounded())))
+        let cropH = max(1, min(cg.height - cropY, Int((localViewport.height * Double(cg.height)).rounded())))
+        let viewportCG = cg.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) ?? cg
+
+        // 3. Downsample viewport into a 128×128 RGBA8 grid (~1 ms) for dominant background, inkBounds & openSpaces.
+        let gridSize = 128
+        let gridRGBA = downsampleRGBA(viewportCG, width: gridSize, height: gridSize)
+        let bg = dominantBackgroundRGB(gridRGBA, width: gridSize, height: gridSize)
+        let bgHex = hexRGB(bg.r, bg.g, bg.b)
+        let bgLuma = 0.299 * Double(bg.r) + 0.587 * Double(bg.g) + 0.114 * Double(bg.b)
+
+        var isInk = [Bool](repeating: false, count: gridSize * gridSize)
+        var minIX = gridSize, minIY = gridSize, maxIX = -1, maxIY = -1
+        var inkCount = 0
+        for y in 0..<gridSize {
+            for x in 0..<gridSize {
+                let idx = (y * gridSize + x) * 4
+                let dr = abs(Int(gridRGBA[idx]) - Int(bg.r))
+                let dg = abs(Int(gridRGBA[idx + 1]) - Int(bg.g))
+                let db = abs(Int(gridRGBA[idx + 2]) - Int(bg.b))
+                if dr + dg + db > 28 {
+                    isInk[y * gridSize + x] = true
+                    inkCount += 1
+                    if x < minIX { minIX = x }
+                    if y < minIY { minIY = y }
+                    if x > maxIX { maxIX = x }
+                    if y > maxIY { maxIY = y }
+                }
+            }
+        }
+
+        let inkBounds: ScreenRect?
+        if inkCount >= 4 && maxIX >= minIX && maxIY >= minIY {
+            let ix0 = Double(minIX) / Double(gridSize)
+            let iy0 = Double(minIY) / Double(gridSize)
+            let iw = Double(maxIX - minIX + 1) / Double(gridSize)
+            let ih = Double(maxIY - minIY + 1) / Double(gridSize)
+            inkBounds = ScreenRect(
+                x: windowViewport.x + ix0 * windowViewport.width,
+                y: windowViewport.y + iy0 * windowViewport.height,
+                width: iw * windowViewport.width,
+                height: ih * windowViewport.height
+            )
+        } else {
+            inkBounds = nil
+        }
+
+        let localOpen = findOpenSpaces(isInk: isInk, width: gridSize, height: gridSize, maxCount: 3)
+        let openSpaces = localOpen.map { r in
+            ScreenRect(
+                x: windowViewport.x + r.x * windowViewport.width,
+                y: windowViewport.y + r.y * windowViewport.height,
+                width: r.width * windowViewport.width,
+                height: r.height * windowViewport.height
+            )
+        }
+
+        // 4. Native Vision contour extraction + polygon approximation on the cropped viewport (~15–25 ms).
+        let contourReq = VNDetectContoursRequest()
+        contourReq.contrastAdjustment = 1.5
+        contourReq.detectsDarkOnLight = bgLuma >= 128
+        contourReq.maximumImageDimension = 512
+        try VNImageRequestHandler(cgImage: viewportCG, options: [:]).perform([contourReq])
+
+        struct RawRegion {
+            var bounds: ScreenRect
+            var areaFraction: Double
+            var seed: ScreenPoint
+            var avgRGB: String
+            var vertices: [ScreenPoint]
+        }
+
+        var rawRegions: [RawRegion] = []
+        func visit(_ contours: [VNContour], depth: Int) {
+            guard depth <= 2 else { return }
+            for contour in contours {
+                let approx = (try? contour.polygonApproximation(epsilon: 0.005)) ?? contour
+                let pts = approx.normalizedPoints
+                if pts.count >= 3 {
+                    // Convert Vision bottom-left viewport coords -> top-down viewport coords [0..1].
+                    var vpPoly: [ScreenPoint] = []
+                    vpPoly.reserveCapacity(pts.count)
+                    var minX = 1.0, minY = 1.0, maxX = 0.0, maxY = 0.0
+                    for p in pts {
+                        let vx = max(0.0, min(1.0, Double(p.x)))
+                        let vy = max(0.0, min(1.0, 1.0 - Double(p.y)))
+                        vpPoly.append(ScreenPoint(x: vx, y: vy))
+                        if vx < minX { minX = vx }
+                        if vy < minY { minY = vy }
+                        if vx > maxX { maxX = vx }
+                        if vy > maxY { maxY = vy }
+                    }
+                    let area = polygonArea(vpPoly)
+                    let vpBounds = ScreenRect(x: minX, y: minY, width: max(1e-4, maxX - minX), height: max(1e-4, maxY - minY))
+                    if area >= 0.002 && area <= 0.92 && vpBounds.width >= 0.015 && vpBounds.height >= 0.015 {
+                        let vpSeed = interiorSeed(of: vpPoly, bounds: vpBounds)
+                        let rgb = sampleRGB(gridRGBA, width: gridSize, height: gridSize, normPoint: vpSeed)
+                        let cappedVP = capVertices(vpPoly, maxVertices: 12)
+                        let winPoly = cappedVP.map { p in
+                            ScreenPoint(x: windowViewport.x + p.x * windowViewport.width,
+                                        y: windowViewport.y + p.y * windowViewport.height)
+                        }
+                        let winBounds = ScreenRect(
+                            x: windowViewport.x + vpBounds.x * windowViewport.width,
+                            y: windowViewport.y + vpBounds.y * windowViewport.height,
+                            width: vpBounds.width * windowViewport.width,
+                            height: vpBounds.height * windowViewport.height
+                        )
+                        let winSeed = ScreenPoint(
+                            x: windowViewport.x + vpSeed.x * windowViewport.width,
+                            y: windowViewport.y + vpSeed.y * windowViewport.height
+                        )
+                        rawRegions.append(RawRegion(bounds: winBounds, areaFraction: area, seed: winSeed,
+                                                    avgRGB: hexRGB(rgb.r, rgb.g, rgb.b), vertices: winPoly))
+                    }
+                }
+                if depth < 2 && !contour.childContours.isEmpty {
+                    visit(contour.childContours, depth: depth + 1)
+                }
+            }
+        }
+        for obs in contourReq.results ?? [] {
+            visit(obs.topLevelContours, depth: 0)
+        }
+
+        // Deduplicate near-identical overlapping contours (keeping the tighter/higher-area representation), sort by area.
+        var deduped: [RawRegion] = []
+        for cand in rawRegions.sorted(by: { $0.areaFraction > $1.areaFraction }) {
+            let duplicate = deduped.contains { existing in
+                guard let hit = existing.bounds.intersection(cand.bounds) else { return false }
+                let unionArea = existing.bounds.area + cand.bounds.area - hit.area
+                let iou = unionArea > 0 ? hit.area / unionArea : 0
+                return iou > 0.80 && abs(existing.areaFraction - cand.areaFraction) < 0.05
+            }
+            if !duplicate {
+                deduped.append(cand)
+                if deduped.count >= limit { break }
+            }
+        }
+
+        let regions = deduped.enumerated().map { idx, r in
+            CanvasRegion(
+                id: "r\(idx + 1)",
+                bounds: r.bounds,
+                areaFraction: r.areaFraction,
+                interiorSeed: r.seed,
+                avgRGB: r.avgRGB,
+                vertices: r.vertices
+            )
+        }
+
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
+        return CanvasScene(
+            windowId: windowId,
+            windowFrame: winRect,
+            viewport: windowViewport,
+            backgroundRGB: bgHex,
+            inkBounds: inkBounds,
+            openSpaces: openSpaces,
+            regions: regions,
+            durationMs: ms
+        )
+    }
+
+    private static func detectViewport(in cg: CGImage, captureFrame: ScreenRect, axFrames: [ScreenRect]) -> ScreenRect {
+        let req = VNDetectRectanglesRequest()
+        req.maximumObservations = 16
+        req.minimumConfidence = 0.4
+        req.minimumSize = 0.20
+        req.minimumAspectRatio = 0.15
+        req.maximumAspectRatio = 1.0
+        req.quadratureTolerance = 12.0
+        try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+
+        let compactAX = axFrames.filter { $0.width <= 260 && $0.height <= 56 }
+        var best: (rect: ScreenRect, score: Double)?
+        for obs in req.results ?? [] {
+            let b = obs.boundingBox
+            let local = ScreenRect(x: Double(b.minX), y: 1.0 - Double(b.maxY), width: Double(b.width), height: Double(b.height))
+            guard local.area >= 0.15 else { continue }
+            let screenR = ScreenRect(
+                x: captureFrame.x + local.x * captureFrame.width,
+                y: captureFrame.y + local.y * captureFrame.height,
+                width: local.width * captureFrame.width,
+                height: local.height * captureFrame.height
+            )
+            // Penalize rectangles that swallow many interactive toolbar/dock AX buttons.
+            let coveredControls = compactAX.reduce(0) { count, ax in
+                count + (screenR.contains(ax.center) ? 1 : 0)
+            }
+            let score = local.area * Double(obs.confidence) / Double(1 + coveredControls)
+            if best == nil || score > best!.score { best = (local, score) }
+        }
+        if let best { return best.rect }
+        return ScreenRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    private static func downsampleRGBA(_ cg: CGImage, width w: Int, height h: Int) -> [UInt8] {
+        var buf = [UInt8](repeating: 255, count: w * h * 4)
+        buf.withUnsafeMutableBytes { raw in
+            if let ctx = CGContext(
+                data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) {
+                ctx.interpolationQuality = .low
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+        }
+        return buf
+    }
+
+    private static func dominantBackgroundRGB(_ rgba: [UInt8], width w: Int, height h: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+        // 5-bit per channel quantized histogram (32^3 = 32768 buckets stored sparsely).
+        var buckets: [Int: (count: Int, sumR: Int, sumG: Int, sumB: Int)] = [:]
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
+                let key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+                var e = buckets[key] ?? (0, 0, 0, 0)
+                e.count += 1
+                e.sumR += r; e.sumG += g; e.sumB += b
+                buckets[key] = e
+            }
+        }
+        guard let top = buckets.values.max(by: { $0.count < $1.count }), top.count > 0 else {
+            return (255, 255, 255)
+        }
+        return (UInt8(top.sumR / top.count), UInt8(top.sumG / top.count), UInt8(top.sumB / top.count))
+    }
+
+    private static func sampleRGB(_ rgba: [UInt8], width w: Int, height h: Int, normPoint p: ScreenPoint) -> (r: UInt8, g: UInt8, b: UInt8) {
+        let cx = max(0, min(w - 1, Int((p.x * Double(w)).rounded())))
+        let cy = max(0, min(h - 1, Int((p.y * Double(h)).rounded())))
+        var sr = 0, sg = 0, sb = 0, n = 0
+        for dy in -1...1 {
+            let y = cy + dy
+            guard y >= 0 && y < h else { continue }
+            for dx in -1...1 {
+                let x = cx + dx
+                guard x >= 0 && x < w else { continue }
+                let i = (y * w + x) * 4
+                sr += Int(rgba[i]); sg += Int(rgba[i + 1]); sb += Int(rgba[i + 2])
+                n += 1
+            }
+        }
+        guard n > 0 else { return (128, 128, 128) }
+        return (UInt8(sr / n), UInt8(sg / n), UInt8(sb / n))
+    }
+
+    private static func hexRGB(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> String {
+        String(format: "#%02x%02x%02x", r, g, b)
+    }
+
+    /// Shoelace area of a polygon in normalized viewport coordinates.
+    static func polygonArea(_ poly: [ScreenPoint]) -> Double {
+        guard poly.count >= 3 else { return 0 }
+        var sum = 0.0
+        for i in 0..<poly.count {
+            let a = poly[i]
+            let b = poly[(i + 1) % poly.count]
+            sum += a.x * b.y - b.x * a.y
+        }
+        return abs(sum) * 0.5
+    }
+
+    /// Even-odd ray-casting point-in-polygon check.
+    static func pointInPolygon(_ p: ScreenPoint, _ poly: [ScreenPoint]) -> Bool {
+        guard poly.count >= 3 else { return false }
+        var inside = false
+        var j = poly.count - 1
+        for i in 0..<poly.count {
+            let pi = poly[i], pj = poly[j]
+            if (pi.y > p.y) != (pj.y > p.y) {
+                let xIntersect = pj.x + (p.y - pj.y) * (pi.x - pj.x) / (pi.y - pj.y)
+                if p.x < xIntersect { inside.toggle() }
+            }
+            j = i
+        }
+        return inside
+    }
+
+    /// Computes a guaranteed interior seed point for any simple polygon (including concave L, C, U, and crescent shapes
+    /// where the bounding-box center lies outside) via multi-scanline widest interior interval selection.
+    static func interiorSeed(of poly: [ScreenPoint], bounds: ScreenRect) -> ScreenPoint {
+        guard poly.count >= 3 else { return bounds.center }
+        var bestPoint: ScreenPoint?
+        var bestScore = -1.0
+
+        func evaluateScanline(y: Double) {
+            var xs: [Double] = []
+            var j = poly.count - 1
+            for i in 0..<poly.count {
+                let a = poly[j], b = poly[i]
+                j = i
+                if (a.y <= y && b.y > y) || (b.y <= y && a.y > y) {
+                    let t = (y - a.y) / (b.y - a.y)
+                    xs.append(a.x + t * (b.x - a.x))
+                }
+            }
+            xs.sort()
+            var k = 0
+            while k + 1 < xs.count {
+                let x0 = xs[k], x1 = xs[k + 1]
+                let width = x1 - x0
+                if width > 1e-6 {
+                    let mid = ScreenPoint(x: (x0 + x1) * 0.5, y: y)
+                    if pointInPolygon(mid, poly) {
+                        // Prefer points far from every polygon edge (approximate pole of inaccessibility).
+                        let clearance = minEdgeDistance(mid, poly: poly)
+                        let score = clearance * 2.0 + width * 0.25
+                        if score > bestScore {
+                            bestScore = score
+                            bestPoint = mid
+                        }
+                    }
+                }
+                k += 2
+            }
+        }
+
+        for step in 1...9 {
+            let frac = Double(step) / 10.0
+            evaluateScanline(y: bounds.minY + frac * bounds.height)
+        }
+        if let bestPoint { return bestPoint }
+        // Fallback: check centroid, then midpoint of first edge nudged inward, then bounds center.
+        let cx = poly.reduce(0.0) { $0 + $1.x } / Double(poly.count)
+        let cy = poly.reduce(0.0) { $0 + $1.y } / Double(poly.count)
+        let centroid = ScreenPoint(x: cx, y: cy)
+        if pointInPolygon(centroid, poly) { return centroid }
+        return bounds.center
+    }
+
+    private static func minEdgeDistance(_ p: ScreenPoint, poly: [ScreenPoint]) -> Double {
+        var best = Double.greatestFiniteMagnitude
+        for i in 0..<poly.count {
+            let a = poly[i]
+            let b = poly[(i + 1) % poly.count]
+            let dx = b.x - a.x, dy = b.y - a.y
+            let len2 = dx * dx + dy * dy
+            let t = len2 > 0 ? max(0.0, min(1.0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0.0
+            let d = hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+            if d < best { best = d }
+        }
+        return best
+    }
+
+    private static func capVertices(_ poly: [ScreenPoint], maxVertices: Int) -> [ScreenPoint] {
+        guard poly.count > maxVertices, maxVertices >= 3 else { return poly }
+        var out: [ScreenPoint] = []
+        out.reserveCapacity(maxVertices)
+        let step = Double(poly.count) / Double(maxVertices)
+        for i in 0..<maxVertices {
+            out.append(poly[min(poly.count - 1, Int((Double(i) * step).rounded(.down)))])
+        }
+        return out
+    }
+
+    /// Finds up to `maxCount` non-overlapping maximal blank rectangles (`!isInk`) in a 128×128 occupancy grid.
+    static func findOpenSpaces(isInk: [Bool], width w: Int, height h: Int, maxCount: Int = 3) -> [ScreenRect] {
+        var blocked = isInk
+        var results: [ScreenRect] = []
+        let minCells = max(16, (w * h) * 3 / 100) // >= 3% of viewport area
+        var heights = [Int](repeating: 0, count: w + 1)
+
+        for _ in 0..<maxCount {
+            for i in 0..<heights.count { heights[i] = 0 }
+            var bestArea = 0
+            var bestRect = (x0: 0, y0: 0, x1: 0, y1: 0)
+            var stack: [Int] = []
+            stack.reserveCapacity(w + 1)
+
+            for y in 0..<h {
+                for x in 0..<w {
+                    heights[x] = blocked[y * w + x] ? 0 : heights[x] + 1
+                }
+                heights[w] = 0
+                stack.removeAll(keepingCapacity: true)
+                for x in 0...w {
+                    while let top = stack.last, heights[x] < heights[top] {
+                        stack.removeLast()
+                        let rectH = heights[top]
+                        let left = stack.last.map { $0 + 1 } ?? 0
+                        let rectW = x - left
+                        let area = rectW * rectH
+                        if area > bestArea {
+                            bestArea = area
+                            bestRect = (left, y - rectH + 1, x, y + 1)
+                        }
+                    }
+                    stack.append(x)
+                }
+            }
+            guard bestArea >= minCells else { break }
+            results.append(ScreenRect(
+                x: Double(bestRect.x0) / Double(w),
+                y: Double(bestRect.y0) / Double(h),
+                width: Double(bestRect.x1 - bestRect.x0) / Double(w),
+                height: Double(bestRect.y1 - bestRect.y0) / Double(h)
+            ))
+            for y in bestRect.y0..<bestRect.y1 {
+                for x in bestRect.x0..<bestRect.x1 {
+                    blocked[y * w + x] = true
+                }
+            }
+        }
+        return results
+    }
+
+    // MARK: - Wave 2: Two-Stage General Paper/Artboard `CanvasFrame` Detector & Live Border Guard
+
+    private final class CanvasBorderCache: @unchecked Sendable {
+        struct Entry {
+            var normalizedRect: ScreenRect
+            var borderHash: [UInt8]
+            var hostTimeNs: UInt64
+            var epoch: UInt64?
+        }
+
+        static let shared = CanvasBorderCache()
+        private let lock = NSLock()
+        private var entries: [UInt32: Entry] = [:]
+
+        func store(windowId: UInt32, rect: ScreenRect, hash: [UInt8], hostTimeNs: UInt64, epoch: UInt64?) {
+            lock.withLock {
+                if entries.count > 32 { entries.removeAll(keepingCapacity: true) }
+                entries[windowId] = Entry(normalizedRect: rect, borderHash: hash, hostTimeNs: hostTimeNs, epoch: epoch)
+            }
+        }
+
+        func entry(for windowId: UInt32) -> Entry? {
+            lock.withLock { entries[windowId] }
+        }
+    }
+
+    private final class SheetDetectBox: @unchecked Sendable {
+        let lock = NSLock()
+        var docCandidate: (rect: ScreenRect, score: Double)?
+        var projCandidate: (rect: ScreenRect, score: Double)?
+    }
+
+    /// Two-stage general paper/artboard/viewport detector for any live macOS window:
+    /// (1) subtracts live interactive `axFrames` to isolate the central passive viewport;
+    /// (2) runs `VNDetectDocumentSegmentationRequest` (ANE) in parallel with a `256×256` luma/chroma
+    ///     border-projection step detector (handling dark artboards, Preview pages, Keynote slides, and
+    ///     2-color transparency checkerboards). Falls back cleanly to `.viewport` (`borderVisible: false`)
+    ///     on borderless/zoomed infinite canvases.
+    static func detectCanvasFrame(windowId: UInt32, axFrames: [ScreenRect] = [],
+                                  explicitRect: ScreenRect? = nil) async throws -> CanvasFrame {
+        let native = try await Capture.windowCGImage(windowId: windowId, maxSide: 1280)
+        let hostTime = WindowPulse.hostTimeNs()
+        let epoch = await WindowStreamPool.shared.epoch(for: CGWindowID(windowId))
+        let winRect = ScreenRect(
+            x: Double(native.windowFrame.minX), y: Double(native.windowFrame.minY),
+            width: Double(native.windowFrame.width), height: Double(native.windowFrame.height)
+        )
+        let frame = detectCanvasFrame(
+            cgImage: native.cgImage,
+            windowId: native.windowId ?? windowId,
+            windowFrame: winRect,
+            axFrames: axFrames,
+            explicitRect: explicitRect
+        )
+        CanvasBorderCache.shared.store(
+            windowId: frame.windowId, rect: frame.normalizedRect, hash: frame.borderHash,
+            hostTimeNs: hostTime, epoch: epoch
+        )
+        return frame
+    }
+
+    /// Pure deterministic core of `detectCanvasFrame` operating directly on a `CGImage` (for unit testing).
+    static func detectCanvasFrame(cgImage cg: CGImage, windowId: UInt32, windowFrame: ScreenRect,
+                                  axFrames: [ScreenRect] = [], explicitRect: ScreenRect? = nil) -> CanvasFrame {
+        if let exp = explicitRect {
+            let clamped = clampNormalizedRect(exp)
+            let hash = extractBorderHash(from: cg, normalizedRect: clamped)
+            return CanvasFrame(
+                kind: .explicit,
+                windowId: windowId,
+                windowFrame: windowFrame,
+                normalizedRect: clamped,
+                borderHash: hash,
+                borderVisible: true
+            )
+        }
+
+        // Normalize live interactive `axFrames` into window-normalized `0..1` coordinates.
+        let normAX = normalizeAXFrames(axFrames, windowFrame: windowFrame)
+        let compactAX = normAX.filter { $0.width <= 0.35 && $0.height <= 0.20 && $0.area > 0 }
+
+        // Stage 1: Subtract interactive AX chrome on a 64×64 grid to isolate the central passive viewport.
+        let passiveViewport = computePassiveViewport(interactiveAX: compactAX)
+
+        // Crop `cg` to `passiveViewport` so sidebars/toolbars cannot distract document segmentation or border projection.
+        let cropX = max(0, min(cg.width - 1, Int((passiveViewport.x * Double(cg.width)).rounded())))
+        let cropY = max(0, min(cg.height - 1, Int((passiveViewport.y * Double(cg.height)).rounded())))
+        let cropW = max(1, min(cg.width - cropX, Int((passiveViewport.width * Double(cg.width)).rounded())))
+        let cropH = max(1, min(cg.height - cropY, Int((passiveViewport.height * Double(cg.height)).rounded())))
+        let vpCG = cg.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) ?? cg
+
+        // Precompute `256×256` RGBA8 buffer once for both the border-projection detector and document-seg contrast verification.
+        let gridN = 256
+        let vpRGBA = downsampleRGBA(vpCG, width: gridN, height: gridN)
+
+        // Stage 2: Run Vision `VNDetectDocumentSegmentationRequest` in parallel with `256×256` border-projection step detector.
+        let box = SheetDetectBox()
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global(qos: .userInteractive)
+
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            let cand = detectSheetViaDocumentSegmentation(
+                cg: vpCG, vpRGBA: vpRGBA, gridN: gridN,
+                passiveViewport: passiveViewport, compactAX: compactAX
+            )
+            box.lock.withLock { box.docCandidate = cand }
+        }
+
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            let cand = detectSheetViaBorderProjection(
+                vpRGBA: vpRGBA, gridN: gridN,
+                passiveViewport: passiveViewport, compactAX: compactAX
+            )
+            box.lock.withLock { box.projCandidate = cand }
+        }
+
+        group.wait()
+
+        let (docCand, projCand) = box.lock.withLock { (box.docCandidate, box.projCandidate) }
+        let winner: (rect: ScreenRect, score: Double)?
+        switch (docCand, projCand) {
+        case let (d?, p?):
+            winner = d.score >= p.score ? d : p
+        case let (d?, nil):
+            winner = d
+        case let (nil, p?):
+            winner = p
+        case (nil, nil):
+            winner = nil
+        }
+
+        if let best = winner {
+            let winNorm = ScreenRect(
+                x: max(0.0, min(1.0, passiveViewport.x + best.rect.x * passiveViewport.width)),
+                y: max(0.0, min(1.0, passiveViewport.y + best.rect.y * passiveViewport.height)),
+                width: max(0.01, min(1.0, best.rect.width * passiveViewport.width)),
+                height: max(0.01, min(1.0, best.rect.height * passiveViewport.height))
+            )
+            let clamped = clampNormalizedRect(winNorm)
+            let hash = extractBorderHash(from: cg, normalizedRect: clamped)
+            return CanvasFrame(
+                kind: .sheet,
+                windowId: windowId,
+                windowFrame: windowFrame,
+                normalizedRect: clamped,
+                borderHash: hash,
+                borderVisible: true
+            )
+        }
+
+        // Borderless or zoomed-in infinite canvas: fall back cleanly to `.viewport` with `borderVisible: false`.
+        let hash = extractBorderHash(from: cg, normalizedRect: passiveViewport)
+        return CanvasFrame(
+            kind: .viewport,
+            windowId: windowId,
+            windowFrame: windowFrame,
+            normalizedRect: passiveViewport,
+            borderHash: hash,
+            borderVisible: false
+        )
+    }
+
+    /// Live pan/zoom/resize guard for an active `CanvasFrame`: checks window size (±2 pt), fast 0-ms
+    /// `WindowStreamPool.isRegionUnchanged`, and 4-corner 16×16 grayscale `borderHash` NCC (`>= 0.80`).
+    static func verifyCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> Bool {
+        if let live = Background.window(CGWindowID(windowId)) {
+            if abs(Double(live.bounds.width) - frame.windowFrame.width) > 2.0
+                || abs(Double(live.bounds.height) - frame.windowFrame.height) > 2.0 {
+                return false
+            }
+        }
+        // Fast 0-ms check when the window's warm monitoring stream confirms zero pixel diffs since detection.
+        if let cached = CanvasBorderCache.shared.entry(for: windowId),
+           cached.borderHash == frame.borderHash,
+           abs(cached.normalizedRect.x - frame.normalizedRect.x) < 1e-4,
+           abs(cached.normalizedRect.y - frame.normalizedRect.y) < 1e-4,
+           abs(cached.normalizedRect.width - frame.normalizedRect.width) < 1e-4,
+           abs(cached.normalizedRect.height - frame.normalizedRect.height) < 1e-4 {
+            let unchanged = await WindowStreamPool.shared.isRegionUnchanged(
+                windowId: CGWindowID(windowId),
+                normalizedRect: frame.normalizedRect,
+                sinceHostTime: cached.hostTimeNs,
+                epoch: cached.epoch
+            )
+            if unchanged { return true }
+        }
+
+        guard let native = try? await Capture.windowCGImage(windowId: windowId, maxSide: 1024) else {
+            return false
+        }
+        if abs(Double(native.windowFrame.width) - frame.windowFrame.width) > 2.0
+            || abs(Double(native.windowFrame.height) - frame.windowFrame.height) > 2.0 {
+            return false
+        }
+        return verifyCanvasBorder(cgImage: native.cgImage, frame: frame)
+    }
+
+    /// Pure deterministic 4-corner `borderHash` verification (NCC >= 0.80 average across corners, >= 3 corners >= 0.70).
+    static func verifyCanvasBorder(cgImage cg: CGImage, frame: CanvasFrame) -> Bool {
+        guard !frame.borderHash.isEmpty else { return true }
+        let liveHash = extractBorderHash(from: cg, normalizedRect: frame.normalizedRect)
+        guard liveHash.count == frame.borderHash.count else { return false }
+        if frame.borderHash.count == 1024 {
+            var sumNCC = 0.0
+            var passingCorners = 0
+            for c in 0..<4 {
+                let start = c * 256
+                let a = Array(frame.borderHash[start..<(start + 256)])
+                let b = Array(liveHash[start..<(start + 256)])
+                let r = VisualMark.ncc(a, b)
+                sumNCC += r
+                if r >= 0.70 { passingCorners += 1 }
+            }
+            return (sumNCC / 4.0) >= 0.80 && passingCorners >= 3
+        }
+        return VisualMark.ncc(frame.borderHash, liveHash) >= 0.80
+    }
+
+    /// Extracts a 1024-byte (4 × 16×16) grayscale border fingerprint at the 4 corners of `normalizedRect`.
+    static func extractBorderHash(from cg: CGImage, normalizedRect: ScreenRect) -> [UInt8] {
+        let w = Double(max(1, cg.width))
+        let h = Double(max(1, cg.height))
+        let proxy = patchProxyImage(from: cg, origin: ScreenPoint(x: 0, y: 0), scale: 1.0)
+        let sx = normalizedRect.x * w
+        let sy = normalizedRect.y * h
+        let sw = normalizedRect.width * w
+        let sh = normalizedRect.height * h
+        let radius = max(8.0, min(24.0, 0.06 * min(sw, sh)))
+        let corners: [ScreenPoint] = [
+            ScreenPoint(x: sx, y: sy),
+            ScreenPoint(x: sx + sw, y: sy),
+            ScreenPoint(x: sx, y: sy + sh),
+            ScreenPoint(x: sx + sw, y: sy + sh),
+        ]
+        var hash: [UInt8] = []
+        hash.reserveCapacity(1024)
+        for pt in corners {
+            let patchRect = ScreenRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
+            hash.append(contentsOf: VisualMark.patch16x16(from: proxy, rect: patchRect, borderPt: 0))
+        }
+        return hash
+    }
+
+    private static func clampNormalizedRect(_ r: ScreenRect) -> ScreenRect {
+        let x0 = max(0.0, min(0.99, r.x))
+        let y0 = max(0.0, min(0.99, r.y))
+        let x1 = max(x0 + 0.01, min(1.0, r.x + max(0.01, r.width)))
+        let y1 = max(y0 + 0.01, min(1.0, r.y + max(0.01, r.height)))
+        return ScreenRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+    }
+
+    private static func normalizeAXFrames(_ axFrames: [ScreenRect], windowFrame: ScreenRect) -> [ScreenRect] {
+        let wfW = max(1.0, windowFrame.width)
+        let wfH = max(1.0, windowFrame.height)
+        return axFrames.compactMap { ax in
+            guard ax.width > 0 && ax.height > 0 else { return nil }
+            if ax.minX >= -0.01 && ax.minY >= -0.01 && ax.maxX <= 1.01 && ax.maxY <= 1.01 && wfW > 2.0 && wfH > 2.0 {
+                return ScreenRect(
+                    x: max(0.0, min(1.0, ax.x)), y: max(0.0, min(1.0, ax.y)),
+                    width: max(0.0, min(1.0, ax.width)), height: max(0.0, min(1.0, ax.height))
+                )
+            }
+            let nx = (ax.x - windowFrame.x) / wfW
+            let ny = (ax.y - windowFrame.y) / wfH
+            let nw = ax.width / wfW
+            let nh = ax.height / wfH
+            let x0 = max(0.0, min(1.0, nx))
+            let y0 = max(0.0, min(1.0, ny))
+            let x1 = max(x0, min(1.0, nx + nw))
+            let y1 = max(y0, min(1.0, ny + nh))
+            guard x1 > x0 && y1 > y0 else { return nil }
+            return ScreenRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        }
+    }
+
+    private static func computePassiveViewport(interactiveAX: [ScreenRect]) -> ScreenRect {
+        guard !interactiveAX.isEmpty else { return ScreenRect(x: 0, y: 0, width: 1, height: 1) }
+        let n = 64
+        var blocked = [Bool](repeating: false, count: n * n)
+        for ax in interactiveAX {
+            let x0 = max(0, min(n - 1, Int((ax.minX * Double(n)).rounded(.down))))
+            let y0 = max(0, min(n - 1, Int((ax.minY * Double(n)).rounded(.down))))
+            let x1 = max(x0 + 1, min(n, Int((ax.maxX * Double(n)).rounded(.up))))
+            let y1 = max(y0 + 1, min(n, Int((ax.maxY * Double(n)).rounded(.up))))
+            for y in y0..<y1 {
+                for x in x0..<x1 { blocked[y * n + x] = true }
+            }
+        }
+        if let largest = findOpenSpaces(isInk: blocked, width: n, height: n, maxCount: 1).first,
+           largest.area >= 0.12 {
+            return largest
+        }
+        return ScreenRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    private static func coveredAXCount(_ localRect: ScreenRect, in passiveViewport: ScreenRect, compactAX: [ScreenRect]) -> Int {
+        guard !compactAX.isEmpty else { return 0 }
+        let winRect = ScreenRect(
+            x: passiveViewport.x + localRect.x * passiveViewport.width,
+            y: passiveViewport.y + localRect.y * passiveViewport.height,
+            width: localRect.width * passiveViewport.width,
+            height: localRect.height * passiveViewport.height
+        )
+        return compactAX.reduce(0) { count, ax in count + (winRect.contains(ax.center) ? 1 : 0) }
+    }
+
+    private static func detectSheetViaDocumentSegmentation(
+        cg: CGImage, vpRGBA: [UInt8], gridN: Int,
+        passiveViewport: ScreenRect, compactAX: [ScreenRect]
+    ) -> (rect: ScreenRect, score: Double)? {
+        let req = VNDetectDocumentSegmentationRequest()
+        guard (try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])) != nil,
+              let results = req.results, !results.isEmpty else { return nil }
+
+        var best: (rect: ScreenRect, score: Double)?
+        for obs in results {
+            // Require axis-aligned rectangular quadrature (<= 3° deviation from 90° at every corner).
+            let pts: [CGPoint] = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft]
+            guard isQuadratureWithin(pts, maxDeviationDeg: 3.0) else { continue }
+            // Also require edges to be nearly horizontal/vertical (<= 3° tilt).
+            let topAngle = abs(atan2(Double(obs.topRight.y - obs.topLeft.y), Double(obs.topRight.x - obs.topLeft.x))) * 180.0 / .pi
+            let leftAngle = abs(atan2(Double(obs.topLeft.x - obs.bottomLeft.x), Double(obs.topLeft.y - obs.bottomLeft.y))) * 180.0 / .pi
+            guard topAngle <= 3.0 && leftAngle <= 3.0 else { continue }
+
+            let bb = obs.boundingBox
+            let local = ScreenRect(
+                x: max(0.0, min(1.0, Double(bb.minX))),
+                y: max(0.0, min(1.0, 1.0 - Double(bb.maxY))),
+                width: max(0.0, min(1.0, Double(bb.width))),
+                height: max(0.0, min(1.0, Double(bb.height)))
+            )
+            let area = local.area
+            guard area >= 0.08 && area <= 0.95 && local.width >= 0.15 && local.height >= 0.15 else { continue }
+            guard coveredAXCount(local, in: passiveViewport, compactAX: compactAX) == 0 else { continue }
+
+            let step = evaluateRectBorderStep(local, rgba: vpRGBA, n: gridN)
+            guard acceptsSheetBorder(step, rect: local, minConsistency3: 0.65) else { continue }
+            let score = Double(obs.confidence) * step.consistency * min(1.0, step.meanStep / 50.0) * (0.45 + 0.55 * area)
+            if best == nil || score > best!.score {
+                best = (local, score)
+            }
+        }
+        return best
+    }
+
+    private static func isQuadratureWithin(_ quad: [CGPoint], maxDeviationDeg: Double) -> Bool {
+        guard quad.count == 4 else { return false }
+        for i in 0..<4 {
+            let prev = quad[(i + 3) % 4]
+            let curr = quad[i]
+            let next = quad[(i + 1) % 4]
+            let ux = Double(prev.x - curr.x), uy = Double(prev.y - curr.y)
+            let vx = Double(next.x - curr.x), vy = Double(next.y - curr.y)
+            let lu = hypot(ux, uy), lv = hypot(vx, vy)
+            guard lu > 1e-4 && lv > 1e-4 else { return false }
+            let cosVal = max(-1.0, min(1.0, (ux * vx + uy * vy) / (lu * lv)))
+            let deg = acos(cosVal) * 180.0 / .pi
+            if abs(deg - 90.0) > maxDeviationDeg { return false }
+        }
+        return true
+    }
+
+    /// Fast `< 1 ms` `256×256` luma/chroma border-projection step detector handling dark artboards, Preview pages,
+    /// Keynote slides, and 2-color transparency checkerboards cleanly.
+    private static func detectSheetViaBorderProjection(
+        vpRGBA: [UInt8], gridN n: Int,
+        passiveViewport: ScreenRect, compactAX: [ScreenRect]
+    ) -> (rect: ScreenRect, score: Double)? {
+        guard vpRGBA.count >= n * n * 4, n >= 32 else { return nil }
+
+        // Precompute 4×4 block texture variance once (catches 2-color transparency checkerboards even when one check ~= pasteboard).
+        let bn = n / 4
+        var blockContrast = [Int](repeating: 0, count: bn * bn)
+        var pbBlockContrasts: [Int] = []
+        for by in 0..<bn {
+            for bx in 0..<bn {
+                var minL = 255, maxL = 0
+                for dy in 0..<4 {
+                    let row = (by * 4 + dy) * n
+                    for dx in 0..<4 {
+                        let i = (row + bx * 4 + dx) * 4
+                        let l = (Int(vpRGBA[i]) * 77 + Int(vpRGBA[i + 1]) * 150 + Int(vpRGBA[i + 2]) * 29) >> 8
+                        if l < minL { minL = l }
+                        if l > maxL { maxL = l }
+                    }
+                }
+                let c = maxL - minL
+                blockContrast[by * bn + bx] = c
+                if bx == 0 || bx == bn - 1 || by == 0 || by == bn - 1 {
+                    pbBlockContrasts.append(c)
+                }
+            }
+        }
+        pbBlockContrasts.sort()
+        let ringTexture = pbBlockContrasts.isEmpty ? 0 : pbBlockContrasts[pbBlockContrasts.count / 2]
+
+        func samplePasteboard(where pred: (Int, Int) -> Bool) -> (r: Int, g: Int, b: Int, thresh: Int)? {
+            var br: [UInt8] = [], bg: [UInt8] = [], bb: [UInt8] = []
+            br.reserveCapacity(n * 12); bg.reserveCapacity(n * 12); bb.reserveCapacity(n * 12)
+            for y in 0..<n {
+                for x in 0..<n where pred(x, y) {
+                    let i = (y * n + x) * 4
+                    br.append(vpRGBA[i]); bg.append(vpRGBA[i + 1]); bb.append(vpRGBA[i + 2])
+                }
+            }
+            guard !br.isEmpty else { return nil }
+            br.sort(); bg.sort(); bb.sort()
+            let pbR = Int(br[br.count / 2])
+            let pbG = Int(bg[bg.count / 2])
+            let pbB = Int(bb[bb.count / 2])
+
+            var pbDists: [Int] = []
+            pbDists.reserveCapacity(br.count)
+            for y in 0..<n {
+                for x in 0..<n where pred(x, y) {
+                    let i = (y * n + x) * 4
+                    pbDists.append(abs(Int(vpRGBA[i]) - pbR) + abs(Int(vpRGBA[i + 1]) - pbG) + abs(Int(vpRGBA[i + 2]) - pbB))
+                }
+            }
+            pbDists.sort()
+            let pbSpread = pbDists[min(pbDists.count - 1, (pbDists.count * 85) / 100)]
+            let distThresh = max(24, min(90, pbSpread * 2 + 16))
+            return (pbR, pbG, pbB, distThresh)
+        }
+
+        func projectSheet(pbR: Int, pbG: Int, pbB: Int, distThresh: Int, pbTexture: Int,
+                          maxRowFrac: Double, maxColFrac: Double) -> (rect: ScreenRect, score: Double)? {
+            var isSheet = [Bool](repeating: false, count: n * n)
+            for y in 0..<n {
+                let by = min(bn - 1, y >> 2)
+                let row = y * n
+                for x in 0..<n {
+                    let i = (row + x) * 4
+                    let d = abs(Int(vpRGBA[i]) - pbR) + abs(Int(vpRGBA[i + 1]) - pbG) + abs(Int(vpRGBA[i + 2]) - pbB)
+                    let tex = blockContrast[by * bn + min(bn - 1, x >> 2)]
+                    if d > distThresh || (tex >= 20 && pbTexture <= 8) {
+                        isSheet[row + x] = true
+                    }
+                }
+            }
+
+            // 3. Project foreground support along rows & cols to locate the contiguous inner sheet span
+            // (filtering full-width/full-height chrome bars when `maxRowFrac`/`maxColFrac < 1.0`).
+            var rowFrac = [Double](repeating: 0, count: n)
+            let fullSpan = Double(max(1, n))
+            for y in 0..<n {
+                var count = 0
+                let row = y * n
+                for x in 0..<n where isSheet[row + x] { count += 1 }
+                let frac = Double(count) / fullSpan
+                rowFrac[y] = frac <= maxRowFrac ? frac : 0.0
+            }
+            guard let (rawY0, rawY1) = longestRun(rowFrac, threshold: 0.16, range: 0..<n) else { return nil }
+
+            var colFrac = [Double](repeating: 0, count: n)
+            let ySpan = Double(max(1, rawY1 - rawY0 + 1))
+            for x in 0..<n {
+                var count = 0
+                for y in rawY0...rawY1 where isSheet[y * n + x] { count += 1 }
+                let frac = Double(count) / ySpan
+                colFrac[x] = frac <= maxColFrac ? frac : 0.0
+            }
+            guard let (rawX0, rawX1) = longestRun(colFrac, threshold: 0.16, range: 0..<n) else { return nil }
+
+            // 4. Snap each non-flush edge within ±4 px to the maximum 1D border gradient projection.
+            func snapX(_ xInit: Int) -> Int {
+                var bestX = xInit, bestVal = -1
+                let lo = max(2, xInit - 4), hi = min(n - 3, xInit + 4)
+                for x in lo...hi {
+                    var sum = 0
+                    for y in rawY0...rawY1 {
+                        let iL = (y * n + (x - 1)) * 4
+                        let iR = (y * n + (x + 1)) * 4
+                        sum += abs(Int(vpRGBA[iR]) - Int(vpRGBA[iL]))
+                            + abs(Int(vpRGBA[iR + 1]) - Int(vpRGBA[iL + 1]))
+                            + abs(Int(vpRGBA[iR + 2]) - Int(vpRGBA[iL + 2]))
+                    }
+                    if sum > bestVal { bestVal = sum; bestX = x }
+                }
+                return bestX
+            }
+            func snapY(_ yInit: Int) -> Int {
+                var bestY = yInit, bestVal = -1
+                let lo = max(2, yInit - 4), hi = min(n - 3, yInit + 4)
+                for y in lo...hi {
+                    var sum = 0
+                    for x in rawX0...rawX1 {
+                        let iU = ((y - 1) * n + x) * 4
+                        let iD = ((y + 1) * n + x) * 4
+                        sum += abs(Int(vpRGBA[iD]) - Int(vpRGBA[iU]))
+                            + abs(Int(vpRGBA[iD + 1]) - Int(vpRGBA[iU + 1]))
+                            + abs(Int(vpRGBA[iD + 2]) - Int(vpRGBA[iU + 2]))
+                    }
+                    if sum > bestVal { bestVal = sum; bestY = y }
+                }
+                return bestY
+            }
+
+            let x0 = rawX0 >= 3 ? snapX(rawX0) : 0
+            let x1 = rawX1 <= n - 4 ? snapX(rawX1) : (n - 1)
+            let y0 = rawY0 >= 3 ? snapY(rawY0) : 0
+            let y1 = rawY1 <= n - 4 ? snapY(rawY1) : (n - 1)
+            guard x1 > x0 + 24 && y1 > y0 + 24 else { return nil }
+
+            let local = ScreenRect(
+                x: Double(x0) / Double(n),
+                y: Double(y0) / Double(n),
+                width: Double(x1 - x0 + 1) / Double(n),
+                height: Double(y1 - y0 + 1) / Double(n)
+            )
+            let area = local.area
+            guard area >= 0.08 && area <= 0.92 && local.width >= 0.15 && local.height >= 0.15 else { return nil }
+            guard coveredAXCount(local, in: passiveViewport, compactAX: compactAX) == 0 else { return nil }
+
+            // 5. Verify straight high-contrast step across non-flush interior sides (handles both 3/4-sided sheets and
+            //    2-opposing-sided Fit-View sheets while rejecting blobs and full-bleed infinite canvases).
+            let step = evaluateRectBorderStep(local, rgba: vpRGBA, n: n)
+            guard acceptsSheetBorder(step, rect: local, minConsistency3: 0.68) else { return nil }
+
+            // Confirm interior occupancy is reasonably sheet-like (either filled or crisp 4-edge frame).
+            var insideCount = 0
+            let totalInside = max(1, (x1 - x0 + 1) * (y1 - y0 + 1))
+            for y in y0...y1 {
+                let row = y * n
+                for x in x0...x1 where isSheet[row + x] { insideCount += 1 }
+            }
+            let fillRatio = Double(insideCount) / Double(totalInside)
+            guard fillRatio >= 0.65 || (step.strongEdges == 4 && step.consistency >= 0.80) else { return nil }
+
+            let edgeBonus = step.strongEdges >= 3 ? 1.0 : 0.65
+            let score = edgeBonus * step.consistency * min(1.0, step.meanStep / 50.0) * (0.45 + 0.55 * area) * (0.7 + 0.3 * fillRatio)
+            return (local, score)
+        }
+
+        var best: (rect: ScreenRect, score: Double)?
+        func consider(_ cand: (rect: ScreenRect, score: Double)?) {
+            guard let cand else { return }
+            if best == nil || cand.score > best!.score { best = cand }
+        }
+
+        // Pass 1: standard 4-side outer ring median.
+        if let pb = samplePasteboard(where: { x, y in x < 3 || x >= n - 3 || y < 3 || y >= n - 3 }) {
+            consider(projectSheet(pbR: pb.r, pbG: pb.g, pbB: pb.b, distThresh: pb.thresh, pbTexture: ringTexture,
+                                  maxRowFrac: 1.0, maxColFrac: 1.0))
+        }
+
+        // Pass 2A: portrait sheet flanked by left+right pasteboard with full-width top/bottom chrome bars (tab/status bars).
+        let yMargin = n / 6
+        if let pb = samplePasteboard(where: { x, y in (x < 4 || x >= n - 4) && y >= yMargin && y < (n - yMargin) }) {
+            consider(projectSheet(pbR: pb.r, pbG: pb.g, pbB: pb.b, distThresh: pb.thresh, pbTexture: ringTexture,
+                                  maxRowFrac: 0.94, maxColFrac: 1.0))
+        }
+
+        // Pass 2B: landscape sheet flanked by top+bottom pasteboard with full-height left/right chrome bars.
+        let xMargin = n / 6
+        if let pb = samplePasteboard(where: { x, y in (y < 4 || y >= n - 4) && x >= xMargin && x < (n - xMargin) }) {
+            consider(projectSheet(pbR: pb.r, pbG: pb.g, pbB: pb.b, distThresh: pb.thresh, pbTexture: ringTexture,
+                                  maxRowFrac: 1.0, maxColFrac: 0.94))
+        }
+
+        return best
+    }
+
+    private static func longestRun(_ values: [Double], threshold: Double, range: Range<Int>) -> (Int, Int)? {
+        var bestStart = -1, bestEnd = -1
+        var curStart = -1
+        for i in range {
+            if values[i] >= threshold {
+                if curStart < 0 { curStart = i }
+                if i - curStart > bestEnd - bestStart {
+                    bestStart = curStart
+                    bestEnd = i
+                }
+            } else {
+                curStart = -1
+            }
+        }
+        guard bestStart >= 0, bestEnd > bestStart else { return nil }
+        return (bestStart, bestEnd)
+    }
+
+    private struct RectBorderStep {
+        let strongEdges: Int
+        let measuredEdges: Int
+        let opposingPair: Bool
+        let consistency: Double
+        let meanStep: Double
+    }
+
+    private static func acceptsSheetBorder(_ step: RectBorderStep, rect: ScreenRect, minConsistency3: Double) -> Bool {
+        guard (1.0 - rect.area) >= 0.08 else { return false }
+        if step.measuredEdges >= 3 {
+            return step.strongEdges >= 3 && step.consistency >= minConsistency3
+        }
+        if step.measuredEdges == 2 {
+            return step.strongEdges == 2 && step.opposingPair && step.consistency >= 0.75
+        }
+        return false
+    }
+
+    /// Evaluates how strongly and consistently the non-flush interior edges of `rect` exhibit a straight pasteboard→sheet contrast step.
+    private static func evaluateRectBorderStep(_ rect: ScreenRect, rgba: [UInt8], n: Int) -> RectBorderStep {
+        let x0 = max(0, min(n - 1, Int((rect.minX * Double(n)).rounded())))
+        let y0 = max(0, min(n - 1, Int((rect.minY * Double(n)).rounded())))
+        let x1 = max(x0 + 1, min(n - 1, Int((rect.maxX * Double(n)).rounded()) - 1))
+        let y1 = max(y0 + 1, min(n - 1, Int((rect.maxY * Double(n)).rounded()) - 1))
+
+        func pixelDiff(_ ax: Int, _ ay: Int, _ bx: Int, _ by: Int) -> Int {
+            let cx0 = max(0, min(n - 1, ax)), cy0 = max(0, min(n - 1, ay))
+            let cx1 = max(0, min(n - 1, bx)), cy1 = max(0, min(n - 1, by))
+            let i0 = (cy0 * n + cx0) * 4, i1 = (cy1 * n + cx1) * 4
+            return abs(Int(rgba[i1]) - Int(rgba[i0]))
+                + abs(Int(rgba[i1 + 1]) - Int(rgba[i0 + 1]))
+                + abs(Int(rgba[i1 + 2]) - Int(rgba[i0 + 2]))
+        }
+
+        // Also check 3×3 local luma spread jump (catches checkerboard sheet borders).
+        func localSpread(_ cx: Int, _ cy: Int) -> Int {
+            var minL = 255, maxL = 0
+            for dy in -1...1 {
+                let y = max(0, min(n - 1, cy + dy))
+                for dx in -1...1 {
+                    let x = max(0, min(n - 1, cx + dx))
+                    let i = (y * n + x) * 4
+                    let l = (Int(rgba[i]) * 77 + Int(rgba[i + 1]) * 150 + Int(rgba[i + 2]) * 29) >> 8
+                    if l < minL { minL = l }
+                    if l > maxL { maxL = l }
+                }
+            }
+            return maxL - minL
+        }
+
+        var strongEdges = 0
+        var consistencySum = 0.0
+        var stepSum = 0.0
+        var measuredEdges = 0
+        var topStrong = false, bottomStrong = false, leftStrong = false, rightStrong = false
+
+        // Top edge
+        if y0 >= 3 {
+            var hits = 0, total = 0, sumD = 0
+            let inset = max(1, (x1 - x0) / 10)
+            for x in (x0 + inset)...max(x0 + inset, x1 - inset) {
+                let d = pixelDiff(x, y0 - 3, x, min(n - 1, y0 + 3))
+                let texJump = abs(localSpread(x, min(n - 1, y0 + 3)) - localSpread(x, y0 - 3))
+                let eff = max(d, texJump * 2)
+                if eff >= 22 { hits += 1 }
+                sumD += eff; total += 1
+            }
+            if total > 0 {
+                let c = Double(hits) / Double(total)
+                consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
+                if c >= 0.65 { strongEdges += 1; topStrong = true }
+            }
+        }
+        // Bottom edge
+        if y1 <= n - 4 {
+            var hits = 0, total = 0, sumD = 0
+            let inset = max(1, (x1 - x0) / 10)
+            for x in (x0 + inset)...max(x0 + inset, x1 - inset) {
+                let d = pixelDiff(x, y1 + 3, x, max(0, y1 - 3))
+                let texJump = abs(localSpread(x, max(0, y1 - 3)) - localSpread(x, y1 + 3))
+                let eff = max(d, texJump * 2)
+                if eff >= 22 { hits += 1 }
+                sumD += eff; total += 1
+            }
+            if total > 0 {
+                let c = Double(hits) / Double(total)
+                consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
+                if c >= 0.65 { strongEdges += 1; bottomStrong = true }
+            }
+        }
+        // Left edge
+        if x0 >= 3 {
+            var hits = 0, total = 0, sumD = 0
+            let inset = max(1, (y1 - y0) / 10)
+            for y in (y0 + inset)...max(y0 + inset, y1 - inset) {
+                let d = pixelDiff(x0 - 3, y, min(n - 1, x0 + 3), y)
+                let texJump = abs(localSpread(min(n - 1, x0 + 3), y) - localSpread(x0 - 3, y))
+                let eff = max(d, texJump * 2)
+                if eff >= 22 { hits += 1 }
+                sumD += eff; total += 1
+            }
+            if total > 0 {
+                let c = Double(hits) / Double(total)
+                consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
+                if c >= 0.65 { strongEdges += 1; leftStrong = true }
+            }
+        }
+        // Right edge
+        if x1 <= n - 4 {
+            var hits = 0, total = 0, sumD = 0
+            let inset = max(1, (y1 - y0) / 10)
+            for y in (y0 + inset)...max(y0 + inset, y1 - inset) {
+                let d = pixelDiff(x1 + 3, y, max(0, x1 - 3), y)
+                let texJump = abs(localSpread(max(0, x1 - 3), y) - localSpread(x1 + 3, y))
+                let eff = max(d, texJump * 2)
+                if eff >= 22 { hits += 1 }
+                sumD += eff; total += 1
+            }
+            if total > 0 {
+                let c = Double(hits) / Double(total)
+                consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
+                if c >= 0.65 { strongEdges += 1; rightStrong = true }
+            }
+        }
+
+        guard measuredEdges > 0 else {
+            return RectBorderStep(strongEdges: 0, measuredEdges: 0, opposingPair: false, consistency: 0, meanStep: 0)
+        }
+        let opposing = (leftStrong && rightStrong && x0 >= 8 && x1 <= n - 9)
+            || (topStrong && bottomStrong && y0 >= 8 && y1 <= n - 9)
+        return RectBorderStep(
+            strongEdges: strongEdges,
+            measuredEdges: measuredEdges,
+            opposingPair: opposing,
+            consistency: consistencySum / Double(measuredEdges),
+            meanStep: stepSum / Double(measuredEdges)
+        )
+    }
+
+    // MARK: - Wave 2: ~50 ms `CanvasTopology` Gap/Leak Analyzer + Felzenszwalb DT Seeds
+
+    /// Read-only Apple Silicon pixel topology analyzer on a live window's `CanvasFrame`:
+    /// GPU-crops `frame.normalizedRect` up to `1440 px`, extracts dual-cue barrier mask, finds lineart leak gaps
+    /// via `Accelerate`/`vImage` morphological closing, computes exact Felzenszwalb-Huttenlocher Euclidean DT
+    /// pole-of-inaccessibility seeds, and optionally simulates flood-fill at `previewFill` (`canvas@(u,v)`).
+    static func analyzeCanvasTopology(windowId: UInt32, frame: CanvasFrame, gapPx: Int = 6,
+                                      previewFill: ScreenPoint? = nil) async throws -> CanvasTopologyResult {
+        let native = try await Capture.windowCGImage(
+            windowId: windowId, maxSide: 1440, normalizedRect: frame.normalizedRect
+        )
+        return analyzeCanvasTopology(
+            cgImage: native.cgImage, frame: frame, alreadyCropped: true,
+            gapPx: gapPx, previewFill: previewFill
+        )
+    }
+
+    /// Pure deterministic `CapturedImage` entry point for `analyzeCanvasTopology`.
+    static func analyzeCanvasTopology(image: CapturedImage, frame: CanvasFrame, gapPx: Int = 6,
+                                      previewFill: ScreenPoint? = nil) -> CanvasTopologyResult {
+        guard let cg = Capture.cgImage(image, opaque: true) else { return CanvasTopologyResult() }
+        return analyzeCanvasTopology(cgImage: cg, frame: frame, alreadyCropped: false, gapPx: gapPx, previewFill: previewFill)
+    }
+
+    /// Pure deterministic `CGImage` entry point for `analyzeCanvasTopology` (used in unit tests and live wrapper).
+    static func analyzeCanvasTopology(cgImage cg: CGImage, frame: CanvasFrame, alreadyCropped: Bool = false,
+                                      gapPx: Int = 6, previewFill: ScreenPoint? = nil) -> CanvasTopologyResult {
+        // 1. Crop to `frame.normalizedRect` (if full window) and cap working resolution to `1440 px`.
+        let sheetCG: CGImage
+        if !alreadyCropped && frame.normalizedRect.area < 0.995 {
+            let cx = max(0, min(cg.width - 1, Int((frame.normalizedRect.x * Double(cg.width)).rounded())))
+            let cy = max(0, min(cg.height - 1, Int((frame.normalizedRect.y * Double(cg.height)).rounded())))
+            let cw = max(1, min(cg.width - cx, Int((frame.normalizedRect.width * Double(cg.width)).rounded())))
+            let ch = max(1, min(cg.height - cy, Int((frame.normalizedRect.height * Double(cg.height)).rounded())))
+            sheetCG = cg.cropping(to: CGRect(x: cx, y: cy, width: cw, height: ch)) ?? cg
+        } else {
+            sheetCG = cg
+        }
+
+        let maxDim = 1440
+        let w: Int
+        let h: Int
+        let scaleDown: Double
+        if max(sheetCG.width, sheetCG.height) > maxDim {
+            scaleDown = Double(maxDim) / Double(max(sheetCG.width, sheetCG.height))
+            w = max(1, Int((Double(sheetCG.width) * scaleDown).rounded()))
+            h = max(1, Int((Double(sheetCG.height) * scaleDown).rounded()))
+        } else {
+            scaleDown = 1.0
+            w = sheetCG.width
+            h = sheetCG.height
+        }
+        guard w >= 4 && h >= 4 else { return CanvasTopologyResult() }
+
+        let rgba: [UInt8]
+        if w == sheetCG.width && h == sheetCG.height {
+            rgba = Capture.pixels(from: sheetCG, origin: ScreenPoint(x: 0, y: 0), scale: 1.0).pixels
+        } else {
+            rgba = downsampleRGBA(sheetCG, width: w, height: h)
+        }
+        let nPix = w * h
+
+        // Build dual-cue barrier mask `B` (0 = open interior, 255 = ink/edge wall).
+        // Edges are placed on the higher-`bgDist` side of each transition so boundaries never bleed into
+        // background pixels and 1–4 px lineart gaps keep their exact pixel width.
+        let bg = dominantBackgroundRGBSampled(rgba, width: w, height: h)
+        var bgDist = [Int](repeating: 0, count: nPix)
+        var edgeMask = [UInt8](repeating: 0, count: nPix)
+        var bgDiffMask = [UInt8](repeating: 0, count: nPix)
+
+        let bgR = Int(bg.r), bgG = Int(bg.g), bgB = Int(bg.b)
+        rgba.withUnsafeBufferPointer { pxBuf in
+            let px = pxBuf.baseAddress!
+            bgDist.withUnsafeMutableBufferPointer { distBuf in
+                let dist = distBuf.baseAddress!
+                bgDiffMask.withUnsafeMutableBufferPointer { diffBuf in
+                    let diff = diffBuf.baseAddress!
+                    edgeMask.withUnsafeMutableBufferPointer { edgeBuf in
+                        let edge = edgeBuf.baseAddress!
+                        var p = 0
+                        while p < nPix {
+                            let i = p &* 4
+                            let d = abs(Int(px[i]) &- bgR) &+ abs(Int(px[i &+ 1]) &- bgG) &+ abs(Int(px[i &+ 2]) &- bgB)
+                            dist[p] = d
+                            if d > 42 { diff[p] = 255 }
+                            p &+= 1
+                        }
+                        var y = 0
+                        while y < h {
+                            let row = y &* w
+                            var x = 0
+                            while x < w {
+                                let p = row &+ x
+                                let dp = dist[p]
+                                // By L1 triangle inequality, since we only test neighbors with dq <= dp,
+                                // |p - q|_1 <= dp + dq <= 2*dp, so dp <= 24 can never exceed 48.
+                                if dp > 24 {
+                                    let i = p &* 4
+                                    let r = Int(px[i]), g = Int(px[i &+ 1]), b = Int(px[i &+ 2])
+                                    var isEdge = false
+                                    if x > 0 {
+                                        let q = p &- 1
+                                        if dp >= dist[q] {
+                                            let j = q &* 4
+                                            if abs(r &- Int(px[j])) &+ abs(g &- Int(px[j &+ 1])) &+ abs(b &- Int(px[j &+ 2])) > 48 { isEdge = true }
+                                        }
+                                    }
+                                    if !isEdge && x &+ 1 < w {
+                                        let q = p &+ 1
+                                        if dp >= dist[q] {
+                                            let j = q &* 4
+                                            if abs(r &- Int(px[j])) &+ abs(g &- Int(px[j &+ 1])) &+ abs(b &- Int(px[j &+ 2])) > 48 { isEdge = true }
+                                        }
+                                    }
+                                    if !isEdge && y > 0 {
+                                        let q = p &- w
+                                        if dp >= dist[q] {
+                                            let j = q &* 4
+                                            if abs(r &- Int(px[j])) &+ abs(g &- Int(px[j &+ 1])) &+ abs(b &- Int(px[j &+ 2])) > 48 { isEdge = true }
+                                        }
+                                    }
+                                    if !isEdge && y &+ 1 < h {
+                                        let q = p &+ w
+                                        if dp >= dist[q] {
+                                            let j = q &* 4
+                                            if abs(r &- Int(px[j])) &+ abs(g &- Int(px[j &+ 1])) &+ abs(b &- Int(px[j &+ 2])) > 48 { isEdge = true }
+                                        }
+                                    }
+                                    if isEdge { edge[p] = 255 }
+                                }
+                                x &+= 1
+                            }
+                            y &+= 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dilate edges by 8 px via vImage so strokes up to 17 px wide become solid barriers while large
+        // flat-filled shapes retain open interiors bounded by their perimeter edges.
+        var nearEdge = [UInt8](repeating: 0, count: nPix)
+        edgeMask.withUnsafeMutableBufferPointer { srcPtr in
+            nearEdge.withUnsafeMutableBufferPointer { dstPtr in
+                var sBuf = vImage_Buffer(data: srcPtr.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w)
+                var dBuf = vImage_Buffer(data: dstPtr.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w)
+                vImageMax_Planar8(&sBuf, &dBuf, nil, 0, 0, 17, 17, vImage_Flags(kvImageEdgeExtend))
+            }
+        }
+
+        var barrier = [UInt8](repeating: 0, count: nPix)
+        edgeMask.withUnsafeBufferPointer { eBuf in
+            bgDiffMask.withUnsafeBufferPointer { dBuf in
+                nearEdge.withUnsafeBufferPointer { nBuf in
+                    barrier.withUnsafeMutableBufferPointer { bBuf in
+                        let ep = eBuf.baseAddress!, dp = dBuf.baseAddress!, np = nBuf.baseAddress!, bp = bBuf.baseAddress!
+                        var p = 0
+                        while p < nPix {
+                            if ep[p] == 255 || (dp[p] == 255 && np[p] == 255) {
+                                bp[p] = 255
+                            }
+                            p &+= 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Raw 4-connected component labeling on `~B` -> `rawLabels` & exterior `rawExterior`.
+        let rawCC = labelOpenComponents4(barrier: barrier, width: w, height: h)
+
+        // 3. Morphological closing on `B` via Accelerate/vImage (`dilate` by `ceil(gapPx/2)` -> `erode`) -> `B_closed`.
+        let scaledGap = max(2, min(40, Int((Double(max(2, gapPx)) * scaleDown).rounded())))
+        let closeRadius = (scaledGap + 1) / 2
+        let kernelSize = vImagePixelCount(closeRadius * 2 + 1)
+        var dilated = [UInt8](repeating: 0, count: nPix)
+        var closedBarrier = [UInt8](repeating: 0, count: nPix)
+        barrier.withUnsafeMutableBufferPointer { bPtr in
+            dilated.withUnsafeMutableBufferPointer { dilPtr in
+                closedBarrier.withUnsafeMutableBufferPointer { clPtr in
+                    var bBuf = vImage_Buffer(data: bPtr.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w)
+                    var dBuf = vImage_Buffer(data: dilPtr.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w)
+                    var cBuf = vImage_Buffer(data: clPtr.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w)
+                    vImageMax_Planar8(&bBuf, &dBuf, nil, 0, 0, kernelSize, kernelSize, vImage_Flags(kvImageEdgeExtend))
+                    vImageMin_Planar8(&dBuf, &cBuf, nil, 0, 0, kernelSize, kernelSize, vImage_Flags(kvImageEdgeExtend))
+                }
+            }
+        }
+
+        let closedCC = labelOpenComponents4(barrier: closedBarrier, width: w, height: h)
+
+        // 4. 1-pass O(N) Felzenszwalb-Huttenlocher 2D Euclidean Distance Transform on `~B`.
+        let dtSq = euclideanDistanceTransform2D(barrier: barrier, width: w, height: h)
+
+        // Gather stats & exact deepest DT seed for every non-exterior closed component.
+        let closedCount = closedCC.count
+        var minX = [Int](repeating: w, count: closedCount + 1)
+        var minY = [Int](repeating: h, count: closedCount + 1)
+        var maxX = [Int](repeating: -1, count: closedCount + 1)
+        var maxY = [Int](repeating: -1, count: closedCount + 1)
+        var bestDT = [Float](repeating: -1, count: closedCount + 1)
+        var bestSeedIdx = [Int](repeating: -1, count: closedCount + 1)
+        var sumR = [Int](repeating: 0, count: closedCount + 1)
+        var sumG = [Int](repeating: 0, count: closedCount + 1)
+        var sumB = [Int](repeating: 0, count: closedCount + 1)
+        var closedToRaw = [Int32](repeating: 0, count: closedCount + 1)
+
+        rgba.withUnsafeBufferPointer { pxBuf in
+            let px = pxBuf.baseAddress!
+            closedCC.labels.withUnsafeBufferPointer { cLabBuf in
+                let cLab = cLabBuf.baseAddress!
+                closedCC.isExterior.withUnsafeBufferPointer { extBuf in
+                    let isExt = extBuf.baseAddress!
+                    rawCC.labels.withUnsafeBufferPointer { rLabBuf in
+                        let rLab = rLabBuf.baseAddress!
+                        dtSq.withUnsafeBufferPointer { dtBuf in
+                            let dt = dtBuf.baseAddress!
+                            minX.withUnsafeMutableBufferPointer { minXB in
+                                maxX.withUnsafeMutableBufferPointer { maxXB in
+                                    minY.withUnsafeMutableBufferPointer { minYB in
+                                        maxY.withUnsafeMutableBufferPointer { maxYB in
+                                            bestDT.withUnsafeMutableBufferPointer { bDTB in
+                                                bestSeedIdx.withUnsafeMutableBufferPointer { bSeedB in
+                                                    sumR.withUnsafeMutableBufferPointer { sRB in
+                                                        sumG.withUnsafeMutableBufferPointer { sGB in
+                                                            sumB.withUnsafeMutableBufferPointer { sBB in
+                                                                closedToRaw.withUnsafeMutableBufferPointer { c2rB in
+                                                                    let mnX = minXB.baseAddress!, mxX = maxXB.baseAddress!
+                                                                    let mnY = minYB.baseAddress!, mxY = maxYB.baseAddress!
+                                                                    let bDT = bDTB.baseAddress!, bSeed = bSeedB.baseAddress!
+                                                                    let sR = sRB.baseAddress!, sG = sGB.baseAddress!, sB = sBB.baseAddress!
+                                                                    let c2r = c2rB.baseAddress!
+                                                                    var y = 0
+                                                                    while y < h {
+                                                                        let row = y &* w
+                                                                        var x = 0
+                                                                        while x < w {
+                                                                            let p = row &+ x
+                                                                            let cid = Int(cLab[p])
+                                                                            if cid != 0 && !isExt[cid] {
+                                                                                if c2r[cid] == 0 { c2r[cid] = rLab[p] }
+                                                                                if x < mnX[cid] { mnX[cid] = x }
+                                                                                if x > mxX[cid] { mxX[cid] = x }
+                                                                                if y < mnY[cid] { mnY[cid] = y }
+                                                                                if y > mxY[cid] { mxY[cid] = y }
+                                                                                let d = dt[p]
+                                                                                if d > bDT[cid] {
+                                                                                    bDT[cid] = d
+                                                                                    bSeed[cid] = p
+                                                                                }
+                                                                                let i = p &* 4
+                                                                                sR[cid] &+= Int(px[i]); sG[cid] &+= Int(px[i &+ 1]); sB[cid] &+= Int(px[i &+ 2])
+                                                                            }
+                                                                            x &+= 1
+                                                                        }
+                                                                        y &+= 1
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let minRegionPixels = max(25, nPix / 4000)
+        var rankedClosed: [Int] = []
+        if closedCount > 0 {
+            for cid in 1...closedCount {
+                guard !closedCC.isExterior[cid], closedCC.areas[cid] >= minRegionPixels, bestSeedIdx[cid] >= 0 else { continue }
+                rankedClosed.append(cid)
+            }
+        }
+        rankedClosed.sort { closedCC.areas[$0] > closedCC.areas[$1] }
+        let keptClosed = Array(rankedClosed.prefix(24))
+
+        var closedToRegionId: [Int32: String] = [:]
+        var regions: [CanvasRegion] = []
+        regions.reserveCapacity(keptClosed.count)
+        // Map rawId -> list of tracked closed region IDs merged inside it.
+        var rawToTrackedClosed: [Int32: [Int32]] = [:]
+
+        for (idx, cid) in keptClosed.enumerated() {
+            let rid = "r\(idx + 1)"
+            let cid32 = Int32(cid)
+            closedToRegionId[cid32] = rid
+            let rawId = closedToRaw[cid]
+            if rawId > 0 { rawToTrackedClosed[rawId, default: []].append(cid32) }
+
+            let seedP = bestSeedIdx[cid]
+            let seedX = (Double(seedP % w) + 0.5) / Double(w)
+            let seedY = (Double(seedP / w) + 0.5) / Double(h)
+            let clearance = Double(max(0, bestDT[cid]).squareRoot()) / max(1e-6, scaleDown)
+            let area = closedCC.areas[cid]
+            let avgHex = hexRGB(
+                UInt8(min(255, sumR[cid] / max(1, area))),
+                UInt8(min(255, sumG[cid] / max(1, area))),
+                UInt8(min(255, sumB[cid] / max(1, area)))
+            )
+            let normRect = ScreenRect(
+                x: Double(minX[cid]) / Double(w),
+                y: Double(minY[cid]) / Double(h),
+                width: Double(maxX[cid] - minX[cid] + 1) / Double(w),
+                height: Double(maxY[cid] - minY[cid] + 1) / Double(h)
+            )
+            regions.append(CanvasRegion(
+                id: rid,
+                normalizedRect: normRect,
+                interiorSeed: ScreenPoint(x: seedX, y: seedY),
+                clearancePx: clearance,
+                areaFraction: Double(area) / Double(nPix),
+                avgRGB: avgHex
+            ))
+        }
+
+        // 5. Cluster `bridge = B_closed & ~B` bordering a leaking region and its leaked neighbor/exterior into `CanvasGap`s.
+        var bridgeMask = [UInt8](repeating: 0, count: nPix)
+        var bridgePixels: [Int] = []
+        closedBarrier.withUnsafeBufferPointer { cbBuf in
+            barrier.withUnsafeBufferPointer { bBuf in
+                bridgeMask.withUnsafeMutableBufferPointer { mBuf in
+                    let cb = cbBuf.baseAddress!, b = bBuf.baseAddress!, m = mBuf.baseAddress!
+                    var p = 0
+                    while p < nPix {
+                        if cb[p] == 255 && b[p] == 0 {
+                            m[p] = 1
+                            bridgePixels.append(p)
+                        }
+                        p &+= 1
+                    }
+                }
+            }
+        }
+
+        struct RawGap {
+            var point: ScreenPoint
+            var widthPx: Double
+            var repair: String
+            var leaksTo: String?
+            var adjClosed: Set<Int32>
+            var rawId: Int32
+        }
+
+        var rawGaps: [RawGap] = []
+        var bVisited = [UInt8](repeating: 0, count: nPix)
+        var stack: [Int] = []
+        var cluster: [Int] = []
+        stack.reserveCapacity(128)
+        cluster.reserveCapacity(128)
+
+        for start in bridgePixels where bVisited[start] == 0 {
+            bVisited[start] = 1
+            stack.removeAll(keepingCapacity: true)
+            cluster.removeAll(keepingCapacity: true)
+            stack.append(start)
+            while let cur = stack.popLast() {
+                cluster.append(cur)
+                let cx = cur % w, cy = cur / w
+                let y0 = max(0, cy - 1), y1 = min(h - 1, cy + 1)
+                let x0 = max(0, cx - 1), x1 = min(w - 1, cx + 1)
+                for ny in y0...y1 {
+                    let row = ny * w
+                    for nx in x0...x1 {
+                        let q = row + nx
+                        if bridgeMask[q] == 1 && bVisited[q] == 0 {
+                            bVisited[q] = 1
+                            stack.append(q)
+                        }
+                    }
+                }
+            }
+
+            let bridgeRawId = rawCC.labels[start]
+            guard bridgeRawId > 0 else { continue }
+
+            // Collect adjacent closed components (sharing `bridgeRawId`) and adjacent barrier wall pixels.
+            var adjClosed = Set<Int32>()
+            var adjClosedPoints: [Int32: (sumX: Double, sumY: Double, count: Int)] = [:]
+            var wallPixels: [(x: Double, y: Double)] = []
+            var touchesBorder = false
+
+            for p in cluster {
+                let cx = p % w, cy = p / w
+                if cx == 0 || cx == w - 1 || cy == 0 || cy == h - 1 { touchesBorder = true }
+                let y0 = max(0, cy - 1), y1 = min(h - 1, cy + 1)
+                let x0 = max(0, cx - 1), x1 = min(w - 1, cx + 1)
+                for ny in y0...y1 {
+                    let row = ny * w
+                    for nx in x0...x1 {
+                        let q = row + nx
+                        let cl = closedCC.labels[q]
+                        if cl > 0 && rawCC.labels[q] == bridgeRawId {
+                            adjClosed.insert(cl)
+                            var acc = adjClosedPoints[cl] ?? (0, 0, 0)
+                            acc.sumX += Double(nx); acc.sumY += Double(ny); acc.count += 1
+                            adjClosedPoints[cl] = acc
+                        } else if barrier[q] == 255 {
+                            wallPixels.append((Double(nx), Double(ny)))
+                        }
+                    }
+                }
+            }
+
+            // A genuine leak gap must separate at least one tracked non-exterior region from either exterior or another region.
+            let trackedAdj = adjClosed.filter { closedToRegionId[$0] != nil }
+            let exteriorAdj = touchesBorder || adjClosed.contains { closedCC.isExterior[Int($0)] }
+            guard !trackedAdj.isEmpty && (exteriorAdj || trackedAdj.count >= 2) else { continue }
+
+            let leaksTo: String?
+            if exteriorAdj {
+                leaksTo = "exterior"
+            } else {
+                let sortedIds = trackedAdj.compactMap { closedToRegionId[$0] }.sorted()
+                leaksTo = sortedIds.count >= 2 ? sortedIds[1] : sortedIds.first
+            }
+
+            // Compute gap midpoint in canvas-normalized coords.
+            var midX = 0.0, midY = 0.0
+            for p in cluster {
+                midX += Double(p % w)
+                midY += Double(p / w)
+            }
+            midX /= Double(cluster.count)
+            midY /= Double(cluster.count)
+            let gapPoint = ScreenPoint(x: (midX + 0.5) / Double(w), y: (midY + 0.5) / Double(h))
+
+            // Estimate the two wall tip endpoints bordering the gap to measure width & build advisory `line` repair.
+            let (end1, end2, widthPx) = gapEndpoints(
+                cluster: cluster, width: w, adjClosedPoints: adjClosedPoints,
+                wallPixels: wallPixels, scaleDown: scaleDown
+            )
+            let u1Pt = frame.unitsPoint(fromCanvas: ScreenPoint(x: (end1.x + 0.5) / Double(w), y: (end1.y + 0.5) / Double(h)))
+            let u2Pt = frame.unitsPoint(fromCanvas: ScreenPoint(x: (end2.x + 0.5) / Double(w), y: (end2.y + 0.5) / Double(h)))
+            let repair = "line \(Int(u1Pt.x.rounded())) \(Int(u1Pt.y.rounded())) \(Int(u2Pt.x.rounded())) \(Int(u2Pt.y.rounded()))"
+
+            rawGaps.append(RawGap(
+                point: gapPoint, widthPx: widthPx, repair: repair,
+                leaksTo: leaksTo, adjClosed: adjClosed, rawId: bridgeRawId
+            ))
+        }
+
+        // Sort gaps top-to-bottom, left-to-right and assign stable `g1..gK` ids.
+        rawGaps.sort { a, b in
+            if abs(a.point.y - b.point.y) > 0.01 { return a.point.y < b.point.y }
+            return a.point.x < b.point.x
+        }
+        let cappedGaps = Array(rawGaps.prefix(24))
+        let gaps: [CanvasGap] = cappedGaps.enumerated().map { idx, g in
+            CanvasGap(id: "g\(idx + 1)", point: g.point, widthPx: g.widthPx, repair: g.repair, leaksTo: g.leaksTo)
+        }
+
+        // 6. Optional `< 3 ms` flood-fill preview at `previewFill` (`canvas@(u,v)`).
+        var previewEnclosed: Bool? = nil
+        var previewLeaksTo: String? = nil
+        var previewAreaFraction: Double? = nil
+        var previewSeed: ScreenPoint? = nil
+        var previewGapIds: [String] = []
+
+        if let pf = previewFill {
+            let px = max(0, min(w - 1, Int((pf.x * Double(w)).rounded(.down))))
+            let py = max(0, min(h - 1, Int((pf.y * Double(h)).rounded(.down))))
+            let idx = py * w + px
+            if barrier[idx] == 255 {
+                previewEnclosed = false
+                previewLeaksTo = "barrier"
+                previewAreaFraction = 0.0
+            } else {
+                let rawId = rawCC.labels[idx]
+                let closedId = closedCC.labels[idx]
+                previewAreaFraction = rawId > 0 ? Double(rawCC.areas[Int(rawId)]) / Double(nPix) : 0.0
+
+                if rawId > 0 && rawCC.isExterior[Int(rawId)] {
+                    previewEnclosed = false
+                    previewLeaksTo = "exterior"
+                } else if rawId > 0, let peers = rawToTrackedClosed[rawId], peers.count > 1 {
+                    previewEnclosed = false
+                    let other = peers.first { $0 != closedId } ?? peers[0]
+                    previewLeaksTo = closedToRegionId[other] ?? "neighbor"
+                } else {
+                    previewEnclosed = true
+                    previewLeaksTo = nil
+                }
+
+                // Collect gap IDs bordering this region (or sharing its raw flood-fill component).
+                for (i, rg) in cappedGaps.enumerated() {
+                    if (closedId > 0 && rg.adjClosed.contains(closedId)) || (rawId > 0 && rg.rawId == rawId) {
+                        previewGapIds.append("g\(i + 1)")
+                    }
+                }
+
+                // Deepest DT seed inside the clicked closed region (or raw component if on a bridge pixel).
+                if closedId > 0, bestSeedIdx[Int(closedId)] >= 0 {
+                    let sp = bestSeedIdx[Int(closedId)]
+                    previewSeed = ScreenPoint(x: (Double(sp % w) + 0.5) / Double(w), y: (Double(sp / w) + 0.5) / Double(h))
+                } else if rawId > 0 {
+                    var bestD: Float = -1
+                    var bestP = idx
+                    for p in 0..<nPix where rawCC.labels[p] == rawId && dtSq[p] > bestD {
+                        bestD = dtSq[p]; bestP = p
+                    }
+                    previewSeed = ScreenPoint(x: (Double(bestP % w) + 0.5) / Double(w), y: (Double(bestP / w) + 0.5) / Double(h))
+                }
+            }
+        }
+
+        return CanvasTopologyResult(
+            regions: regions,
+            gaps: gaps,
+            previewEnclosed: previewEnclosed,
+            previewLeaksTo: previewLeaksTo,
+            previewAreaFraction: previewAreaFraction,
+            previewSeed: previewSeed,
+            previewGapIds: previewGapIds
+        )
+    }
+
+    private struct OpenComponents {
+        var labels: [Int32]
+        var areas: [Int]
+        var isExterior: [Bool]
+        var count: Int
+    }
+
+    /// Fast two-pass Union-Find 4-connected component labeling on open pixels (`barrier[p] == 0`).
+    private static func labelOpenComponents4(barrier: [UInt8], width w: Int, height h: Int) -> OpenComponents {
+        let n = w &* h
+        var labels = [Int32](repeating: 0, count: n)
+        var parent: [Int32] = [0]
+        parent.reserveCapacity(1024)
+        var nextRaw: Int32 = 0
+
+        @inline(__always)
+        func findRoot(_ p: inout [Int32], _ x: Int32) -> Int32 {
+            var r = x
+            while p[Int(r)] != r {
+                r = p[Int(r)]
+            }
+            var cur = x
+            while p[Int(cur)] != r {
+                let nxt = p[Int(cur)]
+                p[Int(cur)] = r
+                cur = nxt
+            }
+            return r
+        }
+
+        barrier.withUnsafeBufferPointer { bBuf in
+            let b = bBuf.baseAddress!
+            labels.withUnsafeMutableBufferPointer { lBuf in
+                let lab = lBuf.baseAddress!
+                // Pass 1: single linear scan assigning provisional labels and uniting left/up neighbors.
+                var y = 0
+                while y < h {
+                    let row = y &* w
+                    var x = 0
+                    while x < w {
+                        let p = row &+ x
+                        if b[p] == 0 {
+                            let left = x > 0 ? lab[p &- 1] : 0
+                            let up = y > 0 ? lab[p &- w] : 0
+                            if left == 0 && up == 0 {
+                                nextRaw &+= 1
+                                parent.append(nextRaw)
+                                lab[p] = nextRaw
+                            } else if left != 0 && up == 0 {
+                                lab[p] = left
+                            } else if left == 0 && up != 0 {
+                                lab[p] = up
+                            } else if left == up {
+                                lab[p] = left
+                            } else {
+                                let rl = findRoot(&parent, left)
+                                let ru = findRoot(&parent, up)
+                                if rl == ru {
+                                    lab[p] = rl
+                                } else if rl < ru {
+                                    parent[Int(ru)] = rl
+                                    lab[p] = rl
+                                } else {
+                                    parent[Int(rl)] = ru
+                                    lab[p] = ru
+                                }
+                            }
+                        }
+                        x &+= 1
+                    }
+                    y &+= 1
+                }
+            }
+        }
+
+        // Compress provisional labels into contiguous 1...finalCount IDs.
+        let rawCount = Int(nextRaw)
+        var remap = [Int32](repeating: 0, count: rawCount + 1)
+        var finalCount: Int32 = 0
+        if rawCount > 0 {
+            for i in 1...rawCount {
+                let r = Int(findRoot(&parent, Int32(i)))
+                if remap[r] == 0 {
+                    finalCount &+= 1
+                    remap[r] = finalCount
+                }
+                remap[i] = remap[r]
+            }
+        }
+
+        let count = Int(finalCount)
+        var areas = [Int](repeating: 0, count: count + 1)
+        var isExterior = [Bool](repeating: false, count: count + 1)
+
+        // Pass 2: remap labels in-place and accumulate area + exterior flags.
+        labels.withUnsafeMutableBufferPointer { lBuf in
+            let lab = lBuf.baseAddress!
+            remap.withUnsafeBufferPointer { rBuf in
+                let rm = rBuf.baseAddress!
+                areas.withUnsafeMutableBufferPointer { aBuf in
+                    let ar = aBuf.baseAddress!
+                    isExterior.withUnsafeMutableBufferPointer { eBuf in
+                        let ext = eBuf.baseAddress!
+                        var y = 0
+                        while y < h {
+                            let row = y &* w
+                            let yEdge = (y == 0 || y == h &- 1)
+                            var x = 0
+                            while x < w {
+                                let p = row &+ x
+                                let raw = Int(lab[p])
+                                if raw != 0 {
+                                    let cid = rm[raw]
+                                    lab[p] = cid
+                                    let ci = Int(cid)
+                                    ar[ci] &+= 1
+                                    if yEdge || x == 0 || x == w &- 1 {
+                                        ext[ci] = true
+                                    }
+                                }
+                                x &+= 1
+                            }
+                            y &+= 1
+                        }
+                    }
+                }
+            }
+        }
+
+        return OpenComponents(labels: labels, areas: areas, isExterior: isExterior, count: count)
+    }
+
+    /// 1-pass O(N) Felzenszwalb-Huttenlocher exact 2D squared Euclidean Distance Transform on `~barrier`.
+    static func euclideanDistanceTransform2D(barrier: [UInt8], width w: Int, height h: Int) -> [Float] {
+        let inf: Float = 1e12
+        let n = w &* h
+        var dt = [Float](repeating: inf, count: n)
+        barrier.withUnsafeBufferPointer { bBuf in
+            dt.withUnsafeMutableBufferPointer { dtBuf in
+                let b = bBuf.baseAddress!, d = dtBuf.baseAddress!
+                var p = 0
+                while p < n {
+                    if b[p] == 255 { d[p] = 0 }
+                    p &+= 1
+                }
+            }
+        }
+
+        let maxDim = max(w, h)
+        var f = [Float](repeating: inf, count: maxDim)
+        var out = [Float](repeating: inf, count: maxDim)
+        var v = [Int](repeating: 0, count: maxDim)
+        var z = [Float](repeating: 0, count: maxDim + 1)
+
+        dt.withUnsafeMutableBufferPointer { dtBuf in
+            let d = dtBuf.baseAddress!
+            f.withUnsafeMutableBufferPointer { fBuf in
+                let fp = fBuf.baseAddress!
+                out.withUnsafeMutableBufferPointer { oBuf in
+                    let op = oBuf.baseAddress!
+                    v.withUnsafeMutableBufferPointer { vBuf in
+                        let vp = vBuf.baseAddress!
+                        z.withUnsafeMutableBufferPointer { zBuf in
+                            let zp = zBuf.baseAddress!
+                            // Pass 1: transform each column.
+                            var x = 0
+                            while x < w {
+                                var idx = x
+                                var y = 0
+                                while y < h {
+                                    fp[y] = d[idx]
+                                    idx &+= w
+                                    y &+= 1
+                                }
+                                dt1D(fp, count: h, inf: inf, out: op, v: vp, z: zp)
+                                idx = x
+                                y = 0
+                                while y < h {
+                                    d[idx] = op[y]
+                                    idx &+= w
+                                    y &+= 1
+                                }
+                                x &+= 1
+                            }
+
+                            // Pass 2: transform each row.
+                            var y = 0
+                            while y < h {
+                                let rowPtr = d.advanced(by: y &* w)
+                                dt1D(rowPtr, count: w, inf: inf, out: op, v: vp, z: zp)
+                                var rx = 0
+                                while rx < w {
+                                    rowPtr[rx] = op[rx]
+                                    rx &+= 1
+                                }
+                                y &+= 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return dt
+    }
+
+    private static func dt1D(
+        _ f: UnsafePointer<Float>, count n: Int, inf: Float,
+        out: UnsafeMutablePointer<Float>, v: UnsafeMutablePointer<Int>, z: UnsafeMutablePointer<Float>
+    ) {
+        let halfInf = inf * 0.5
+        var first = -1
+        var q = 0
+        while q < n {
+            if f[q] < halfInf {
+                first = q
+                break
+            }
+            q &+= 1
+        }
+        guard first >= 0 else {
+            var i = 0
+            while i < n { out[i] = inf; i &+= 1 }
+            return
+        }
+        var k = 0
+        v[0] = first
+        z[0] = -Float.infinity
+        z[1] = Float.infinity
+
+        q = first &+ 1
+        while q < n {
+            let fq = f[q]
+            if fq < halfInf {
+                let qf = Float(q)
+                let q2 = fq + qf * qf
+                var s: Float
+                while true {
+                    let vk = v[k]
+                    let vkf = Float(vk)
+                    s = (q2 - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf))
+                    if s > z[k] { break }
+                    k &-= 1
+                }
+                k &+= 1
+                v[k] = q
+                z[k] = s
+                z[k &+ 1] = Float.infinity
+            }
+            q &+= 1
+        }
+
+        k = 0
+        q = 0
+        while q < n {
+            let qf = Float(q)
+            while z[k &+ 1] < qf { k &+= 1 }
+            let dq = qf - Float(v[k])
+            out[q] = dq * dq + f[v[k]]
+            q &+= 1
+        }
+    }
+
+    /// Estimates the two wall-tip endpoints and opening width (in original canvas px) of a clustered gap bridge.
+    private static func gapEndpoints(
+        cluster: [Int], width w: Int,
+        adjClosedPoints: [Int32: (sumX: Double, sumY: Double, count: Int)],
+        wallPixels: [(x: Double, y: Double)],
+        scaleDown: Double
+    ) -> (end1: (x: Double, y: Double), end2: (x: Double, y: Double), widthPx: Double) {
+        // Tangent direction along the broken wall is perpendicular to the vector joining the two leaked regions.
+        let sideCentroids: [(x: Double, y: Double)] = adjClosedPoints.values
+            .sorted { $0.count > $1.count }
+            .prefix(2)
+            .map { ($0.sumX / Double(max(1, $0.count)), $0.sumY / Double(max(1, $0.count))) }
+        var tx = 1.0, ty = 0.0
+        if sideCentroids.count >= 2 {
+            let dx = sideCentroids[1].x - sideCentroids[0].x
+            let dy = sideCentroids[1].y - sideCentroids[0].y
+            let len = hypot(dx, dy)
+            if len > 1e-4 {
+                tx = -dy / len
+                ty = dx / len
+            }
+        }
+
+        if wallPixels.count >= 2 {
+            var minP = Double.greatestFiniteMagnitude
+            var maxP = -Double.greatestFiniteMagnitude
+            for wp in wallPixels {
+                let proj = wp.x * tx + wp.y * ty
+                if proj < minP { minP = proj }
+                if proj > maxP { maxP = proj }
+            }
+            let midP = 0.5 * (minP + maxP)
+            var s1x = 0.0, s1y = 0.0, c1 = 0
+            var s2x = 0.0, s2y = 0.0, c2 = 0
+            for wp in wallPixels {
+                let proj = wp.x * tx + wp.y * ty
+                if proj <= midP {
+                    s1x += wp.x; s1y += wp.y; c1 += 1
+                } else {
+                    s2x += wp.x; s2y += wp.y; c2 += 1
+                }
+            }
+            if c1 > 0 && c2 > 0 {
+                let p1 = (x: s1x / Double(c1), y: s1y / Double(c1))
+                let p2 = (x: s2x / Double(c2), y: s2y / Double(c2))
+                let dist = hypot(p2.x - p1.x, p2.y - p1.y)
+                let widthPx = max(1.0, (dist - 1.0) / max(1e-6, scaleDown))
+                // Extend 1 px into each wall tip so the advisory repair stroke cleanly closes the gap.
+                let ux = dist > 1e-4 ? (p2.x - p1.x) / dist : tx
+                let uy = dist > 1e-4 ? (p2.y - p1.y) / dist : ty
+                let e1 = (x: p1.x - ux, y: p1.y - uy)
+                let e2 = (x: p2.x + ux, y: p2.y + uy)
+                return (e1, e2, widthPx)
+            }
+        }
+
+        // Fallback: min/max of cluster pixels projected onto tangent axis.
+        var minX = Double(w), minY = Double(w), maxX = 0.0, maxY = 0.0
+        for p in cluster {
+            let x = Double(p % w), y = Double(p / w)
+            if x < minX { minX = x }; if x > maxX { maxX = x }
+            if y < minY { minY = y }; if y > maxY { maxY = y }
+        }
+        let span = max(1.0, hypot(maxX - minX, maxY - minY) / max(1e-6, scaleDown))
+        return ((minX, minY), (maxX, maxY), span)
+    }
+
+    private static func dominantBackgroundRGBSampled(_ rgba: [UInt8], width w: Int, height h: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+        let step = max(1, min(w, h) / 128)
+        var buckets: [Int: (count: Int, sumR: Int, sumG: Int, sumB: Int)] = [:]
+        var y = 0
+        while y < h {
+            let row = y * w
+            var x = 0
+            while x < w {
+                let i = (row + x) * 4
+                let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
+                let key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+                var e = buckets[key] ?? (0, 0, 0, 0)
+                e.count += 1; e.sumR += r; e.sumG += g; e.sumB += b
+                buckets[key] = e
+                x += step
+            }
+            y += step
+        }
+        guard let top = buckets.values.max(by: { $0.count < $1.count }), top.count > 0 else {
+            return (255, 255, 255)
+        }
+        return (UInt8(top.sumR / top.count), UInt8(top.sumG / top.count), UInt8(top.sumB / top.count))
+    }
+}

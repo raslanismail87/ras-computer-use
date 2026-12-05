@@ -61,8 +61,13 @@ import Testing
             #expect(Self.presses(d) == 1 && Self.clicks(d).isEmpty, "\(action): \(d.performed)")
         }
         let button = el("e1", "AXButton", "OK")
-        let d = await Self.run(.press, on: button, toolkit: "qt")
-        #expect(Self.presses(d) == 1, "a Qt push button's press is a click: \(d.performed)")
+        let d = await Self.run(.press, on: button, toolkit: "appkit")
+        #expect(Self.presses(d) == 1 && Self.clicks(d).isEmpty, "an AppKit push button keeps its accessibility press: \(d.performed)")
+        let offscreenQtButton = el("e1", "AXButton", "OK", frame: ScreenRect(x: 2000, y: 2000, width: 80, height: 24))
+        let dQtOffscreen = await Self.run(.press, on: offscreenQtButton, toolkit: "qt")
+        #expect(Self.presses(dQtOffscreen) == 1 && Self.clicks(dQtOffscreen).isEmpty, "an out-of-view Qt push button keeps its accessibility press: \(dQtOffscreen.performed)")
+        let dQtVisible = await Self.run(.press, on: button, toolkit: "qt")
+        #expect(Self.presses(dQtVisible) == 0 && Self.clicks(dQtVisible).count == 1, "a visible Qt push button is clicked so modal dialogs do not block AXPress: \(dQtVisible.performed)")
     }
 
     @Test func withRealInputAClickIsAClick() async {

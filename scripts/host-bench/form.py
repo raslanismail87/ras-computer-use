@@ -96,6 +96,60 @@ THANKS = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Or
 <body><h1>Thank you, your order was received.</h1></body></html>"""
 
 
+def grid_page(task):
+    rows_html = []
+    for r in range(1, 6):
+        rows_html.append(
+            f"<tr><td><input id='r{r}c1' name='r{r}c1' aria-label='Row {r} Item' type='text'></td>"
+            f"<td><input id='r{r}c2' name='r{r}c2' aria-label='Row {r} Qty' type='number'></td>"
+            f"<td><input id='r{r}c3' name='r{r}c3' aria-label='Row {r} Unit' type='text'></td></tr>"
+        )
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Inventory Form &amp; Table</title>
+<style>body{{font:13px -apple-system,sans-serif;max-width:680px;margin:10px auto}}label{{display:block;margin:4px 0 1px}}
+input[type=text],input[type=email],input[type=number],input[type=date],select,textarea{{width:100%;padding:3px;font:inherit;box-sizing:border-box}}
+fieldset{{margin:4px 0;padding:4px 8px}}table{{width:100%;border-collapse:collapse;margin:6px 0}}th,td{{border:1px solid #bbb;padding:2px}}
+button{{margin-top:8px;padding:6px 18px;font:inherit}}</style></head>
+<body><h1>Inventory Form &amp; Table</h1>
+<form method="post" action="/form/{html.escape(task)}">
+<label for="name">Full name</label><input id="name" name="name" aria-label="Full name" type="text" required>
+<label for="email">Email</label><input id="email" name="email" aria-label="Email" type="email" required>
+<label for="country">Country</label>
+<select id="country" name="country" aria-label="Country"><option value="">Choose</option><option value="DE">Germany</option>
+<option value="FR">France</option><option value="JP">Japan</option><option value="US">United States</option></select>
+<fieldset><legend>Priority</legend>
+<label><input type="radio" name="priority" value="standard" aria-label="Standard"> Standard</label>
+<label><input type="radio" name="priority" value="express" aria-label="Express"> Express</label></fieldset>
+<label for="date">Ship date</label><input id="date" name="date" aria-label="Ship date" type="text" placeholder="YYYY-MM-DD" pattern="\\d{{4}}-\\d{{2}}-\\d{{2}}">
+<label><input type="checkbox" name="updates" value="yes" aria-label="Email updates"> Email updates</label>
+<label><input type="checkbox" name="fragile" value="yes" aria-label="Fragile handling"> Fragile handling</label>
+<label for="notes">Notes</label><textarea id="notes" name="notes" aria-label="Notes" rows="2"></textarea>
+<h2>Line Items (5 rows x 3 cols)</h2>
+<table><thead><tr><th>Item</th><th>Qty</th><th>Unit</th></tr></thead><tbody>
+{''.join(rows_html)}
+</tbody></table>
+<button type="submit">Submit inventory</button>
+</form></body></html>"""
+
+
+def transfer_page(task):
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Cross-App Order Entry</title>
+<style>body{{font:15px -apple-system,sans-serif;max-width:520px;margin:28px auto}}label{{display:block;margin:10px 0 3px}}
+input{{width:100%;padding:6px;font:inherit;box-sizing:border-box}}button{{margin-top:14px;padding:8px 20px;font:inherit}}</style></head>
+<body><h1>Cross-App Order Entry</h1>
+<form method="post" action="/form/{html.escape(task)}">
+<label for="customer">Customer</label><input id="customer" name="customer" aria-label="Customer" type="text" required>
+<label for="code">Order code</label><input id="code" name="code" aria-label="Order code" type="text" required>
+<label for="region">Region</label><input id="region" name="region" aria-label="Region" type="text" required>
+<label for="item1">Item 1 amount</label><input id="item1" name="item1" aria-label="Item 1 amount" type="number" required>
+<label for="item2">Item 2 amount</label><input id="item2" name="item2" aria-label="Item 2 amount" type="number" required>
+<label for="item3">Item 3 amount</label><input id="item3" name="item3" aria-label="Item 3 amount" type="number" required>
+<label for="total">Total</label><input id="total" name="total" aria-label="Total" type="number" required>
+<button type="submit">Submit transfer</button>
+</form></body></html>"""
+
+
 def serve(run, port):
     """Starts the form server on a daemon thread and returns it."""
     forms = {t.id: t.page for t in run.tasks if "form" in t.needs}
@@ -122,8 +176,16 @@ def serve(run, port):
             if task is None:
                 self._send(404, "not found")
                 return
-            page = ADVANCED.replace("OPTIONS", options) if forms[task] == "advanced" else PAGE
-            self._send(200, page.replace("TASK", html.escape(task)))
+            kind = forms[task]
+            if kind == "advanced":
+                body = ADVANCED.replace("OPTIONS", options).replace("TASK", html.escape(task))
+            elif kind == "grid":
+                body = grid_page(task)
+            elif kind == "transfer":
+                body = transfer_page(task)
+            else:
+                body = PAGE.replace("TASK", html.escape(task))
+            self._send(200, body)
 
         def do_POST(self):
             task = self._task()

@@ -1,10 +1,11 @@
 import CoreGraphics
 import Foundation
 import RCUCore
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 /// Detects whether a background action had any effect on the target app: an accessibility notification or a change in
 /// the app's own window pixels (captured off-screen, so it works while the app is covered).
+/// Races AX events directly against `WindowStreamPool` continuations (zero 20 ms polling delay).
 final class EffectProbe: @unchecked Sendable {
     private static let meaningful: Set<UIEventKind> = [.valueChanged, .titleChanged, .windowCreated, .windowDestroyed, .sheetCreated,
                                                        .elementDestroyed, .menuOpened, .layoutChanged, .selectionChanged]
@@ -14,6 +15,7 @@ final class EffectProbe: @unchecked Sendable {
     private let region: ScreenRect?
     private let lock = NSLock()
     private var events = 0
+    private var eventWaiter: CheckedContinuation<Bool, Never>?
     private var listener: Task<Void, Never>?
     private var baseline: [Float] = []
     /// The window's running view and what it showed before the input, when the window can be watched that way.
@@ -28,7 +30,8 @@ final class EffectProbe: @unchecked Sendable {
 
     /// Activating a window repaints its title bar and focus rings, so pixel evidence comes from `region` (or the window
     /// below its title bar), never from the chrome.
-    static func start(pid: pid_t, window: CGWindowID?, around points: [ScreenPoint] = []) async -> EffectProbe {
+    static func start(pid: pid_t, window: CGWindowID?, around points: [ScreenPoint] = [],
+                      knownBounds: CGRect? = nil) async -> EffectProbe {
         var region: ScreenRect?
         if !points.isEmpty {
             let xs = points.map(\.x), ys = points.map(\.y)
@@ -38,10 +41,15 @@ final class EffectProbe: @unchecked Sendable {
         let stream = AXEventCenter.shared.stream(pid: pid)
         probe.listener = Task {
             for await e in stream where Self.meaningful.contains(e.kind) {
-                probe.lock.withLock { probe.events += 1 }
+                let waiter = probe.lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+                    probe.events += 1
+                    defer { probe.eventWaiter = nil }
+                    return probe.eventWaiter
+                }
+                waiter?.resume(returning: true)
             }
         }
-        if let window, let pulse = await WindowPulses.shared.pulse(pid: pid, window: window) {
+        if let window, let pulse = await WindowStreamPool.shared.pulse(pid: pid, window: window, knownBounds: knownBounds) {
             probe.pulse = pulse
             probe.mark = pulse.mark()
         } else {
@@ -50,22 +58,47 @@ final class EffectProbe: @unchecked Sendable {
         return probe
     }
 
-    func observed(withinMs timeout: Int) async -> Bool {
-        defer { listener?.cancel() }
-        let deadline = Date().addingTimeInterval(Double(timeout) / 1000)
+    /// Tighter silent-wait ceiling when both a warm 120 Hz `WindowPulse` and an active `AXEventCenter` observer
+    /// are attached (frames arrive every ~8–16 ms, AX events in <15 ms). Unmonitored targets keep the 350 ms fallback.
+    static let warmNoEffectMs = 140
+    static let coldNoEffectMs = 350
+
+    /// Whether this probe is backed by a warm `WindowPulse` stream (and can be reset in O(1) across quiet checks).
+    var hasPulse: Bool { pulse != nil }
+
+    /// Whether both a warm `WindowPulse` stream and a live `AXEventCenter` observer are active for this target.
+    var isMonitored: Bool { hasPulse && AXEventCenter.shared.isObserved(pid: pid) }
+
+    /// Recommended silent-wait ceiling for this probe (`140 ms` when warm+observed, `350 ms` otherwise).
+    var noEffectTimeoutMs: Int { isMonitored ? Self.warmNoEffectMs : Self.coldNoEffectMs }
+
+    /// Resets the baseline on the same already-attached AX stream + warm `WindowPulse` (avoiding reallocating probes).
+    func resetBaseline() {
+        lock.withLock { events = 0 }
+        if let pulse { mark = pulse.mark() }
+    }
+
+    func observed(withinMs timeout: Int, keepAlive: Bool = false) async -> Bool {
+        defer { if !keepAlive { cancel() } }
+        if lock.withLock({ events > 0 }) { return true }
         if let pulse, let mark {
-            // The next changed frame answers; notifications are looked at between short waits for it.
-            while true {
-                if lock.withLock({ events > 0 }) { return true }
-                let left = Int(deadline.timeIntervalSinceNow * 1000)
-                if left <= 0 { return false }
-                if await pulse.changed(since: mark, in: region, withinMs: min(left, 20)) { return true }
+            let region = self.region
+            return await withTaskGroup(of: Bool.self) { group in
+                group.addTask { await self.waitForAXEvent(withinMs: timeout) }
+                group.addTask { await pulse.changed(since: mark, in: region, withinMs: timeout) }
+                for await hit in group {
+                    if hit {
+                        group.cancelAll()
+                        return true
+                    }
+                }
+                return false
             }
         }
+        let deadline = Date().addingTimeInterval(Double(timeout) / 1000)
         while Date() < deadline {
             if lock.withLock({ events > 0 }) { return true }
-            try? await Task.sleep(nanoseconds: 60_000_000)
-            if lock.withLock({ events > 0 }) { return true }
+            if await waitForAXEvent(withinMs: min(60, max(1, Int(deadline.timeIntervalSinceNow * 1000)))) { return true }
             if let now = try? await Self.thumbnail(pid: pid, window: window, region: region) {
                 if Self.debug {
                     let d = zip(baseline, now).map { abs($0 - $1) }.max() ?? -1
@@ -77,7 +110,52 @@ final class EffectProbe: @unchecked Sendable {
         return lock.withLock { events > 0 }
     }
 
-    func cancel() { listener?.cancel() }
+    private func waitForAXEvent(withinMs timeout: Int) async -> Bool {
+        let latch = ProbeCancelLatch()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+                let immediate: Bool? = lock.withLock {
+                    if events > 0 { return true }
+                    if Task.isCancelled || latch.isCancelled { return false }
+                    guard latch.arm() else { return false }
+                    eventWaiter = c
+                    return nil
+                }
+                if let immediate {
+                    c.resume(returning: immediate)
+                    return
+                }
+                let timer = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    let w = self.lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+                        defer { self.eventWaiter = nil }
+                        return self.eventWaiter
+                    }
+                    w?.resume(returning: false)
+                }
+                latch.setTimer(timer)
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(max(1, timeout)), execute: timer)
+            }
+        } onCancel: { [weak self] in
+            latch.cancel()
+            guard let self else { return }
+            let w = self.lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+                defer { self.eventWaiter = nil }
+                return self.eventWaiter
+            }
+            w?.resume(returning: false)
+        }
+    }
+
+    func cancel() {
+        listener?.cancel()
+        listener = nil
+        let w = lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+            defer { eventWaiter = nil }
+            return eventWaiter
+        }
+        w?.resume(returning: false)
+    }
 
     private static let debug = ProcessInfo.processInfo.environment["RCU_DEBUG_PROBE"] == "1"
 
@@ -111,5 +189,36 @@ final class EffectProbe: @unchecked Sendable {
             }
         }
         return zip(sums, counts).map { $1 > 0 ? $0 / $1 : 0 }
+    }
+}
+
+private final class ProbeCancelLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed = false
+    private var cancelled = false
+    private var timer: DispatchWorkItem?
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func arm() -> Bool {
+        lock.withLock {
+            if cancelled { return false }
+            armed = true
+            return true
+        }
+    }
+    func setTimer(_ t: DispatchWorkItem) {
+        let shouldCancel: Bool = lock.withLock {
+            if cancelled { return true }
+            timer = t
+            return false
+        }
+        if shouldCancel { t.cancel() }
+    }
+    func cancel() {
+        let t: DispatchWorkItem? = lock.withLock {
+            cancelled = true
+            defer { timer = nil }
+            return timer
+        }
+        t?.cancel()
     }
 }

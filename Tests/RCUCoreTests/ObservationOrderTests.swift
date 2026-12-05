@@ -14,10 +14,10 @@ import Testing
         let lines = ObservationRenderer(includeFrames: false).render(b.snapshot()).split(separator: "\n").map(String.init)
         #expect(Array(lines.dropFirst(2)) == [
             "  e1 AXToolbar \"Tools\"",
-            "    e5 AXButton \"Brush\" [press]",
-            "    e6 AXButton \"Eraser\" [press]",
+            "    e5 AXButton \"Brush\"",
+            "    e6 AXButton \"Eraser\"",
             "  e2 AXGroup \"Layers\"",
-            "    e4 AXButton \"Hide\" [press]",
+            "    e4 AXButton \"Hide\"",
         ], "refs stay numbered level by level; a container without a line of its own adds no indent")
     }
 
@@ -52,12 +52,11 @@ import Testing
         for r in 0..<10 { #expect(text.contains("row \(r + 1): "), "row \(r + 1) of the table is shown") }
         #expect(text.contains("r9c3"))
         #expect(text.contains("[focused]"))
-        #expect(text.contains("omitted"))
+        #expect(text.contains("omitted") || text.contains("more AXCheckBox"))
         #expect(text.count < 500 * 4 + 200)
-        // What is left of the budget goes to the controls nearest the focus: the toolbar above the table before the
-        // far end of the inspector.
+        // What is left of the budget goes to the controls nearest the focus, and long repeated inspector runs fold.
         #expect(text.contains("\"Tool 0\""))
-        #expect(!text.contains("\"Format option 149\""))
+        #expect(!text.contains("\"Format option 75\""))
     }
 
     @Test func controlsNearTheFocusComeBeforeThoseFarAway() {
@@ -79,7 +78,7 @@ import Testing
         for i in 0..<400 { b.add("AXLink", "Link number \(i)", parent: page, frame: ScreenRect(x: 20, y: 100 + Double(i) * 20, width: 300, height: 18), actions: ["AXPress"]) }
         let text = ObservationRenderer(tokenBudget: 400).render(b.snapshot())
         #expect(text.contains("\(address) AXTextField \"Address\""), "the page does not take the whole budget")
-        #expect(text.contains("\"Link number 0\"") && !text.contains("\"Link number 399\""))
+        #expect(text.contains("\"Link number 0\"") && !text.contains("\"Link number 200\""))
         #expect(text.count < 400 * 4 + 200)
     }
 
@@ -253,7 +252,7 @@ import Testing
         #expect(text.contains("AXPopUpButton \"Zoom\" [press,menu]"))
         #expect(text.contains("AXMenuButton \"Share\" [press,menu]"))
         #expect(text.contains("AXIncrementor \"Width\" value=\"10\" [inc,dec]"))
-        #expect(text.contains("AXMenuItem \"Red\" [press,pick,cancel]"))
+        #expect(text.contains("AXMenuItem \"Red\" [pick,cancel]"))
     }
 
     @Test func aControlScrolledOutOfItsWindowSaysSoWithoutOfferingToReveal() {
@@ -262,7 +261,7 @@ import Testing
         b.add("AXButton", "Sharing", parent: area, frame: ScreenRect(x: 10, y: 700, width: 100, height: 40), actions: ["AXPress"])
         b.add("AXButton", "About", parent: area, frame: ScreenRect(x: 10, y: 100, width: 100, height: 40), actions: ["AXPress"])
         let text = ObservationRenderer(includeFrames: false).render(b.snapshot())
-        #expect(text.contains("AXButton \"Sharing\" [out of view,press]"), "\(text)")
-        #expect(text.contains("AXButton \"About\" [press]"))
+        #expect(text.contains("AXButton \"Sharing\" [out of view]"), "\(text)")
+        #expect(text.contains("AXButton \"About\"") && !text.contains("AXButton \"About\" [out of view"))
     }
 }

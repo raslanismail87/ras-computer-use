@@ -8,12 +8,16 @@ public final class ModelPlanner: Planner, @unchecked Sendable {
     /// on the same live tasks it verified the most goals in the fewest planning rounds. Reasoning produced no more valid
     /// programs and took two to five times as long.
     public static let defaultModel = "anthropic/claude-haiku-5.5"
-    /// The planner model: `RCU_PLANNER_MODEL` when set (an OpenRouter model id, or a Mercury model with or without the
-    /// "inception/" prefix, which Inception's own API serves), else the default.
-    public static let model = resolveModel(ProcessInfo.processInfo.environment)
+    /// The planner model: `RCU_PLANNER_MODEL` when set (env or `config.toml`), else the default.
+    public static let model = resolveModel(ProcessInfo.processInfo.environment, home: NSHomeDirectory())
 
-    static func resolveModel(_ environment: [String: String]) -> String {
-        let chosen = environment["RCU_PLANNER_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    static func resolveModel(_ environment: [String: String], home: String? = nil) -> String {
+        let chosen: String
+        if let home {
+            chosen = Secrets.setting("RCU_PLANNER_MODEL", environment: environment, home: home) ?? ""
+        } else {
+            chosen = environment["RCU_PLANNER_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
         return chosen.isEmpty ? defaultModel : OpenRouterClient.routedModel(chosen, .openRouter)
     }
 
@@ -90,8 +94,8 @@ public final class ModelPlanner: Planner, @unchecked Sendable {
         switch routing {
         case .openRouter: return [.openRouter]
         case .inception: return [.inception]
-        // Until latencies say otherwise the direct API goes first: one hop fewer and no shared queue in front of it.
-        case .automatic: return client.hasInceptionFallback && OpenRouterClient.isMercury(model) ? [.inception, .openRouter] : [.openRouter]
+        // Until latencies say otherwise the direct API goes first (unless a local OpenAI endpoint is explicitly configured).
+        case .automatic: return !client.isLocalOpenAI && client.hasInceptionFallback && OpenRouterClient.isMercury(model) ? [.inception, .openRouter] : [.openRouter]
         }
     }
 

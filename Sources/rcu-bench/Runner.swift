@@ -37,7 +37,7 @@ struct TrialRecord: Codable {
 
 struct Run: AsyncParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Run tasks against rcu and score what the task window received.")
-    @Option(help: "Tasks, comma separated: trace, drag, chase.") var tasks = "trace,drag,chase"
+    @Option(help: "Tasks, comma separated: trace, drag, chase, scene, regions.") var tasks = "trace,drag,chase"
     @Option(help: "Levels, comma separated (default: every level of each task).") var levels: String?
     @Option(help: "Seeds, comma separated.") var seeds = "1"
     @Option(help: "oracle (act with the task's geometry) or do (the goal in words).") var mode: BenchMode = .oracle

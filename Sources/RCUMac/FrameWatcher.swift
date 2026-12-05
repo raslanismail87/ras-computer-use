@@ -1,11 +1,12 @@
-import CoreMedia
+@preconcurrency import CoreMedia
 import CoreVideo
 import Foundation
 import RCUCore
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
-/// Watches a screen region through an SCStream. ScreenCaptureKit only delivers frames when content changes,
-/// so a change is seen within about one display refresh, and "stable" means no new frame for the quiet period.
+/// Watches a screen region through an SCStream (used for display-wide regions or when a pooled window stream is
+/// unavailable). ScreenCaptureKit only delivers frames when content changes, so waiters wake directly from the
+/// sample callback via continuations without polling.
 final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "rcu.frame-watch", qos: .userInteractive)
@@ -15,11 +16,20 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
     private var changedSinceBaseline = false
     private var lastChange = DispatchTime.now()
     private var firstFrame: CheckedContinuation<Bool, Never>?
+    private var activeWait: ActiveWait?
     private var stopped = false
     /// Tiles per side: about one for every 32 points of the region, between 16 and 48. A small change in a large window
     /// (one digit in a field) moves the mean of a tile that size, as a coarser grid would not.
     private var grid = 16
     private static let threshold: Float = 1.5
+
+    private struct ActiveWait {
+        let signal: RegionSignal
+        let quietMs: Int
+        let done: CheckedContinuation<Bool, Never>
+        var deadlineWork: DispatchWorkItem
+        var quietWork: DispatchWorkItem?
+    }
 
     static func grid(for rect: ScreenRect) -> Int { max(16, min(48, Int((max(rect.width, rect.height) / 32).rounded(.up)))) }
 
@@ -90,35 +100,117 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
               let statusRaw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: statusRaw) == .complete,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let tiles = Self.tileMeans(pixelBuffer, grid: grid)
-        lock.lock()
-        defer { lock.unlock() }
-        if baseline == nil {
-            baseline = tiles
+        let (first, satisfied): (CheckedContinuation<Bool, Never>?, ActiveWait?) = lock.withLock {
+            if baseline == nil {
+                baseline = tiles
+                previous = tiles
+                lastChange = .now()
+                let f = firstFrame
+                firstFrame = nil
+                return (f, nil)
+            }
+            if let prev = previous, Self.differs(prev, tiles) {
+                lastChange = .now()
+                if var w = activeWait, w.signal == .stable {
+                    w.quietWork?.cancel()
+                    let qw = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        let pending = self.lock.withLock { () -> ActiveWait? in
+                            defer { self.activeWait = nil }
+                            return self.activeWait
+                        }
+                        if let pending {
+                            pending.deadlineWork.cancel()
+                            pending.done.resume(returning: true)
+                        }
+                    }
+                    w.quietWork = qw
+                    activeWait = w
+                    queue.asyncAfter(deadline: .now() + .milliseconds(max(1, w.quietMs)), execute: qw)
+                }
+            }
+            var ready: ActiveWait?
+            if let base = baseline, Self.differs(base, tiles) {
+                changedSinceBaseline = true
+                if let w = activeWait, w.signal == .changed {
+                    activeWait = nil
+                    ready = w
+                }
+            }
             previous = tiles
-            lastChange = .now()
-            firstFrame?.resume(returning: true)
-            firstFrame = nil
-            return
+            return (nil, ready)
         }
-        if let prev = previous, Self.differs(prev, tiles) { lastChange = .now() }
-        if let base = baseline, Self.differs(base, tiles) { changedSinceBaseline = true }
-        previous = tiles
+        first?.resume(returning: true)
+        if let satisfied {
+            satisfied.deadlineWork.cancel()
+            satisfied.quietWork?.cancel()
+            satisfied.done.resume(returning: true)
+        }
     }
 
     func wait(for signal: RegionSignal, quietMs: Int, timeoutMs: Int) async -> Bool {
-        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
-        while DispatchTime.now().uptimeNanoseconds < deadline {
-            let (changed, quietFor) = lock.withLock {
-                (changedSinceBaseline, (DispatchTime.now().uptimeNanoseconds - lastChange.uptimeNanoseconds) / 1_000_000)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let quietNs = UInt64(max(0, quietMs)) * 1_000_000
+        let cancelFlag = CancelLatch()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+                let immediate: Bool? = lock.withLock {
+                    if stopped || Task.isCancelled || cancelFlag.isCancelled { return false }
+                    switch signal {
+                    case .changed:
+                        if changedSinceBaseline { return true }
+                    case .stable:
+                        let quietFor = nowNs > lastChange.uptimeNanoseconds ? nowNs - lastChange.uptimeNanoseconds : 0
+                        if quietFor >= quietNs { return true }
+                    }
+                    guard cancelFlag.arm() else { return false }
+                    let deadlineWork = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        let pending = self.lock.withLock { () -> ActiveWait? in
+                            defer { self.activeWait = nil }
+                            return self.activeWait
+                        }
+                        if let pending {
+                            pending.quietWork?.cancel()
+                            pending.done.resume(returning: false)
+                        }
+                    }
+                    var quietWork: DispatchWorkItem?
+                    if signal == .stable {
+                        let quietFor = nowNs > lastChange.uptimeNanoseconds ? nowNs - lastChange.uptimeNanoseconds : 0
+                        let remMs = max(1, Int((quietNs > quietFor ? quietNs - quietFor : 0) / 1_000_000))
+                        let qw = DispatchWorkItem { [weak self] in
+                            guard let self else { return }
+                            let pending = self.lock.withLock { () -> ActiveWait? in
+                                defer { self.activeWait = nil }
+                                return self.activeWait
+                            }
+                            if let pending {
+                                pending.deadlineWork.cancel()
+                                pending.done.resume(returning: true)
+                            }
+                        }
+                        quietWork = qw
+                        queue.asyncAfter(deadline: .now() + .milliseconds(remMs), execute: qw)
+                    }
+                    activeWait = ActiveWait(signal: signal, quietMs: quietMs, done: c, deadlineWork: deadlineWork, quietWork: quietWork)
+                    queue.asyncAfter(deadline: .now() + .milliseconds(max(1, timeoutMs)), execute: deadlineWork)
+                    return nil
+                }
+                if let immediate { c.resume(returning: immediate) }
             }
-            switch signal {
-            case .changed: if changed { return true }
-            case .stable: if quietFor >= UInt64(quietMs) { return true }
+        } onCancel: { [weak self] in
+            guard let self, cancelFlag.cancel() else { return }
+            let pending = self.lock.withLock { () -> ActiveWait? in
+                defer { self.activeWait = nil }
+                return self.activeWait
             }
-            // A cancelled task ends the wait: its sleep would return at once and the loop would spin to the deadline.
-            do { try await Task.sleep(nanoseconds: 2_000_000) } catch { return false }
+            if let pending {
+                pending.deadlineWork.cancel()
+                pending.quietWork?.cancel()
+                pending.done.resume(returning: false)
+            }
         }
-        return false
     }
 
     /// Re-arms the watch so that the next `changed` wait is relative to the current pixels.
@@ -130,9 +222,16 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
     }
 
     func stop() async {
-        let (s, already) = lock.withLock { () -> (SCStream?, Bool) in
+        let (s, already, pending) = lock.withLock { () -> (SCStream?, Bool, ActiveWait?) in
+            let w = activeWait
+            activeWait = nil
             defer { stopped = true }
-            return (stream, stopped)
+            return (stream, stopped, w)
+        }
+        if let pending {
+            pending.deadlineWork.cancel()
+            pending.quietWork?.cancel()
+            pending.done.resume(returning: false)
         }
         if !already { try? await s?.stopCapture() }
     }
@@ -162,5 +261,25 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
             }
         }
         return zip(sums, counts).map { $1 > 0 ? $0 / $1 : 0 }
+    }
+}
+
+private final class CancelLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed = false
+    private var cancelled = false
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func arm() -> Bool {
+        lock.withLock {
+            if cancelled { return false }
+            armed = true
+            return true
+        }
+    }
+    func cancel() -> Bool {
+        lock.withLock {
+            cancelled = true
+            return armed
+        }
     }
 }

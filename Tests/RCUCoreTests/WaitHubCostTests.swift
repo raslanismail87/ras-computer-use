@@ -418,7 +418,14 @@ private final class StillWatch: RegionWatch, @unchecked Sendable {
         // The barrier: nothing arrives, so it costs its first-event bound once; after a reaction, only the quiet time.
         let silent = await hub.quiet(d.app, since: hub.events(d.app), firstEventMs: 80)
         #expect(silent >= 75 && silent < 300)
-        let reacted = await hub.quiet(d.app, since: mark, quietMs: 30)
+        // Already quiet for ~140 ms since `mark`'s reaction: credits prior silence and returns immediately.
+        let alreadyQuiet = await hub.quiet(d.app, since: mark, quietMs: 30)
+        #expect(alreadyQuiet < 25)
+        // Fresh reaction right before the barrier: still waits for the full quiet window.
+        let freshMark = hub.events(d.app)
+        d.emit(.valueChanged)
+        #expect(await hub.reaction(d.app, since: freshMark, timeoutMs: 500))
+        let reacted = await hub.quiet(d.app, since: freshMark, quietMs: 30)
         #expect(reacted >= 25 && reacted < 200)
     }
 }

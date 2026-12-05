@@ -27,11 +27,16 @@ public enum BenchKind: String, Codable, Sendable, CaseIterable {
     case drag
     /// Click a target that keeps moving.
     case chase
+    /// Draw a multi-shape original geometric scene on the canvas.
+    case scene
+    /// Click inside seeded geometric regions (including concave shapes) shown only in pixels.
+    case regions
 
     public var levels: ClosedRange<Int> {
         switch self {
         case .trace, .drag: return 1...3
         case .chase: return 1...4
+        case .scene, .regions: return 1...2
         }
     }
 }
@@ -47,6 +52,30 @@ public struct BenchTask: Codable, Sendable, Hashable {
     public var trace: Trace?
     public var drag: Drag?
     public var chase: Chase?
+    public var scene: Scene?
+    public var regions: Regions?
+
+    public struct Scene: Codable, Sendable, Hashable {
+        public struct Shape: Codable, Sendable, Hashable {
+            public var name: String
+            /// SVG path data in canvas points.
+            public var path: String
+        }
+        public var shapes: [Shape]
+        public var tolerance: Double
+    }
+
+    public struct Regions: Codable, Sendable, Hashable {
+        public struct Target: Codable, Sendable, Hashable {
+            public var id: String
+            public var label: String
+            /// Closed polygon vertices in canvas points.
+            public var polygon: [ScreenPoint]
+            /// Guaranteed interior seed point (safe for concave shapes).
+            public var seedPoint: ScreenPoint
+        }
+        public var targets: [Target]
+    }
 
     public struct Trace: Codable, Sendable, Hashable {
         /// SVG path data in canvas points.
@@ -109,6 +138,8 @@ public struct BenchTask: Codable, Sendable, Hashable {
         case .trace: trace = Trace(path: Self.outline(level: level, rng: &rng), tolerance: 3)
         case .drag: drag = Self.dragTask(level: level, rng: &rng)
         case .chase: chase = Self.chaseTask(level: level, rng: &rng)
+        case .scene: scene = Self.sceneTask(level: level, rng: &rng)
+        case .regions: regions = Self.regionsTask(level: level, rng: &rng)
         }
     }
 
@@ -118,6 +149,8 @@ public struct BenchTask: Codable, Sendable, Hashable {
         case .trace: return "Trace the grey outline on the canvas."
         case .drag: return "Drag the blue square into the centre of the red ring."
         case .chase: return "Click the moving orange dot \(chase?.hitsWanted ?? 5) times."
+        case .scene: return "Trace all \(scene?.shapes.count ?? 4) grey geometric shapes on the canvas."
+        case .regions: return "Click inside each of the \(regions?.targets.count ?? 3) red regions on the canvas."
         }
     }
 
@@ -183,5 +216,99 @@ public struct BenchTask: Codable, Sendable, Hashable {
         // Away from the axes, so the dot never runs along an edge.
         let angle = rng.range(0.2, .pi / 2 - 0.2) + Double(Int(rng.range(0, 4))) * .pi / 2
         return Chase(start: start, velocity: ScreenPoint(x: speed * cos(angle), y: speed * sin(angle)), radius: radius, hitsWanted: 5)
+    }
+
+    /// Level 1: square left, circle centre, triangle right, horizontal baseline underneath.
+    /// Level 2: diamond, circle, pentagon, plus two connecting segments.
+    static func sceneTask(level: Int, rng: inout SeededRandom) -> Scene {
+        func rectPath(cx: Double, cy: Double, half: Double) -> String {
+            "M \(f(cx - half)) \(f(cy - half)) L \(f(cx + half)) \(f(cy - half)) L \(f(cx + half)) \(f(cy + half)) L \(f(cx - half)) \(f(cy + half)) Z"
+        }
+        func circlePath(cx: Double, cy: Double, r: Double) -> String {
+            "M \(f(cx - r)) \(f(cy)) A \(f(r)) \(f(r)) 0 1 0 \(f(cx + r)) \(f(cy)) A \(f(r)) \(f(r)) 0 1 0 \(f(cx - r)) \(f(cy)) Z"
+        }
+        func polyPath(cx: Double, cy: Double, r: Double, sides: Int, startAngle: Double) -> String {
+            let pts = (0..<sides).map { i -> ScreenPoint in
+                let a = startAngle + Double(i) * (2 * .pi / Double(sides))
+                return ScreenPoint(x: cx + r * cos(a), y: cy + r * sin(a))
+            }
+            return "M " + pts.map { "\(f($0.x)) \(f($0.y))" }.joined(separator: " L ") + " Z"
+        }
+        if level == 1 {
+            let sqX = rng.range(80, 108), sqY = rng.range(115, 165), sqHalf = rng.range(34, 44)
+            let ciX = rng.range(228, 252), ciY = rng.range(115, 165), ciR = rng.range(36, 46)
+            let trX = rng.range(372, 400), trY = rng.range(120, 170), trR = rng.range(38, 48)
+            let baseY = rng.range(275, 315), baseL = rng.range(45, 70), baseR = rng.range(410, 435)
+            return Scene(shapes: [
+                .init(name: "square", path: rectPath(cx: sqX, cy: sqY, half: sqHalf)),
+                .init(name: "circle", path: circlePath(cx: ciX, cy: ciY, r: ciR)),
+                .init(name: "triangle", path: polyPath(cx: trX, cy: trY, r: trR, sides: 3, startAngle: -.pi / 2)),
+                .init(name: "baseline", path: "M \(f(baseL)) \(f(baseY)) L \(f(baseR)) \(f(baseY))"),
+            ], tolerance: 4)
+        } else {
+            let dX = rng.range(85, 110), dY = rng.range(105, 145), dR = rng.range(36, 46)
+            let cX = rng.range(230, 250), cY = rng.range(95, 135), cR = rng.range(34, 44)
+            let pX = rng.range(368, 395), pY = rng.range(105, 145), pR = rng.range(36, 46)
+            let bY = rng.range(265, 305), bMidX = rng.range(225, 255), bMidY = rng.range(225, 255)
+            return Scene(shapes: [
+                .init(name: "diamond", path: polyPath(cx: dX, cy: dY, r: dR, sides: 4, startAngle: -.pi / 2)),
+                .init(name: "circle", path: circlePath(cx: cX, cy: cY, r: cR)),
+                .init(name: "pentagon", path: polyPath(cx: pX, cy: pY, r: pR, sides: 5, startAngle: -.pi / 2)),
+                .init(name: "left-link", path: "M \(f(dX)) \(f(bY)) L \(f(bMidX)) \(f(bMidY))"),
+                .init(name: "right-link", path: "M \(f(bMidX)) \(f(bMidY)) L \(f(pX)) \(f(bY))"),
+            ], tolerance: 4)
+        }
+    }
+
+    /// Level 1: 3 seeded convex geometric regions across the canvas.
+    /// Level 2: 5 seeded regions including an L-shaped concave polygon whose bounding-box centre lies outside it.
+    static func regionsTask(level: Int, rng: inout SeededRandom) -> Regions {
+        func regularPoly(cx: Double, cy: Double, r: Double, sides: Int, angle: Double) -> [ScreenPoint] {
+            (0..<sides).map { i in
+                let a = angle + Double(i) * (2 * .pi / Double(sides))
+                return ScreenPoint(x: cx + r * cos(a), y: cy + r * sin(a))
+            }
+        }
+        if level == 1 {
+            let centers: [(Double, Double, Int, String)] = [
+                (rng.range(75, 120), rng.range(90, 250), 4, "left"),
+                (rng.range(215, 265), rng.range(90, 250), 8, "middle"),
+                (rng.range(360, 405), rng.range(90, 250), 6, "right"),
+            ]
+            let targets = centers.enumerated().map { idx, spec -> Regions.Target in
+                let r = rng.range(26, 36)
+                let rot = rng.range(0, .pi / 4)
+                let poly = regularPoly(cx: spec.0, cy: spec.1, r: r, sides: spec.2, angle: rot)
+                return Regions.Target(id: "r\(idx + 1)", label: spec.3, polygon: poly, seedPoint: ScreenPoint(x: spec.0, y: spec.1))
+            }
+            return Regions(targets: targets)
+        } else {
+            // Top-left: L-shaped concave polygon. Bounding box is [x, x+w] x [y, y+h], whose centre (x+w/2, y+h/2)
+            // falls strictly outside the L's two arms of thickness t < min(w,h)/2.
+            let lx = rng.range(45, 70), ly = rng.range(45, 65)
+            let lw = 96.0, lh = 96.0, arm = 30.0
+            let lPoly = [
+                ScreenPoint(x: lx, y: ly),
+                ScreenPoint(x: lx + arm, y: ly),
+                ScreenPoint(x: lx + arm, y: ly + lh - arm),
+                ScreenPoint(x: lx + lw, y: ly + lh - arm),
+                ScreenPoint(x: lx + lw, y: ly + lh),
+                ScreenPoint(x: lx, y: ly + lh),
+            ]
+            let lSeed = ScreenPoint(x: lx + arm / 2, y: ly + lh - arm / 2)
+            let others: [(Double, Double, Int, String)] = [
+                (rng.range(220, 260), rng.range(75, 115), 8, "top-mid"),
+                (rng.range(375, 415), rng.range(75, 115), 5, "top-right"),
+                (rng.range(175, 225), rng.range(245, 290), 4, "bottom-left"),
+                (rng.range(355, 405), rng.range(245, 290), 6, "bottom-right"),
+            ]
+            var targets = [Regions.Target(id: "r1", label: "l-shape", polygon: lPoly, seedPoint: lSeed)]
+            for (i, spec) in others.enumerated() {
+                let r = rng.range(24, 32)
+                let poly = regularPoly(cx: spec.0, cy: spec.1, r: r, sides: spec.2, angle: rng.range(0, .pi / 3))
+                targets.append(Regions.Target(id: "r\(i + 2)", label: spec.3, polygon: poly, seedPoint: ScreenPoint(x: spec.0, y: spec.1)))
+            }
+            return Regions(targets: targets)
+        }
     }
 }

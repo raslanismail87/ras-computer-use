@@ -23,15 +23,18 @@ public struct GoalRequest: Sendable {
     /// A caller's refs (`e12`, `w1`) are taken only from an observation this engine handed out (a `look`, or the
     /// state an earlier run reported): a server sets it, since a ref from before it started names nothing it knows.
     public var refsNeedObservation: Bool
+    /// Opt-in selector healing mode (`off` by default; `safe` permits 1 bounded heal attempt on `.notFound`).
+    public var heal: HealMode
 
     public init(app: String?, goal: String, successCriterion: String? = nil, timeBudgetMs: Int = 45_000, maxSteps: Int = 40,
                 allow: Set<RiskClass> = [], delivery: DeliveryPreference = .backgroundFirst, restoreFocus: Bool = true,
                 inputs: [String: String] = [:], explicit: Bool = false, after: AfterObservation = .none,
-                refsNeedObservation: Bool = false) {
+                refsNeedObservation: Bool = false, heal: HealMode = .off) {
         self.inputs = inputs
         self.explicit = explicit
         self.after = after
         self.refsNeedObservation = refsNeedObservation
+        self.heal = heal
         self.app = app
         self.goal = goal
         self.successCriterion = successCriterion

@@ -101,6 +101,7 @@ def run_bridge(sock_path, run, cmd, ready=None):
             ready(init.get("result", {}).get("instructions"), tools)
         print("ready", flush=True)
         stop = False
+        last_end = {}
         while not stop:
             conn, _ = listener.accept()
             try:
@@ -119,7 +120,7 @@ def run_bridge(sock_path, run, cmd, ready=None):
                     f.write((json.dumps(body) + "\n").encode())
                     f.flush()
                     continue
-                reply = call_tool(rpc, req, logs, pictures)
+                reply = call_tool(rpc, req, logs, pictures, last_end)
                 f.write((json.dumps(reply) + "\n").encode())
                 f.flush()
             except Exception as e:  # one failed connection must not end the bridge
@@ -140,18 +141,22 @@ def run_bridge(sock_path, run, cmd, ready=None):
             os.unlink(sock_path)
 
 
-def call_tool(rpc, req, logs, pictures):
+def call_tool(rpc, req, logs, pictures, last_end=None):
     """Runs one tool call and returns the reply. Once the tool has run, its result reaches the caller whatever happens
     to the pictures and logs: an error there must not read as a call that did nothing, which a host would repeat."""
     tag = re.sub(r"[^A-Za-z0-9._-]", "_", str(req.get("tag") or "call"))[:60]
     started = time.time()
+    gap_ms = round(1000 * max(0.0, started - last_end[tag])) if (last_end is not None and tag in last_end) else 0
     try:
         r = rpc("tools/call", {"name": req.get("tool"), "arguments": req.get("args", {})})
     except Exception as e:
         return {"ms": round(1000 * (time.time() - started)), "images": [],
                 "text": f"bridge error during the call: {e}. The tool may have acted before it failed: look at the app "
                         "before repeating anything."}
-    ms = round(1000 * (time.time() - started))
+    ended = time.time()
+    if last_end is not None:
+        last_end[tag] = ended
+    ms = round(1000 * (ended - started))
     res = r.get("result") or {}
     blocks = res.get("content", [])
     text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
@@ -167,9 +172,14 @@ def call_tool(rpc, req, logs, pictures):
             images.append(path)
     except Exception as e:
         notes.append(f"(bridge: the call was carried out, but its picture could not be saved: {e})")
-    rec = {"ts": started, "tag": tag, "tool": req.get("tool"), "ms": ms, "text_chars": len(text), "images": len(images),
+    timing = (res.get("structuredContent") or {}).get("timing") or {}
+    engine_ms = timing.get("total_ms")
+    rec = {"ts": started, "tag": tag, "tool": req.get("tool"), "ms": ms, "gap_ms": gap_ms,
+           "text_chars": len(text), "images": len(images),
            "is_error": bool(res.get("isError") or r.get("error")), "args_chars": len(json.dumps(req.get("args", {}))),
            "status": status_word(text)}
+    if engine_ms is not None:
+        rec["engine_ms"] = round(float(engine_ms), 1)
     try:
         with open(os.path.join(logs, "calls.jsonl"), "a") as out:
             out.write(json.dumps(rec) + "\n")

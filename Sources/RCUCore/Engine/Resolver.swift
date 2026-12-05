@@ -12,9 +12,19 @@ public struct ResolvedTarget: Sendable {
     public var containerWindow: String?
     /// The element lies wholly outside its window (scrolled out of view): a pointer at it would miss the window.
     public var outsideWindow = false
+    /// Nearest enclosing `AXScrollArea` when the element lives inside a scrollable viewport (used for auto-reveal).
+    public var scrollContainer: UIElement? = nil
+    /// Anchored visual mark (`m#`) when this target resolved through local visual perception.
+    public var visualMark: VisualMark? = nil
+    /// Live-guarded `CanvasFrame` when this target resolved against `canvas` or `r#`.
+    public var canvasFrame: CanvasFrame? = nil
+    /// Resolved `CanvasRegion` when this target named `r#` or `r#@seed`.
+    public var canvasRegion: CanvasRegion? = nil
 
     public init(handle: ElementHandle?, element: UIElement?, frame: ScreenRect?, point: ScreenPoint, via: String,
-                containerFrame: ScreenRect? = nil, containerWindow: String? = nil) {
+                containerFrame: ScreenRect? = nil, containerWindow: String? = nil,
+                scrollContainer: UIElement? = nil, visualMark: VisualMark? = nil,
+                canvasFrame: CanvasFrame? = nil, canvasRegion: CanvasRegion? = nil) {
         self.handle = handle
         self.element = element
         self.frame = frame
@@ -22,6 +32,23 @@ public struct ResolvedTarget: Sendable {
         self.via = via
         self.containerFrame = containerFrame
         self.containerWindow = containerWindow
+        self.scrollContainer = scrollContainer
+        self.visualMark = visualMark
+        self.canvasFrame = canvasFrame
+        self.canvasRegion = canvasRegion
+    }
+}
+
+/// Compact summary of an ancestor control in a `Fingerprint` path.
+public struct AncestorTag: Codable, Hashable, Sendable {
+    public var role: String
+    public var label: String?
+    public var identifier: String?
+
+    public init(role: String, label: String? = nil, identifier: String? = nil) {
+        self.role = role
+        self.label = label
+        self.identifier = identifier
     }
 }
 
@@ -38,6 +65,32 @@ public struct Fingerprint: Codable, Hashable, Sendable {
     /// A spreadsheet cell's place in its table: its identity, which what it shows is not.
     public var row: Int?
     public var column: Int?
+    /// Optional subrole (e.g. `AXCloseButton`, `AXSearchField`).
+    public var subrole: String?
+    /// Up to 4 nearest ancestors (role + label/stable id) for structural disambiguation.
+    public var ancestorPath: [AncestorTag]?
+    /// Window-normalized (0..1) frame, resilient across window resizes.
+    public var normalizedFrame: ScreenRect?
+    /// Enclosing table/outline title or stable identifier for grid cells.
+    public var tableAnchor: String?
+
+    public init(role: String, names: [String], identifier: String? = nil, windowTitle: String? = nil,
+                relativeFrame: ScreenRect? = nil, item: String? = nil, row: Int? = nil, column: Int? = nil,
+                subrole: String? = nil, ancestorPath: [AncestorTag]? = nil, normalizedFrame: ScreenRect? = nil,
+                tableAnchor: String? = nil) {
+        self.role = role
+        self.names = names
+        self.identifier = identifier
+        self.windowTitle = windowTitle
+        self.relativeFrame = relativeFrame
+        self.item = item
+        self.row = row
+        self.column = column
+        self.subrole = subrole
+        self.ancestorPath = ancestorPath
+        self.normalizedFrame = normalizedFrame
+        self.tableAnchor = tableAnchor
+    }
 }
 
 public enum ResolveError: Error, CustomStringConvertible, Sendable {
@@ -159,9 +212,81 @@ public struct Resolver: Sendable {
     /// expectation fails after using a cached mark drops it (see `forgetMarks`).
     let marks = MarkCache()
 
-    public init(desktop: DesktopIO, grounder: VisualGrounder?) {
+    public init(desktop: DesktopIO, grounder: VisualGrounder? = nil) {
         self.desktop = desktop
         self.grounder = grounder
+    }
+
+    /// Standard actionable error when a persisted `CanvasFrame` fails its live geometry or border fingerprint guard.
+    public static let staleCanvasMessage = "canvas frame changed (panned/zoomed/resized); re-run look(overlay: \"canvas\")"
+
+    /// Resolves a native canvas target (`canvas`, `canvas@(u,v)`, `r#`, `r#@seed`, `r#@(u,v)`) against `canvas` and `snapshot`,
+    /// enforcing window presence, `windowFrame` (±2 pt), and absence of covering dialogs/sheets.
+    public static func resolveCanvasTarget(_ target: Target, canvas: CanvasFrame, in snapshot: Snapshot) throws -> ResolvedTarget {
+        guard let canvasTarget = target.canvasTarget else {
+            throw ResolveError.notFound(target.description)
+        }
+        guard let win = snapshot.windows.first(where: { $0.windowId == canvas.windowId }),
+              win.placement != .hidden && win.placement != .otherSpace,
+              let wf = win.frame, wf.width > 1, wf.height > 1 else {
+            throw ResolveError.notFound(staleCanvasMessage)
+        }
+        if let dialog = blockingDialog(snapshot), dialog != win.ref {
+            throw ResolveError.blocked("\(target.description) is behind the dialog \(dialog), which takes input until it closes")
+        }
+        if snapshot.elements.contains(where: { $0.role == "AXSheet" && $0.windowRef == win.ref && !isItsWindow($0, in: snapshot) }) {
+            throw ResolveError.blocked("\(target.description) shows a sheet, which takes input until it closes")
+        }
+        guard abs(wf.width - canvas.windowFrame.width) <= 2.0 && abs(wf.height - canvas.windowFrame.height) <= 2.0 else {
+            throw ResolveError.notFound(staleCanvasMessage)
+        }
+        let sr = canvas.screenRect(in: wf)
+        guard !sr.isEmpty else { throw ResolveError.notFound(staleCanvasMessage) }
+
+        switch canvasTarget {
+        case .frame:
+            if let rel = target.relative {
+                let pt = canvas.screenPoint(fromCanvas: rel, in: wf)
+                let side = min(12.0, min(sr.width, sr.height) / 4.0)
+                let area = ScreenRect(x: max(sr.minX, pt.x - side / 2), y: max(sr.minY, pt.y - side / 2),
+                                      width: max(2.0, side), height: max(2.0, side))
+                return ResolvedTarget(handle: nil, element: nil, frame: area, point: pt, via: "canvas-point",
+                                      containerFrame: sr, containerWindow: win.ref, canvasFrame: canvas)
+            }
+            return ResolvedTarget(handle: nil, element: nil, frame: sr, point: sr.center, via: "canvas",
+                                  containerFrame: wf, containerWindow: win.ref, canvasFrame: canvas)
+
+        case .region(let id, let useSeed):
+            guard let region = canvas.region(id) else {
+                throw ResolveError.notFound("\(id) (region \(id) not found in active canvas frame; re-run look(overlay: \"canvas\", topology: true))")
+            }
+            let regRect = ScreenRect(
+                x: sr.x + region.normalizedRect.x * sr.width,
+                y: sr.y + region.normalizedRect.y * sr.height,
+                width: max(2.0, region.normalizedRect.width * sr.width),
+                height: max(2.0, region.normalizedRect.height * sr.height)
+            )
+            let pt: ScreenPoint
+            if let rel = target.relative {
+                pt = ScreenPoint(x: regRect.x + rel.x * regRect.width, y: regRect.y + rel.y * regRect.height)
+            } else {
+                let seed = region.interiorSeed
+                if (0...1).contains(seed.x) && (0...1).contains(seed.y) {
+                    pt = canvas.screenPoint(fromCanvas: seed, in: wf)
+                } else {
+                    pt = regRect.center
+                }
+            }
+            let side = min(12.0, min(regRect.width, regRect.height) / 2.0)
+            let sampleFrame = (useSeed || target.relative != nil)
+                ? ScreenRect(x: max(sr.minX, pt.x - side / 2), y: max(sr.minY, pt.y - side / 2),
+                             width: max(2.0, side), height: max(2.0, side))
+                : regRect
+            return ResolvedTarget(handle: nil, element: nil, frame: sampleFrame, point: pt,
+                                  via: useSeed ? "canvas-region-seed" : "canvas-region",
+                                  containerFrame: sr, containerWindow: win.ref,
+                                  canvasFrame: canvas, canvasRegion: region)
+        }
     }
 
     public func forgetMarks(app: AppRef) { marks.clear(pid: app.pid) }
@@ -197,8 +322,28 @@ public struct Resolver: Sendable {
     }
 
     public func resolve(_ target: Target, in snapshot: Snapshot, planning: Snapshot? = nil, fingerprint: Fingerprint? = nil,
-                        app: AppRef) async throws -> (ResolvedTarget, [ModelUsage]) {
-        let found = try await locate(target, in: snapshot, planning: planning, fingerprint: fingerprint, app: app)
+                        app: AppRef, allowAmbiguityJudge: Bool = true) async throws -> (ResolvedTarget, [ModelUsage]) {
+        if !target.fallbacks.isEmpty {
+            var primary = target
+            primary.fallbacks = []
+            var firstNotFound: ResolveError?
+            for alt in [primary] + target.fallbacks {
+                do {
+                    return try await resolve(alt, in: snapshot, planning: planning, fingerprint: fingerprint, app: app,
+                                             allowAmbiguityJudge: allowAmbiguityJudge)
+                } catch let err as ResolveError {
+                    // Fallbacks advance ONLY on .notFound; never mask ambiguity, dialog blocks, or low visual certainty.
+                    if case .notFound = err {
+                        if firstNotFound == nil { firstNotFound = err }
+                        continue
+                    }
+                    throw err
+                }
+            }
+            throw firstNotFound ?? ResolveError.notFound(target.description + (TargetHints.nearestElements(for: target, in: snapshot) ?? ""))
+        }
+        let found = try await locate(target, in: snapshot, planning: planning, fingerprint: fingerprint, app: app,
+                                     allowAmbiguityJudge: allowAmbiguityJudge)
         // An accessibility action reaches a window that a dialog blocks (it would open a second dialog behind the first).
         if let el = found.0.element, let reason = Self.blockedBy(el, in: snapshot) {
             throw ResolveError.blocked("\(target.description) is behind \(reason), which takes input until it closes")
@@ -264,9 +409,27 @@ public struct Resolver: Sendable {
 
     /// `container` marks the search for what a relative point lies in.
     private func locate(_ target: Target, in snapshot: Snapshot, planning: Snapshot?, fingerprint: Fingerprint?,
-                        app: AppRef, container: Bool = false) async throws -> (ResolvedTarget, [ModelUsage]) {
+                        app: AppRef, container: Bool = false, allowAmbiguityJudge: Bool = true) async throws -> (ResolvedTarget, [ModelUsage]) {
         if let p = target.point {
             return (ResolvedTarget(handle: nil, element: nil, frame: nil, point: p, via: "point"), [])
+        }
+        if case .visualMark(let mark)? = target.anchor {
+            let win = mark.windowId.flatMap { id in snapshot.windows.first { $0.windowId == id } }
+                ?? snapshot.windows.first(where: \.isFocused) ?? snapshot.windows.first
+            guard let win, let wf = win.frame, wf.width > 1, wf.height > 1 else {
+                throw ResolveError.notFound("\(target.description) (visual mark window is no longer visible)")
+            }
+            if let dialog = Self.blockingDialog(snapshot), dialog != win.ref {
+                throw ResolveError.blocked("\(target.description) is behind the dialog \(dialog), which takes input until it closes")
+            }
+            if snapshot.elements.contains(where: { $0.role == "AXSheet" && $0.windowRef == win.ref && !Self.isItsWindow($0, in: snapshot) }) {
+                throw ResolveError.blocked("\(target.description) shows a sheet, which takes input until it closes")
+            }
+            let nr = mark.normalizedRect
+            let rect = ScreenRect(x: wf.x + nr.x * wf.width, y: wf.y + nr.y * wf.height,
+                                  width: max(2, nr.width * wf.width), height: max(2, nr.height * wf.height))
+            return (ResolvedTarget(handle: nil, element: nil, frame: rect, point: rect.center, via: "visual-mark",
+                                   containerFrame: wf, containerWindow: win.ref, visualMark: mark), [])
         }
         if let rel = target.relative {
             // A remembered procedure names the container by the fingerprint recorded with it, not by a ref of its own run.
@@ -284,7 +447,8 @@ public struct Resolver: Sendable {
             }
             // A container named by role and label, by its drawn text or as a visual mark is found as any target is,
             // ties included; the point lies inside what was found.
-            let (found, usage) = try await locate(base, in: snapshot, planning: planning, fingerprint: fingerprint, app: app, container: true)
+            let (found, usage) = try await locate(base, in: snapshot, planning: planning, fingerprint: fingerprint, app: app,
+                                                  container: true, allowAmbiguityJudge: allowAmbiguityJudge)
             guard let frame = found.frame, frame.width > 1, frame.height > 1 else {
                 throw ResolveError.notFound("\(base.description) (no container with a frame)")
             }
@@ -312,7 +476,7 @@ public struct Resolver: Sendable {
             }
             return (ResolvedTarget(handle: nil, element: nil, frame: frame, point: frame.center, via: "window"), [])
         }
-        if let ref = target.ref {
+        if let ref = target.ref, target.scope == nil {
             if planning == nil || planning?.id == snapshot.id, let el = snapshot.element(ref) {
                 return (Self.resolved(el, snapshot, via: "ref"), [])
             }
@@ -326,7 +490,40 @@ public struct Resolver: Sendable {
                 return (Self.resolved(el, snapshot, via: "ref"), [])
             }
         }
-        if target.role != nil || target.label != nil || target.identifier != nil {
+        if case .spatial(let relation, let anchorTarget)? = target.scope,
+           anchorTarget.text != nil || anchorTarget.mark != nil {
+            // Async spatial anchor (e.g. `@AXTextField right_of text"Email"`).
+            let (anchorFound, anchorUsage) = try await locate(anchorTarget, in: snapshot, planning: planning, fingerprint: nil,
+                                                              app: app, allowAmbiguityJudge: allowAmbiguityJudge)
+            let anchorFrame = anchorFound.frame ?? ScreenRect(x: anchorFound.point.x, y: anchorFound.point.y, width: 1, height: 1)
+            var base = target
+            base.scope = nil
+            let ranked = Self.spatiallyRanked(Self.candidates(for: base, in: snapshot), relation: relation, anchor: anchorFrame, excludeRef: anchorFound.element?.ref)
+            if let best = ranked.first {
+                let close = ranked.dropFirst().prefix(5).filter { best.score - $0.score < Self.margin }
+                if close.isEmpty {
+                    return (Self.resolved(best.element, snapshot, via: "spatial"), anchorUsage)
+                }
+                let options = [best.element] + close.map(\.element)
+                let frames = options.compactMap(\.frame)
+                var usage = anchorUsage
+                var unavailable = ""
+                if allowAmbiguityJudge, frames.count == options.count {
+                    let choice = try await chosen(target.description, among: frames, app: app, usage: &usage)
+                    if let index = choice.index { return (Self.resolved(options[index], snapshot, via: "judge"), usage) }
+                    unavailable = choice.note
+                }
+                throw ResolveError.ambiguous(target.description + ": " + options.map { Self.summary($0, in: snapshot) }.joined(separator: ", ")
+                                             + "; name one by its ref" + unavailable)
+            }
+            throw ResolveError.notFound(target.description + (TargetHints.nearestElements(for: base, in: snapshot) ?? ""))
+        }
+        if target.role != nil || target.label != nil || target.identifier != nil || target.scope != nil {
+            if case .inside(let containerTarget)? = target.scope,
+               containerTarget.ref == nil, !Self.namesWindowKind(containerTarget),
+               containerTarget.role != nil || containerTarget.label != nil || containerTarget.identifier != nil {
+                _ = try Self.unique(containerTarget, in: snapshot)
+            }
             let ranked = Self.candidates(for: target, in: snapshot)
             if let best = ranked.first {
                 let close = ranked.dropFirst().prefix(5).filter { best.score - $0.score < Self.margin }
@@ -343,7 +540,7 @@ public struct Resolver: Sendable {
                 let frames = options.compactMap(\.frame)
                 var usage: [ModelUsage] = []
                 var unavailable = ""
-                if frames.count == options.count {
+                if allowAmbiguityJudge, frames.count == options.count {
                     let choice = try await chosen(target.description, among: frames, app: app, usage: &usage)
                     if let index = choice.index { return (Self.resolved(options[index], snapshot, via: "judge"), usage) }
                     unavailable = choice.note
@@ -351,23 +548,42 @@ public struct Resolver: Sendable {
                 throw ResolveError.ambiguous(target.description + ": " + options.map { Self.summary($0, in: snapshot) }.joined(separator: ", ")
                                              + "; name one by its ref" + unavailable)
             }
-            if target.mark == nil && target.text == nil, let label = target.label {
+            if target.mark == nil && target.text == nil && target.scope == nil, let label = target.label {
+                // If an element matching this selector exists behind a blocking dialog or sheet, report `.blocked`
+                // rather than falling back to OCR or a `|` fallback alternative.
+                if let blockedEl = Self.baseCandidates(for: target, in: snapshot, includeBlocked: true).first?.element,
+                   let reason = Self.blockedBy(blockedEl, in: snapshot) {
+                    throw ResolveError.blocked("\(target.description) is behind \(reason), which takes input until it closes")
+                }
                 // Fractions of a caption's box are no point in the element it names: only `text"…"` and `mark"…"`
                 // make a container of something drawn.
                 if container { throw ResolveError.notFound("\(target.description) (no container with a frame)") }
-                if let hit = try await ocrHit(label, target: target, snapshot: snapshot, app: app) { return hit }
-                throw ResolveError.notFound(target.description)
+                let (hit, boxes) = try await ocrHitWithBoxes(label, target: target, snapshot: snapshot, app: app)
+                if let hit { return hit }
+                let focusedWin = snapshot.windows.first(where: \.isFocused) ?? snapshot.windows.first
+                let hint = (TargetHints.nearestElements(for: target, in: snapshot) ?? "")
+                    + (TargetHints.nearestOCR(for: label, in: boxes, window: focusedWin) ?? "")
+                throw ResolveError.notFound(target.description + hint)
             }
+            if target.scope == nil,
+               let blockedEl = Self.baseCandidates(for: target, in: snapshot, includeBlocked: true).first?.element,
+               let reason = Self.blockedBy(blockedEl, in: snapshot) {
+                throw ResolveError.blocked("\(target.description) is behind \(reason), which takes input until it closes")
+            }
+            throw ResolveError.notFound(target.description + (TargetHints.nearestElements(for: target, in: snapshot) ?? ""))
         }
         if let text = target.text {
-            if let hit = try await ocrHit(text, target: target, snapshot: snapshot, app: app) { return hit }
+            let (hit, boxes) = try await ocrHitWithBoxes(text, target: target, snapshot: snapshot, app: app)
+            if let hit { return hit }
+            let focusedWin = snapshot.windows.first(where: \.isFocused) ?? snapshot.windows.first
+            let ocrHint = TargetHints.nearestOCR(for: text, in: boxes, window: focusedWin) ?? ""
             throw ResolveError.notFound(target.description + " (no element shows it and text recognition did not read it in the focused window; "
-                                        + "mark\"…\" finds it by its look)")
+                                        + "mark\"…\" finds it by its look)" + ocrHint)
         }
         if let mark = target.mark, let grounder {
             let focusedWindow = snapshot.windows.first(where: \.isFocused) ?? snapshot.windows.first
             let region = focusedWindow?.frame
-            let window = snapshot.windows.first?.ref
+            let window = focusedWindow?.ref
             let hints = snapshot.elements.filter { $0.label == nil && $0.frame != nil && $0.windowRef == window }.compactMap(\.frame)
             // Controls that accessibility already names are reachable without marks, so they rank last.
             let covered = snapshot.elements.filter { $0.label != nil && $0.isInteractive && $0.windowRef == window }.compactMap(\.frame)
@@ -392,7 +608,7 @@ public struct Resolver: Sendable {
                 return (ResolvedTarget(handle: nil, element: nil, frame: g.rect, point: g.rect.center, via: "mark"), usage)
             }
         }
-        throw ResolveError.notFound(target.description)
+        throw ResolveError.notFound(target.description + (TargetHints.nearestElements(for: target, in: snapshot) ?? ""))
     }
 
     /// A visual choice among equally good matches, by index. Equal matches stay unresolved unless the choice clearly
@@ -416,7 +632,7 @@ public struct Resolver: Sendable {
     /// The window a bare window ref names, found again by its anchor when the snapshot is newer than the plan's. Nil
     /// when the target is no bare ref or names no window.
     static func window(_ target: Target, in s: Snapshot, planning: Snapshot?) throws -> WindowInfo? {
-        guard let ref = target.ref, target.relative == nil, target.role == nil, target.label == nil, target.identifier == nil else { return nil }
+        guard let ref = target.ref, target.relative == nil, target.role == nil, target.label == nil, target.identifier == nil, target.scope == nil else { return nil }
         let later = planning.map { $0.id != s.id } ?? false
         guard let anchor = target.anchor ?? (later ? planning.flatMap { Self.anchor(ref, in: $0) } : nil) else {
             return later ? nil : s.window(ref)
@@ -538,7 +754,11 @@ public struct Resolver: Sendable {
     /// caption holding one as whole words ("OK" is not inside "Book"). Captions that show it equally well (the same
     /// words drawn twice) are a tie, like equally named elements.
     func ocrHit(_ pattern: String, target: Target, snapshot: Snapshot, app: AppRef) async throws -> (ResolvedTarget, [ModelUsage])? {
-        guard let region = snapshot.windows.first(where: \.isFocused)?.frame ?? snapshot.windows.first?.frame else { return nil }
+        try await ocrHitWithBoxes(pattern, target: target, snapshot: snapshot, app: app).0
+    }
+
+    func ocrHitWithBoxes(_ pattern: String, target: Target, snapshot: Snapshot, app: AppRef) async throws -> ((ResolvedTarget, [ModelUsage])?, [TextBox]) {
+        guard let region = snapshot.windows.first(where: \.isFocused)?.frame ?? snapshot.windows.first?.frame else { return (nil, []) }
         let boxes = try await desktop.ocr(region, in: app)
         let alternatives = pattern.split(separator: "|").map { Self.drawn(String($0)) }.filter { !$0.isEmpty }
         let words = alternatives.compactMap {
@@ -552,7 +772,7 @@ public struct Resolver: Sendable {
             return words.contains { $0.firstMatch(in: shown, range: range) != nil } ? 1 : nil
         }
         let hits = boxes.compactMap { box in rank(box).map { (box: box, rank: $0) } }
-        guard let first = hits.min(by: { ($0.rank, $0.box.text.count) < ($1.rank, $1.box.text.count) }) else { return nil }
+        guard let first = hits.min(by: { ($0.rank, $0.box.text.count) < ($1.rank, $1.box.text.count) }) else { return (nil, boxes) }
         let best = first.box
         var options = [best]
         for hit in hits where hit.rank == first.rank && hit.box.text.count == best.text.count && !options.contains(where: { $0.frame == hit.box.frame }) {
@@ -569,18 +789,44 @@ public struct Resolver: Sendable {
             pick = index
         }
         let frame = options[pick].frame
-        return (ResolvedTarget(handle: nil, element: nil, frame: frame, point: frame.center, via: "ocr"), usage)
+        return ((ResolvedTarget(handle: nil, element: nil, frame: frame, point: frame.center, via: "ocr"), usage), boxes)
+    }
+
+    /// Computes the visible clip rectangle for `el` by intersecting its window frame with all enclosing `AXScrollArea`
+    /// frames, returning both the clip rect and the nearest enclosing `AXScrollArea` (for auto-`scroll_into_view`).
+    static func visibleClipRect(for el: UIElement, in s: Snapshot) -> (clip: ScreenRect?, scrollContainer: UIElement?) {
+        var clip = el.windowRef.flatMap { s.window($0)?.frame }
+        var nearestScroll: UIElement?
+        var seen: Set<String> = [el.ref]
+        var parent = el.parentRef
+        while let p = parent, seen.insert(p).inserted, let anc = s.element(p) {
+            if anc.role == "AXScrollArea" {
+                if nearestScroll == nil { nearestScroll = anc }
+                if let sf = anc.frame, !sf.isEmpty {
+                    clip = clip.flatMap { $0.intersection(sf) } ?? sf
+                }
+            }
+            parent = anc.parentRef
+        }
+        return (clip, nearestScroll)
     }
 
     static func resolved(_ el: UIElement, _ s: Snapshot, via: String) -> ResolvedTarget {
         let frame = el.frame
-        // An element can report a frame wider than the window it is shown in (popup list items): click the visible part.
+        // An element can report a frame wider than its window or scroll viewport: click the visible part, and mark
+        // elements clipped out of their window or enclosing AXScrollArea as outsideWindow so auto-reveal can bring them in.
         var point = frame?.center ?? ScreenPoint(x: 0, y: 0)
         var outside = false
-        if let f = frame, !f.isEmpty, let w = el.windowRef.flatMap({ s.window($0) })?.frame {
-            if let visible = f.intersection(w) { point = visible.center } else { outside = true }
+        let (clip, scrollContainer) = visibleClipRect(for: el, in: s)
+        if let f = frame, !f.isEmpty, let clip {
+            if let visible = f.intersection(clip), visible.width >= 2, visible.height >= 2 {
+                point = visible.center
+            } else {
+                outside = true
+            }
         }
-        var r = ResolvedTarget(handle: ElementHandle(snapshotId: s.id, ref: el.ref), element: el, frame: frame, point: point, via: via)
+        var r = ResolvedTarget(handle: ElementHandle(snapshotId: s.id, ref: el.ref), element: el, frame: frame, point: point, via: via,
+                               scrollContainer: scrollContainer)
         r.outsideWindow = outside
         return r
     }
@@ -762,6 +1008,270 @@ public struct Resolver: Sendable {
     }
 
     public static func candidates(for target: Target, in snapshot: Snapshot) -> [Candidate] {
+        if let scope = target.scope {
+            return scopedCandidates(for: target, scope: scope, in: snapshot)
+        }
+        return baseCandidates(for: target, in: snapshot)
+    }
+
+    private static func scopedCandidates(for target: Target, scope: TargetScope, in snapshot: Snapshot) -> [Candidate] {
+        var base = target
+        base.scope = nil
+        switch scope {
+        case .inside(let containerTarget):
+            var restrictWindow: Set<String>?
+            var restrictRefs: Set<String>?
+            if let w = try? window(containerTarget, in: snapshot, planning: nil) {
+                restrictWindow = [w.ref]
+            } else if namesWindowKind(containerTarget) {
+                let ws = Set(windows(for: containerTarget, in: snapshot).map(\.ref))
+                guard !ws.isEmpty else { return [] }
+                restrictWindow = ws
+            } else {
+                let containerEl: UIElement?
+                if let ref = containerTarget.ref, containerTarget.role == nil, containerTarget.label == nil, containerTarget.identifier == nil {
+                    containerEl = containerTarget.anchor.flatMap { locate($0, ref: ref, in: snapshot).flatMap { snapshot.element($0) } } ?? snapshot.element(ref)
+                } else {
+                    containerEl = candidates(for: containerTarget, in: snapshot).first?.element
+                }
+                guard let containerEl else { return [] }
+                let inside = WaitHub.inside(containerEl, snapshot)
+                restrictRefs = Set(inside.dropFirst().map(\.ref))
+            }
+            return baseCandidates(for: base, in: snapshot).filter { c in
+                if let restrictWindow, let w = c.element.windowRef, !restrictWindow.contains(w) { return false }
+                if let restrictRefs, !restrictRefs.contains(c.element.ref) { return false }
+                return true
+            }
+
+        case .spatial(let relation, let anchorTarget):
+            var anchorFrame: ScreenRect?
+            var anchorRef: String?
+            if let p = anchorTarget.point {
+                anchorFrame = ScreenRect(x: p.x, y: p.y, width: 1, height: 1)
+            } else if let w = try? window(anchorTarget, in: snapshot, planning: nil) {
+                anchorFrame = w.frame
+            } else if let ref = anchorTarget.ref, anchorTarget.role == nil, anchorTarget.label == nil, anchorTarget.identifier == nil {
+                let el = anchorTarget.anchor.flatMap { locate($0, ref: ref, in: snapshot).flatMap { snapshot.element($0) } } ?? snapshot.element(ref)
+                anchorFrame = el?.frame
+                anchorRef = el?.ref
+            } else if let el = candidates(for: anchorTarget, in: snapshot).first?.element {
+                anchorFrame = el.frame
+                anchorRef = el.ref
+            }
+            guard let anchorFrame else { return [] }
+            let raw = base.ref != nil && base.role == nil && base.label == nil && base.identifier == nil
+                ? (base.ref.flatMap { snapshot.element($0) }.map { [Candidate(element: $0, score: 5)] } ?? [])
+                : baseCandidates(for: base, in: snapshot)
+            return spatiallyRanked(raw, relation: relation, anchor: anchorFrame, excludeRef: anchorRef)
+
+        case .ordinal(let n):
+            guard n != 0 else { return [] }
+            let raw = baseCandidates(for: base, in: snapshot)
+            guard let best = raw.first else { return [] }
+            let focusedWin = snapshot.windows.first(where: \.isFocused)?.ref
+            let pool = (base.label != nil || base.identifier != nil)
+                ? raw.filter { best.score - $0.score <= 1.5 }
+                : raw
+            let ordered = pool.enumerated().sorted { a, b in
+                let aFocus = a.element.element.windowRef == focusedWin ? 0 : 1
+                let bFocus = b.element.element.windowRef == focusedWin ? 0 : 1
+                if aFocus != bFocus { return aFocus < bFocus }
+                guard let af = a.element.element.frame, let bf = b.element.element.frame else { return a.offset < b.offset }
+                let aRow = Int((af.y / 8.0).rounded(.down)), bRow = Int((bf.y / 8.0).rounded(.down))
+                if aRow != bRow { return aRow < bRow }
+                if af.x != bf.x { return af.x < bf.x }
+                return a.offset < b.offset
+            }.map(\.element)
+            let idx = n > 0 ? n - 1 : ordered.count + n
+            guard ordered.indices.contains(idx) else { return [] }
+            return [Candidate(element: ordered[idx].element, score: best.score + 1.0)]
+
+        case .cell(let rowSpec, let colSpec):
+            return cellCandidates(base: base, rowSpec: rowSpec, colSpec: colSpec, in: snapshot)
+        }
+    }
+
+    /// Filters and ranks candidates relative to `anchor` using half-plane geometry and a `d2 / d1 >= 1.5` ratio gate.
+    /// When the closest two candidates fail the 1.5x ratio, they are returned tied so `locate` triggers disambiguation.
+    static func spatiallyRanked(_ candidates: [Candidate], relation: SpatialRelation, anchor af: ScreenRect, excludeRef: String?) -> [Candidate] {
+        let ac = af.center
+        var entries: [(cand: Candidate, dist: Double)] = []
+        for cand in candidates {
+            if let excludeRef, cand.element.ref == excludeRef { continue }
+            guard let ef = cand.element.frame else { continue }
+            let c = ef.center
+            let dx = c.x - ac.x, dy = c.y - ac.y
+            let dist: Double?
+            switch relation {
+            case .rightOf:
+                guard dx > 0, abs(dy) <= max(af.height, ef.height) + max(40, dx * 0.75) else { dist = nil; break }
+                dist = hypot(max(0, ef.minX - af.maxX) + dx * 0.1, dy * 2.0)
+            case .leftOf:
+                guard dx < 0, abs(dy) <= max(af.height, ef.height) + max(40, abs(dx) * 0.75) else { dist = nil; break }
+                dist = hypot(max(0, af.minX - ef.maxX) + abs(dx) * 0.1, dy * 2.0)
+            case .below:
+                guard dy > 0, abs(dx) <= max(af.width, ef.width) + max(40, dy * 0.75) else { dist = nil; break }
+                dist = hypot(dx * 2.0, max(0, ef.minY - af.maxY) + dy * 0.1)
+            case .above:
+                guard dy < 0, abs(dx) <= max(af.width, ef.width) + max(40, abs(dy) * 0.75) else { dist = nil; break }
+                dist = hypot(dx * 2.0, max(0, af.minY - ef.maxY) + abs(dy) * 0.1)
+            case .near:
+                let gapX = max(0, max(af.minX - ef.maxX, ef.minX - af.maxX))
+                let gapY = max(0, max(af.minY - ef.maxY, ef.minY - af.maxY))
+                dist = hypot(gapX, gapY) + 0.05 * hypot(dx, dy)
+            }
+            if let dist { entries.append((cand, dist)) }
+        }
+        guard !entries.isEmpty else { return [] }
+        entries.sort { a, b in
+            if abs(a.dist - b.dist) > 0.5 { return a.dist < b.dist }
+            return a.cand.score > b.cand.score
+        }
+        let topScore = entries[0].cand.score
+        if entries.count == 1 {
+            return [Candidate(element: entries[0].cand.element, score: topScore + 1.0)]
+        }
+        let d1 = max(1.0, entries[0].dist)
+        let d2 = entries[1].dist
+        if d2 / d1 >= 1.5 {
+            // Unambiguous spatial winner: gap exceeds `margin` (0.5).
+            return entries.enumerated().map { i, e in
+                Candidate(element: e.cand.element, score: i == 0 ? topScore + 1.0 : topScore)
+            }
+        }
+        // Ratio < 1.5: leave close candidates tied so `locate` asks visual choice or reports `.ambiguous`.
+        return entries.map { e in
+            let tied = e.dist / d1 < 1.5
+            return Candidate(element: e.cand.element, score: tied ? topScore : topScore - 1.0)
+        }
+    }
+
+    /// Spreadsheet letters ("A".."ZZ") to 1-based column index.
+    private static func spreadsheetColumn(_ raw: String) -> Int? {
+        let s = raw.trimmingCharacters(in: .whitespaces).uppercased()
+        guard (1...2).contains(s.count), s.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) else { return nil }
+        var n = 0
+        for u in s.unicodeScalars { n = n * 26 + Int(u.value - 64) }
+        return n
+    }
+
+    private static func cellCandidates(base: Target, rowSpec: String?, colSpec: String?, in snapshot: Snapshot) -> [Candidate] {
+        let tables: [UIElement]
+        if let ref = base.ref, base.role == nil, base.label == nil, base.identifier == nil {
+            let el = base.anchor.flatMap { locate($0, ref: ref, in: snapshot).flatMap { snapshot.element($0) } } ?? snapshot.element(ref)
+            tables = el.map { [$0] } ?? []
+        } else if base.role != nil || base.label != nil || base.identifier != nil {
+            tables = baseCandidates(for: base, in: snapshot).map(\.element)
+        } else {
+            let focusedWin = snapshot.windows.first(where: \.isFocused)?.ref
+            tables = snapshot.elements.filter { ["AXTable", "AXOutline", "AXGrid"].contains($0.role) }
+                .sorted { ($0.windowRef == focusedWin ? 0 : 1) < ($1.windowRef == focusedWin ? 0 : 1) }
+        }
+        guard !tables.isEmpty else { return [] }
+        for table in tables {
+            let inside = WaitHub.inside(table, snapshot)
+            let rawCells = inside.filter { $0.role == "AXCell" || ($0.row != nil && $0.column != nil) }
+            guard !rawCells.isEmpty else { continue }
+
+            // Derive (row, col) coordinates either from native AX row/column attributes or visual grid clustering.
+            let hasNativeCoords = rawCells.contains { $0.row != nil && $0.column != nil }
+            struct IndexedCell { let el: UIElement; let r: Int; let c: Int }
+            let cells: [IndexedCell]
+            if hasNativeCoords {
+                cells = rawCells.compactMap { el in
+                    guard let r = el.row, let c = el.column else { return nil }
+                    return IndexedCell(el: el, r: r, c: c)
+                }
+            } else {
+                let framed = rawCells.filter { $0.frame != nil }
+                guard !framed.isEmpty else { continue }
+                var yBands: [Double] = []
+                for y in framed.map({ $0.frame!.center.y }).sorted() {
+                    if let last = yBands.last, abs(y - last) <= 6 { continue }
+                    yBands.append(y)
+                }
+                var xBands: [Double] = []
+                for x in framed.map({ $0.frame!.center.x }).sorted() {
+                    if let last = xBands.last, abs(x - last) <= 10 { continue }
+                    xBands.append(x)
+                }
+                cells = framed.compactMap { el in
+                    guard let f = el.frame else { return nil }
+                    guard let r = yBands.indices.min(by: { abs(yBands[$0] - f.center.y) < abs(yBands[$1] - f.center.y) }),
+                          let c = xBands.indices.min(by: { abs(xBands[$0] - f.center.x) < abs(xBands[$1] - f.center.x) }) else { return nil }
+                    return IndexedCell(el: el, r: r, c: c)
+                }
+            }
+            guard !cells.isEmpty else { continue }
+            let minRow = cells.map(\.r).min() ?? 0
+            let minCol = cells.map(\.c).min() ?? 0
+
+            func cellTexts(_ el: UIElement) -> [String] {
+                let kids = WaitHub.inside(el, snapshot)
+                return kids.flatMap { $0.names + ($0.value.map { [$0] } ?? []) }.filter { !$0.isEmpty }
+            }
+
+            // Resolve column index: header match first, then 1-based integer, then A..ZZ letters.
+            var wantedCols: Set<Int>?
+            if let colSpec, !colSpec.isEmpty {
+                let matcher = matchers.matcher(colSpec)
+                var headerCols = Set<Int>()
+                let headerElements = inside.filter { ["AXColumnHeader", "AXColumn", "AXButton"].contains($0.role) }
+                for h in headerElements where matcher.score(cellTexts(h)) != nil {
+                    if let c = h.column { headerCols.insert(c) }
+                    else if let hf = h.frame {
+                        for cell in cells where cell.el.frame.map({ abs($0.center.x - hf.center.x) <= max($0.width, hf.width) * 0.5 }) == true {
+                            headerCols.insert(cell.c)
+                        }
+                    }
+                }
+                for cell in cells where cell.r == minRow && matcher.score(cellTexts(cell.el)) != nil {
+                    headerCols.insert(cell.c)
+                }
+                if !headerCols.isEmpty {
+                    wantedCols = headerCols
+                } else if let n = Int(colSpec.trimmingCharacters(in: .whitespaces)), n >= 1 {
+                    wantedCols = [minCol + n - 1]
+                } else if let n = spreadsheetColumn(colSpec) {
+                    wantedCols = [minCol + n - 1]
+                } else {
+                    continue
+                }
+            }
+
+            // Resolve row index: 1-based integer first, else row header/first-column text match.
+            var wantedRows: Set<Int>?
+            if let rowSpec, !rowSpec.isEmpty {
+                if let n = Int(rowSpec.trimmingCharacters(in: .whitespaces)), n >= 1 {
+                    wantedRows = [minRow + n - 1]
+                } else {
+                    let matcher = matchers.matcher(rowSpec)
+                    var matchedRows = Set<Int>()
+                    for cell in cells where cell.c == minCol && matcher.score(cellTexts(cell.el)) != nil {
+                        matchedRows.insert(cell.r)
+                    }
+                    if matchedRows.isEmpty {
+                        for cell in cells where matcher.score(cellTexts(cell.el)) != nil {
+                            matchedRows.insert(cell.r)
+                        }
+                    }
+                    guard !matchedRows.isEmpty else { continue }
+                    wantedRows = matchedRows
+                }
+            }
+
+            let hits = cells.filter { cell in
+                (wantedRows?.contains(cell.r) ?? true) && (wantedCols?.contains(cell.c) ?? true)
+            }.sorted { ($0.r, $0.c) < ($1.r, $1.c) }
+            if !hits.isEmpty {
+                return hits.map { Candidate(element: $0.el, score: 6.0) }
+            }
+        }
+        return []
+    }
+
+    private static func baseCandidates(for target: Target, in snapshot: Snapshot, includeBlocked: Bool = false) -> [Candidate] {
         // One compiled pattern per target, whatever the number of elements.
         let labelled = target.label.map(matchers.matcher)
         let windowRefs: Set<String>? = target.window.map(matchers.matcher).map { title in
@@ -783,8 +1293,11 @@ public struct Resolver: Sendable {
         var out: [Candidate] = []
         for el in snapshot.elements {
             if let windowRefs, let w = el.windowRef, !windowRefs.contains(w) { continue }
-            if let dialog, let w = el.windowRef, w != dialog, !isSheetShownAs(dialog, el, in: snapshot) { continue }
-            if blocked.contains(el.ref) { continue }
+            if !includeBlocked {
+                if let dialog, let w = el.windowRef, w != dialog,
+                   !insideSheetShownAs(dialog, el, in: snapshot), !isSheetShownAs(dialog, el, in: snapshot) { continue }
+                if blocked.contains(el.ref) { continue }
+            }
             var score = 0.0
             var fullName = false
             if let id = target.identifier {
@@ -828,7 +1341,7 @@ public struct Resolver: Sendable {
                     score += el.subrole.map { sub($0).caseInsensitiveCompare(sub(parts[1])) == .orderedSame } == true ? 1 : -1
                 }
             }
-            if el.enabled { score += 0.3 }
+            if el.enabled { score += 0.6 }
             if el.frame != nil { score += 0.2 } else { score -= 1 }
             if el.windowRef == focusedWindow { score += 0.5 }
             if el.isInteractive { score += 0.3 }
@@ -845,36 +1358,73 @@ public struct Resolver: Sendable {
     static let containerRoles: Set<String> = ["AXSheet", "AXWindow", "AXDialog", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
                                               "AXList", "AXTable", "AXOutline", "AXWebArea", "AXBrowser", "AXTabGroup", "AXToolbar"]
 
-    /// The words of a developer identifier ("saveAsNameTextField" → "save as name text field", "OKButton" → "ok button");
-    /// nil for generated ones (digits, punctuation).
+    /// True when an AX identifier looks developer-authored rather than framework-generated (`_NS:8`, UUID, pure digits,
+    /// long hex hash, React `:r1:`).
+    public static func isStableIdentifier(_ id: String) -> Bool {
+        let t = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return false }
+        if t.range(of: #"^_NS:\d+$"#, options: .regularExpression) != nil { return false }
+        if t.range(of: #"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"#, options: .regularExpression) != nil { return false }
+        if t.range(of: #"^\d+$"#, options: .regularExpression) != nil { return false }
+        if t.range(of: #"^(?:0x)?[0-9a-fA-F]{8,}$"#, options: .regularExpression) != nil, t.contains(where: \.isNumber) { return false }
+        if t.range(of: #"^:[rR][0-9a-zA-Z]+:$"#, options: .regularExpression) != nil { return false }
+        return true
+    }
+
+    /// The words of a developer identifier ("saveAsNameTextField" → "save as name text field", "OKButton" → "ok button",
+    /// "export_pdf_button" → "export pdf button"); nil for generated ones (`_NS:8`, UUIDs) or single words ("where").
     static func identifierWords(_ id: String) -> String? {
-        guard id.count >= 4, id.allSatisfy({ $0.isASCII && $0.isLetter }) else { return nil }
-        var words: [String] = []
-        var current = ""
-        let chars = Array(id)
-        for (i, c) in chars.enumerated() {
-            let next = i + 1 < chars.count ? chars[i + 1] : nil
-            // A new word starts at an upper-case letter after a lower-case one, or at the last capital of an acronym.
-            if c.isUppercase, !current.isEmpty, current.last!.isLowercase || (next?.isLowercase ?? false) {
-                words.append(current)
-                current = ""
-            }
-            current.append(c)
-        }
-        words.append(current)
-        return words.count >= 2 ? words.joined(separator: " ").lowercased() : nil
+        guard id.count >= 4, isStableIdentifier(id) else { return nil }
+        let separators: Set<Character> = ["_", ":", ".", "-"]
+        guard id.allSatisfy({ $0.isASCII && ($0.isLetter || separators.contains($0)) }) else { return nil }
+        let split = SafetyGate.words(id).lowercased().split(separator: " ").map(String.init).filter { !$0.isEmpty }
+        return split.count >= 2 ? split.joined(separator: " ") : nil
     }
 
     // MARK: Fingerprints
 
+    private static func ancestorTags(of el: UIElement, in s: Snapshot, limit: Int = 4) -> [AncestorTag] {
+        var out: [AncestorTag] = []
+        var seen: Set<String> = [el.ref]
+        var ref = el.parentRef
+        while let r = ref, out.count < limit, seen.insert(r).inserted, let p = s.element(r) {
+            let stableId = p.identifier.flatMap { isStableIdentifier($0) ? $0 : nil }
+            out.append(AncestorTag(role: p.role, label: p.label, identifier: stableId))
+            ref = p.parentRef
+        }
+        return out
+    }
+
+    private static func enclosingTableAnchor(of el: UIElement, in s: Snapshot) -> String? {
+        var seen: Set<String> = [el.ref]
+        var ref = el.parentRef
+        while let r = ref, seen.insert(r).inserted, let p = s.element(r) {
+            if ["AXTable", "AXOutline", "AXGrid"].contains(p.role) {
+                return p.identifier.flatMap { isStableIdentifier($0) ? $0 : nil } ?? p.label
+            }
+            ref = p.parentRef
+        }
+        return nil
+    }
+
     public static func fingerprint(of el: UIElement, in s: Snapshot) -> Fingerprint {
         let window = el.windowRef.flatMap { s.window($0) }
         var rel: ScreenRect?
-        if let f = el.frame, let wf = window?.frame { rel = ScreenRect(x: f.x - wf.x, y: f.y - wf.y, width: f.width, height: f.height) }
+        var norm: ScreenRect?
+        if let f = el.frame, let wf = window?.frame {
+            rel = ScreenRect(x: f.x - wf.x, y: f.y - wf.y, width: f.width, height: f.height)
+            if wf.width > 1, wf.height > 1 {
+                norm = ScreenRect(x: (f.x - wf.x) / wf.width, y: (f.y - wf.y) / wf.height,
+                                  width: f.width / wf.width, height: f.height / wf.height)
+            }
+        }
         let cell = isGridCell(el)
         let item = !cell && isListItem(el, in: s) ? el.value.flatMap { $0.isEmpty ? nil : $0 } : nil
-        return Fingerprint(role: el.role, names: el.names, identifier: el.identifier, windowTitle: window?.title, relativeFrame: rel, item: item,
-                           row: cell ? el.row : nil, column: cell ? el.column : nil)
+        let ancestors = ancestorTags(of: el, in: s)
+        return Fingerprint(role: el.role, names: el.names, identifier: el.identifier, windowTitle: window?.title,
+                           relativeFrame: rel, item: item, row: cell ? el.row : nil, column: cell ? el.column : nil,
+                           subrole: el.subrole, ancestorPath: ancestors.isEmpty ? nil : ancestors,
+                           normalizedFrame: norm, tableAnchor: cell ? enclosingTableAnchor(of: el, in: s) : nil)
     }
 
     /// A cell that shows its own text, or nothing at all: a spreadsheet's, whose place in the table is what it is. Its
@@ -913,13 +1463,15 @@ public struct Resolver: Sendable {
             if let id, let w = s.windows.first(where: { $0.windowId == id }) { return w.ref }
             return s.windows.first { $0.title == title && $0.frame == frame }?.ref
         case .element(let fp):
-            let ranked = scored(fp, in: s)
+            let ranked = scored(fp, in: s, allowRenamedWithStableId: ref == nil)
             guard let best = ranked.first else { return samePlace(fp, ref: ref, in: s) }
             let tied = ranked.dropFirst().filter { best.1 - $0.1 < 0.25 }
             if tied.isEmpty { return best.0.ref }
             if sameFrameIsSame, best.0.frame != nil, tied.allSatisfy({ $0.0.frame == best.0.frame }) { return best.0.ref }
             if let ref, best.0.ref == ref || tied.contains(where: { $0.0.ref == ref }) { return ref }
             return nil
+        case .visualMark(let mark):
+            return mark.ref
         }
     }
 
@@ -991,17 +1543,18 @@ public struct Resolver: Sendable {
     }
 
     public static func find(_ fp: Fingerprint, in s: Snapshot) -> UIElement? {
-        let ranked = scored(fp, in: s)
+        let ranked = scored(fp, in: s, allowRenamedWithStableId: true)
         // Two equally good matches are no identity: neither is the recorded element.
         if ranked.count > 1, ranked[0].1 - ranked[1].1 < 0.25 { return nil }
         return ranked.first?.0
     }
 
     /// Every element that may be the fingerprinted one, best first.
-    static func scored(_ fp: Fingerprint, in s: Snapshot) -> [(UIElement, Double)] {
+    static func scored(_ fp: Fingerprint, in s: Snapshot, allowRenamedWithStableId: Bool = false) -> [(UIElement, Double)] {
         var out: [(UIElement, Double)] = []
         // Identical windows (several documents) carry identical elements: the focused one is the one being worked on.
         let focused = s.windows.first(where: \.isFocused)?.ref
+        let hasStableFpId = fp.identifier.map { isStableIdentifier($0) } ?? false
         for el in s.elements where el.role == fp.role {
             let cell = fp.row != nil && fp.column != nil
             if cell {
@@ -1016,22 +1569,54 @@ public struct Resolver: Sendable {
             // window: a new document can open behind the one that keeps focus.
             if let want = fp.windowTitle.map(titleStem), !want.isEmpty,
                let title = el.windowRef.flatMap({ s.window($0)?.title }), titleStem(title) == want { score += 1 }
+            if let wantSub = fp.subrole, let gotSub = el.subrole {
+                score += wantSub == gotSub ? 0.6 : -0.6
+            }
+            var matchedStableId = false
             if let id = fp.identifier, !id.isEmpty {
-                if el.identifier == id { score += 4 } else { continue }
+                if hasStableFpId {
+                    if el.identifier == id { score += 4; matchedStableId = true } else { continue }
+                } else if el.identifier == id {
+                    // Ephemeral IDs (e.g. `_NS:8`) break ties when unchanged but never reject a rebuilt control.
+                    score += 0.8
+                }
             }
             let names = Set(el.names.map(fold))
             let wanted = cell ? [] : Set(fp.names.map(fold))
             if !wanted.isEmpty {
                 let overlap = names.intersection(wanted).count
-                if overlap == 0 { continue }
-                score += Double(overlap)
+                if overlap == 0 {
+                    // Cold skill replay may re-anchor a renamed control ONLY when a developer-authored stable ID matches.
+                    guard allowRenamedWithStableId && matchedStableId else { continue }
+                } else {
+                    score += Double(overlap)
+                }
+            }
+            if let wantAnc = fp.ancestorPath, !wantAnc.isEmpty {
+                let gotAnc = ancestorTags(of: el, in: s, limit: wantAnc.count)
+                var ancBonus = 0.0
+                for (a, b) in zip(wantAnc, gotAnc) where a.role == b.role {
+                    ancBonus += 0.25
+                    if let aid = a.identifier, aid == b.identifier { ancBonus += 0.4 }
+                    else if let al = a.label, let bl = b.label, fold(al) == fold(bl) { ancBonus += 0.35 }
+                }
+                score += min(1.5, ancBonus)
+            }
+            if cell, let wantTable = fp.tableAnchor, let gotTable = enclosingTableAnchor(of: el, in: s) {
+                score += fold(wantTable) == fold(gotTable) ? 1.0 : -1.0
             }
             if let rel = fp.relativeFrame, let f = el.frame, let wf = el.windowRef.flatMap({ s.window($0) })?.frame {
                 let dx = abs((f.x - wf.x) - rel.x), dy = abs((f.y - wf.y) - rel.y)
-                score += max(0, 2 - (dx + dy) / 40)
+                var dist = dx + dy
+                if let nf = fp.normalizedFrame, wf.width > 1, wf.height > 1 {
+                    let ndx = abs((f.x - wf.x) / wf.width - nf.x) * wf.width
+                    let ndy = abs((f.y - wf.y) / wf.height - nf.y) * wf.height
+                    dist = min(dist, ndx + ndy)
+                }
+                score += 2.0 / (1.0 + dist / 40.0)
                 if el.role == "AXStaticText", Self.keepsRowAndEdge(f, relativeTo: wf, rel) { score += 1.5 }
-                // A scrolled table moves its cells; cells of two tables at one place are told apart by distance.
-                if dx + dy > 400, !cell { continue }
+                // Unnamed, un-identified non-cells cannot hijack an unrelated element across the window.
+                if dist > 400, !cell, wanted.isEmpty, !matchedStableId, fp.item == nil { continue }
             }
             out.append((el, score))
         }

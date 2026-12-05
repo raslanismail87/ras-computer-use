@@ -8,10 +8,10 @@ and can be tested with fakes.
 
 | Module | Role | May import |
 |---|---|---|
-| `Sources/RCUCore` | Platform-free types and the task engine: plan language, stroke geometry, resolver, waits, safety gate, goal contracts, skills, jobs. | Foundation only |
-| `Sources/RCUMac` | The macOS implementation of `DesktopIO`: accessibility snapshots and actions, AX notifications, capture (ScreenCaptureKit), OCR (Vision), input events (window-addressed pointer events, strokes, paste), background delivery, menus, apps. | RCUCore, Apple frameworks |
-| `Sources/RCUModels` | Model clients: the planner (OpenRouter, or Inception's own API for a Mercury model), the decision judge (OpenRouter), route health, secrets, telemetry. | RCUCore, Foundation, CoreGraphics/ImageIO (image encoding, mark overlays) |
-| `Sources/RCUServer` | MCP JSON-RPC over stdio, tool catalogue and argument validation, the mapping from tool arguments to engine requests, result presentation, the hand-off policy and job semantics, the registry of running operations. | RCUCore |
+| `Sources/RCUCore` | Platform-free types and the task engine (split across focused `TaskEngine` files for execution, steps, resolution, observation, verification, planning, and skills): plan language, stroke geometry, resolver, waits, safety gate, goal contracts, skills, jobs. | Foundation only |
+| `Sources/RCUMac` | The macOS implementation of `DesktopIO`: incremental dirty-element accessibility snapshots (`AXSnapshotter` + `AXEventCenter`), lazy single-branch menu resolution (`MenuIndexer.resolve`), multi-window capture stream pool (ScreenCaptureKit, GPU-scaled captures), on-device Vision OCR, perceptual mark detection, and native canvas contour/region/open-space geometry (`VisionPerception`), overlay rendering, input events (ProMotion-paced strokes, window-addressed pointer events, paste), background delivery, sanctioned permission prompt/deep-link helper (`PermissionPrompt`), apps. | RCUCore, Apple frameworks |
+| `Sources/RCUModels` | Model clients: the planner (OpenRouter, Inception's API for Mercury, or a local OpenAI-compatible URL via `RCU_LOCAL_BASE_URL` / `RCU_PLANNER_BASE_URL`), the decision judge (OpenRouter), route health, secrets and config files (`config.toml` / `config.env`), telemetry. | RCUCore, Foundation, CoreGraphics/ImageIO (image encoding, mark overlays) |
+| `Sources/RCUServer` | MCP JSON-RPC over stdio, compact deferred-loading tool catalogue (`look` and `act` always loaded; `do`, `ask`, `job` on-demand) and argument validation, the mapping from tool arguments to engine requests, result presentation, the hand-off policy and job semantics, the registry of running operations. | RCUCore |
 | `Sources/rcu` | CLI wiring and process lifecycle (signals, warm start); the only place that combines the concrete implementations. | everything |
 
 The engine reaches the outside world only through three protocols:
@@ -69,47 +69,42 @@ regular file owned by the user, at most 8 MB, never an environment file or a fil
 whatever name), together with named `inputs`, a time budget (default 45 s, at most 600 s) and a step limit (default
 200).
 
-1. **Parse.** `GoalArguments.act` takes a caller's program strictly. `PlanDSL.parse` skips lines it does not know as
-   prose around a planner's answer; a host writes no prose, so a line that is no statement, comment or continued
-   quote (a step without its number, an expectation on a line of its own) rejects the program, as does any statement
-   the parser cannot read, a second `done:` line, and a step or handler the parser did not take. Stray lines are
-   named by number and never quoted, because the text may come from a file. The program gets its inputs as `{name}`
-   values; an input wins over a `param` line of the same name, and a numeric input is declared to the parser so that
-   `{=…}` can compute with it. A value reaches the program as given or the call is refused. A program's own `param`
-   values are part of the program (`Program.substitute` computes a `{=…}` inside one and fills in another value's
-   `{name}`), and inputs are inserted the same way, so an input holding such text would be typed or pasted altered:
-   `GoalArguments` refuses it, for `do` as well.
-   A step may be written without its number; when one is, all steps are numbered in the order written.
-2. **Observe.** One accessibility snapshot, for targets: no OCR, no menu index, no rendering.
-3. **Bind.** The program's refs come from the observation the caller was last handed (a `look`, or the state an
-   earlier `act` reported; `TaskEngine.ShownStates`). Each ref is bound to what it named there: the element that
-   still carries it and still is that element, or the one its fingerprint finds. A ref whose element is gone fails
-   its step. A server refuses a program that names a ref before it has shown the app at all (the ref comes from
-   another session), and its answer shows the app.
-4. **Execute.** The steps run as written. Each is resolved against the live UI, passes the safety gate and is awaited
-   through its expectation. There is no planner, no skill lookup and no replan: a reaction the program did not foresee
-   fails the step.
-5. **Report.** A program whose `done:` line proves an outcome ends `succeeded` once that check holds. A program that
-   names no outcome ends `completed`: every step ran and its own checks held, and nothing else was checked. `completed`
-   is not an error.
-6. **Tell what changed.** Once the app has been handed back and has gone quiet (80 ms without a notification, at
-   most 600 ms), it is read again and compared with what the caller last saw (`ObservationDiff`): `~` an element that
-   reads differently, with what it showed before; `+` what is new, written as an observation writes it (a table's
-   new rows as rows) under unmarked lines that say where it is; `-` one that is gone, the outermost element standing
-   for what was in it. The windows read are the ones the caller was shown with their elements: the window in use,
-   the main window, dialogs and panels, and other documents only when the caller looked at all windows. The focused
-   window's changes come first; another window's follow its own header. A new window is shown whole, and so is one
-   read for the first time or one of which more than 40 lines changed or are new. An element the app built anew (the
-   only one of its role and name in its window, before and after) is told as one changed element with the ref it had.
-   Four or more controls that only became enabled or disabled (a sheet came or went) are told in one line, and a
-   row that was selected speaks for its cells. A window's own title-bar buttons, which come and go with its key
-   state, are left out, and so is where an element is: a moved window changes nothing an observation says. Content
-   the app draws itself is not compared, and its absence from the lines is never called no change: a window that
-   exposes nothing but its title bar while the keyboard is on the window itself (`look` flags it as a canvas drawn
-   by the app) and an element marked `[canvas]` are named in a note that points to a picture. When the
-   caller has seen nothing of the app yet, asks for it (`observe: "full"`), or the changes would not fit 3000 tokens,
-   the whole observation is given instead. What is reported becomes what the caller has seen. The result's text says each thing once (`GoalResult.briefText`) and carries no picture unless
-   asked for one: the words say what the app shows.
+1. **Parse & compile-time unrolling (PlanDSL 3.0).** `GoalArguments.act` takes a caller's program strictly and passes `inputs` to `PlanDSL.parse(_:inputs:)`. `PlanDSL` deterministically unrolls bounded `repeat` (`N` or `A..B [step S] [as {var}]`, max 100), tabular `foreach` (TSV/CSV `inputs` with automatic header skip + inline string/tuple lists, max 100 rows, sealed brace data substitution), and local non-recursive `def`/`use` macros (max depth 2) into flat sequential steps (`<= 500` expanded steps) **before** static validation (`taintIssues`, `holdIssues`, `stepIssues`, `invalidExpressions`) and `SafetyGate` risk classification. Tainted runtime `read` variables are banned from loop bounds, `foreach` sources, and macro arguments. Short role aliases (`@btn`, `@field`, `@chk`, `@sheet`, etc.) normalize to canonical `AX*` roles, and `draw` compiles high-level geometric shape primitives (`rect`, `circle`, `ellipse`, `line`, `arrow`, `poly`/`polygon`, `star`, `grid`, `hatch`) alongside SVG paths and point lists inside `StrokeGeometry`. Stray lines are named by number and never quoted. A step may be written without its number; when one is, all steps are numbered in the order written.
+2. **Observe.** Entry snapshots align `walkAllWindows` with the caller's last `ShownStates` observation and defer unused walks when a program starts with `launch`/`app`. Between steps, `StepExecutor.targetScopedSnapshot` verifies live window/dialog state (`windowHeaderCheck`) and re-reads the target handle (`refresh`) or live focus rather than re-walking the full tree; `AXSnapshotter.fastRefresh` incrementally refreshes only dirty elements reported by `AXEventCenter` when structural fences hold.
+3. **Bind.** The program's refs (`e#`, `w#`, and local Vision `m#` marks) come from the observation the caller was last
+   handed (a `look`, or the state an earlier `act` reported; `TaskEngine.ShownStates`, partitioned per app so multi-app
+   programs via `app "Name"` keep each app's refs isolated). Bare `e#`/`w#`/`m#` refs are validated upfront before execution; zero-look `act` programs using semantic targets (`@btn"Save"`), `menu`, `key`, `launch`/`app`, or `call` run directly on Turn 1 without a prior `look`. Each element ref is bound to what it named there: the
+   element that still carries it and still is that element, or the one its fingerprint finds. Each `m#` perceptual mark
+   is live-verified by window ID, window size (±2 pt), and either a fast unchanged-region check from the window capture
+   stream (`configEpoch`-fenced host clock) or a 16×16 luminance patch NCC ≥ 0.85 on a cropped window capture; its OCR
+   text is screened by `SafetyGate` just like an accessible control's label. A ref whose element or visual mark is gone
+   or changed fails its step. A server refuses a program that names a ref before it has shown the app at all (the ref
+   comes from another session), and its answer shows the app.
+4. **Execute.** The steps run as written, including single-pass `if` branches, target/menu `|` fallbacks (advancing
+   only on `notFound`), `scroll_to` and automatic scroll-into-view inside scroll areas, tainted `read -> {var}`
+   variables, and multi-app `app "Name"` switches (settling each touched app on switch and exit). Each step is resolved
+   against the live UI, passes the safety gate and is awaited through its expectation (using timestamp-aware
+   `WaitHub.quiet` and lazy single-branch `MenuIndexer.resolve` on cold menu paths). Explicit `act` calls fail fast on
+   ambiguous/blocked targets with live hints instead of retrying or invoking remote visual judges. There is no planner,
+   no skill lookup and no replan: a reaction the program did not foresee fails the step.
+5. **Report.** A program whose `done:` line proves an outcome ends `succeeded` once that check holds (and may promote a
+   skill only when its `done:` check actually verifies an outcome rather than a weak presence/focus/typed check). A
+   program that names no outcome ends `completed`: every step ran and its own checks held, and nothing else was
+   checked. `completed` is not an error.
+6. **Tell what changed (ObsV3 compact format).** Once the app has been handed back and has gone quiet (timestamp-aware
+   `WaitHub.quiet`, adapting to whether the last action was already verified with an observed reaction), it is read
+   again and compared with what the caller last saw (`ObservationDiff`). Live MCP/CLI observations use
+   `ObservationRenderer.compact(tokenBudget: 1500, menuTokenBudget: 1200)` (ObsV3): short bidirectional role tokens
+   (`btn`, `chk`, `field`, `txt`, `combo`, etc.), frame omission on standard labeled controls (retaining frames on
+   windows, `[canvas]`, and unnamed controls), pruning of title-bar buttons/scrollbars/off-screen non-focused controls
+   (collapsed to `[+N offscreen; use find/scroll_to]`), closed combobox option collapse (`(+N opts)`), inline palette
+   packing for contiguous leaf tool runs (`chk: e10"…" e11*"…"`), and parent-grouped menus that omit `.current`
+   `[disabled]` items. Excluded/folded refs are strictly withheld from `ShownStates` and can be expanded via
+   `look(under: "e#")` or `look(find: "…")`. Containers with culled rows (`hiddenRows > 0`) never report rows as gone.
+   `look(overlay: "canvas")` runs on-device `VisionPerception.analyzeCanvas` (~35–55 ms) and appends compact
+   `canvas (w1): viewport … bg=… ink=…`, `open:`, and `regions:` (each with a guaranteed interior `seed=w1@(x,y)` for
+   concave/irregular shapes). Clean `reportsAfter` runs compress `GoalPresentation.text(_:)` to a single summary line
+   plus the compact diff while preserving `structuredContent` (`steps` array and full `timing`) intact.
 
 The `do` tool takes `inputs` and a step limit too; the planner is shown the input names with a short preview and
 refers to them as `{name}` instead of copying the values.
@@ -146,13 +141,18 @@ job and the call returns the job id with the latest progress text.
 
 ## Process lifecycle
 
-- **A path of its own.** macOS's capture service (replayd) takes all processes of one executable path for one
-  client. When one of them ends while another holds a capture connection, it refuses that path: the survivor's
-  framework retries its connection nonstop, and every capture from that binary times out until the survivor ends. So
-  `rcu mcp` first re-executes itself (same pid, arguments and standard streams) from an APFS clone of its binary in
-  `~/Library/Caches/ras-computer-use/servers/rcu-<pid>`. The clone stays while the server runs, since macOS checks it
-  on disk before allowing capture, and is removed at exit; the next server removes the clones of killed ones. The
-  warm start leaves ScreenCaptureKit alone, so a server that never captures holds no connection at all.
+- **A path of its own (`PrivateCopy` `flock` slot pool).** macOS's capture service (`replayd`) takes all processes of
+  one executable path for one client. When one of them ends while another holds a capture connection, it refuses that
+  path until the survivor ends too. To preserve strict per-process path isolation without paying ~280 ms of macOS
+  first-exec signature validation on every launch, `rcu mcp` acquires an exclusive kernel `flock(LOCK_EX | LOCK_NB)` on
+  a reusable APFS-cloned slot (`~/Library/Caches/ras-computer-use/servers/slot-0`..`slot-15`, keeping the lock fd open
+  across `execv` so the kernel releases it atomically even on `SIGKILL`). A slot is re-cloned only when missing or when
+  the source binary's `(mtime, size, inode)` stamp changes; `RCU_PRIVATE_COPY_POOL=0` falls back to legacy `rcu-<pid>`
+  clones. The warm start leaves ScreenCaptureKit alone, so a server that never captures holds no connection at all.
+- **Permission onboarding.** When Accessibility or Screen Recording is missing, `rcu doctor --fix [--wait]` and MCP
+  `needs_permission` responses use sanctioned Apple APIs (`AXIsProcessTrustedWithOptions` prompt,
+  `CGRequestScreenCaptureAccess`, and `x-apple.systempreferences:` Privacy deep links) at most once per session
+  (disabled under tests and `RCU_NO_PERMISSION_PROMPT=1`) while naming the responsible host app bundle.
 - **Warm start.** After the handshake (`notifications/initialized`; `server/discover` or `tools/list` in the stateless
   lifecycle) the server prepares in the background what the first call needs: keys are resolved through `Secrets`, the
   model client is created and its connection opened, the accessibility services of the first observation are loaded, and the
@@ -212,9 +212,12 @@ Input and verification must also preserve these contracts:
   the old items alive but detached, and a press on one does nothing.
 - **Watched pixels:** `-> changed` watches the window the step acts in (by its window id, else the app's smallest
   window on screen at the point) on a grid of about one tile per 32 points, so one changed digit in a large window
-  counts. A window the app no longer shows is never watched. Without a window, the window the input opens is the
-  change, and it gets the whole timeout. An alignment the app does not report is read from where it draws the
-  paragraph's lines in their column (`TextLayout`) when that settles it; what cannot be read ends the run
+  counts. `WindowStreamPool` keeps up to six low-resolution capture streams warm per app (eight global, 20 s TTL,
+  `configEpoch`-fenced against stream reconfiguration and isolated from full-resolution captures), and `WindowPulse`
+  checks a 2-frame motion ring before input so animated canvases (such as a moving cursor or target) are not
+  misclassified as action effects. A window the app no longer shows is never watched. Without a window, the window the
+  input opens is the change, and it gets the whole timeout. An alignment the app does not report is read from where it
+  draws the paragraph's lines in their column (`TextLayout`) when that settles it; what cannot be read ends the run
   unverified, never failed.
 - **Order of input:** accessibility actions and queued events reach an app by different routes, and an app in the
   background may answer an accessibility request before it has read its event queue. A press that follows keys or

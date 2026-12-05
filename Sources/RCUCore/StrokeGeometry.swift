@@ -7,8 +7,32 @@ public enum StrokeGeometry {
         case none
         /// Pen input that starts and ends each stroke lightly.
         case taper
+        /// Pen input that builds smoothly from a light start to full pressure.
+        case fadeIn
+        /// Pen input that starts at full pressure and eases down to a light end.
+        case fadeOut
+        /// Pen input that swells smoothly from light ends to a full peak in the middle.
+        case swell
+        /// Piecewise-linear pressure profile sampled over `0...1` (at least 2 values in `0...1`).
+        case curve([Double])
         /// Pen input at one pressure (0–1).
         case constant(Double)
+    }
+
+    public enum Quality: String, Sendable, Hashable {
+        /// Minimal points at uniform straight-line speed (preserves exact legacy point counts).
+        case fast
+        /// Stabilizer-safe pacing: curvature-adaptive speed, final 20 pt deceleration, closed-path overlap, and endpoint dwell.
+        case smooth
+    }
+
+    public enum Tilt: Sendable, Hashable {
+        /// Plain vertical / unspecified stylus tilt.
+        case none
+        /// Constant stylus tilt `(x, y)` in `-1...1`.
+        case fixed(x: Double, y: Double)
+        /// Tangent-aligned calligraphy tilt following stroke velocity.
+        case follow(magnitude: Double = 0.45)
     }
 
     public struct Options: Sendable, Hashable {
@@ -29,8 +53,26 @@ public enum StrokeGeometry {
         /// Most points the strokes of one call may hold together.
         public var maxPoints: Int
 
+        /// Multiplier applied to `maxSpeed * eventInterval` on straight, non-tapered segments without per-point pressure
+        /// (curves keep `tolerance`, corners remain exact vertices). Default `1.0` preserves strict unit-test pacing;
+        /// live `draw` steps without an explicit `speed=` option may use `StrokeGeometry.fastStraightStrideMultiplier`.
+        public var straightStrideMultiplier: Double
+
+        /// Stroke pacing quality (`.fast` or stabilizer-safe `.smooth`).
+        public var quality: Quality
+        /// Stylus tilt mode propagated to stroke points.
+        public var tilt: Tilt
+        /// Optional stylus barrel rotation in degrees (`0..<360`) propagated to stroke points.
+        public var rotation: Double?
+        /// Optional override for final-point stabilizer dwell ticks (nil = `2` on `.smooth` or closed `Z` paths, else `0`).
+        public var dwellEndTicks: Int?
+        /// Optional override for closed-path overlap distance in points (nil = `2.5` on `.smooth` closed paths, else `0`).
+        public var closureOverlapPt: Double?
+
         public init(viewBox: ScreenRect? = nil, stretch: Bool = false, pressure: Pressure = .none, maxSpeed: Double = 2400,
-                    eventInterval: Double = 0.012, tolerance: Double = 0.35, minSpacing: Double = 0.4, maxPoints: Int = 200_000) {
+                    eventInterval: Double = 0.012, tolerance: Double = 0.35, minSpacing: Double = 0.4, maxPoints: Int = 200_000,
+                    straightStrideMultiplier: Double = 1.0, quality: Quality = .fast, tilt: Tilt = .none,
+                    rotation: Double? = nil, dwellEndTicks: Int? = nil, closureOverlapPt: Double? = nil) {
             self.viewBox = viewBox
             self.stretch = stretch
             self.pressure = pressure
@@ -39,8 +81,17 @@ public enum StrokeGeometry {
             self.tolerance = tolerance
             self.minSpacing = minSpacing
             self.maxPoints = maxPoints
+            self.straightStrideMultiplier = straightStrideMultiplier
+            self.quality = quality
+            self.tilt = tilt
+            self.rotation = rotation
+            self.dwellEndTicks = dwellEndTicks
+            self.closureOverlapPt = closureOverlapPt
         }
     }
+
+    /// Default straight-segment stride multiplier used by live `draw` when no explicit `speed=` is supplied (~72 pt/step).
+    public static let fastStraightStrideMultiplier = 2.5
 
     public struct GeometryError: Error, CustomStringConvertible, Sendable {
         public var description: String
@@ -48,7 +99,7 @@ public enum StrokeGeometry {
     }
 
     /// The names `options(_:)` reads.
-    public static let optionNames = ["box", "fit", "pressure", "speed"]
+    public static let optionNames = ["box", "fit", "pressure", "speed", "quality", "tilt", "rotation", "dwell_end"]
 
     /// Reads a draw step's `key=value` settings.
     public static func options(_ settings: [String: String]) throws -> Options {
@@ -68,16 +119,55 @@ public enum StrokeGeometry {
             case "pressure":
                 if value == "taper" {
                     o.pressure = .taper
+                } else if value == "fade_in" || value == "fadein" {
+                    o.pressure = .fadeIn
+                } else if value == "fade_out" || value == "fadeout" {
+                    o.pressure = .fadeOut
+                } else if value == "swell" {
+                    o.pressure = .swell
+                } else if value.hasPrefix("curve("), value.hasSuffix(")") {
+                    let inside = value.dropFirst(6).dropLast()
+                    let vals = inside.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map { Double($0) ?? .nan }
+                    guard vals.count >= 2, vals.allSatisfy({ $0.isFinite && (0...1).contains($0) }) else {
+                        throw GeometryError("pressure: curve(...) expects at least two numbers from 0 to 1, got \"\(raw)\"")
+                    }
+                    o.pressure = .curve(vals)
                 } else if let p = Double(value), (0...1).contains(p) {
                     o.pressure = .constant(p)
                 } else {
-                    throw GeometryError("pressure: expected taper or a number from 0 to 1, got \"\(raw)\"")
+                    throw GeometryError("pressure: expected taper, fade_in, fade_out, swell, curve(p0,p1,...), or a number from 0 to 1, got \"\(raw)\"")
                 }
             case "speed":
                 guard let s = Double(value), s.isFinite, s > 0 else {
                     throw GeometryError("speed: expected points per second above 0, got \"\(raw)\"")
                 }
                 o.maxSpeed = s
+            case "quality":
+                guard let q = Quality(rawValue: value) else {
+                    throw GeometryError("quality: expected fast or smooth, got \"\(raw)\"")
+                }
+                o.quality = q
+            case "tilt":
+                if value == "follow" {
+                    o.tilt = .follow()
+                } else {
+                    let n = value.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map { Double($0) ?? .nan }
+                    guard n.count == 2, n.allSatisfy({ $0.isFinite && (-1...1).contains($0) }) else {
+                        throw GeometryError("tilt: expected follow or tx,ty in -1..1, got \"\(raw)\"")
+                    }
+                    o.tilt = .fixed(x: n[0], y: n[1])
+                }
+            case "rotation":
+                guard let deg = Double(value), deg.isFinite else {
+                    throw GeometryError("rotation: expected finite angle in degrees, got \"\(raw)\"")
+                }
+                let norm = ((deg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+                o.rotation = norm
+            case "dwell_end":
+                guard let ticks = Int(value), (0...30).contains(ticks) else {
+                    throw GeometryError("dwell_end: expected integer ticks in 0..30, got \"\(raw)\"")
+                }
+                o.dwellEndTicks = ticks
             default:
                 throw GeometryError("unknown draw option \"\(key)\" (the options are \(optionNames.joined(separator: ", ")))")
             }
@@ -88,6 +178,64 @@ public enum StrokeGeometry {
     /// Throws for data `strokes` would reject whatever the frame: malformed path data or point lists.
     public static func validate(_ data: String) throws {
         _ = try parse(data)
+    }
+
+    /// The tight bounding box covering all paths/shapes/points in `data`, in the data's own units.
+    public static func bounds(of data: String) -> ScreenRect? {
+        guard let paths = try? parse(data), !paths.isEmpty else { return nil }
+        var minX = Double.infinity, minY = Double.infinity
+        var maxX = -Double.infinity, maxY = -Double.infinity
+        func add(_ p: ScreenPoint) {
+            minX = min(minX, p.x); minY = min(minY, p.y)
+            maxX = max(maxX, p.x); maxY = max(maxY, p.y)
+        }
+        func addCubic(_ p0: ScreenPoint, _ p1: ScreenPoint, _ p2: ScreenPoint, _ p3: ScreenPoint) {
+            add(p0); add(p3)
+            func turns(_ a0: Double, _ a1: Double, _ a2: Double, _ a3: Double) -> [Double] {
+                let a = -a0 + 3 * a1 - 3 * a2 + a3, b = 2 * (a0 - 2 * a1 + a2), c = a1 - a0
+                guard abs(a) > 1e-12 else { return abs(b) > 1e-12 ? [-c / b] : [] }
+                let d = b * b - 4 * a * c
+                return d < 0 ? [] : [(-b + d.squareRoot()) / (2 * a), (-b - d.squareRoot()) / (2 * a)]
+            }
+            for t in turns(p0.x, p1.x, p2.x, p3.x) + turns(p0.y, p1.y, p2.y, p3.y) where t > 0 && t < 1 {
+                let u = 1 - t
+                let w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t
+                add(ScreenPoint(x: w0 * p0.x + w1 * p1.x + w2 * p2.x + w3 * p3.x,
+                                y: w0 * p0.y + w1 * p1.y + w2 * p2.y + w3 * p3.y))
+            }
+        }
+        func addArc(_ arc: Arc) {
+            add(arc.point(at: arc.start))
+            add(arc.end)
+            let tx = atan2(-arc.ry * arc.sinRotation, arc.rx * arc.cosRotation)
+            let ty = atan2(arc.ry * arc.cosRotation, arc.rx * arc.sinRotation)
+            for base in [tx, tx + .pi, ty, ty + .pi] {
+                var along = (base - arc.start).truncatingRemainder(dividingBy: 2 * .pi)
+                if arc.sweep > 0 {
+                    if along < 0 { along += 2 * .pi }
+                    if along > 0 && along < arc.sweep { add(arc.point(at: arc.start + along)) }
+                } else {
+                    if along > 0 { along -= 2 * .pi }
+                    if along < 0 && along > arc.sweep { add(arc.point(at: arc.start + along)) }
+                }
+            }
+        }
+        for path in paths {
+            var cur = path.start
+            add(cur)
+            for seg in path.segments {
+                switch seg {
+                case .line(let p, _):
+                    add(p); cur = p
+                case .cubic(let c1, let c2, let p):
+                    addCubic(cur, c1, c2, p); cur = p
+                case .arc(let arc):
+                    addArc(arc); cur = arc.end
+                }
+            }
+        }
+        guard minX.isFinite, minY.isFinite else { return nil }
+        return ScreenRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
     /// Parses SVG path data (or a point list) and maps it into `frame`. One stroke per subpath.
@@ -128,7 +276,7 @@ public enum StrokeGeometry {
             outline.vertices[outline.vertices.count - 1].fixed = true
             let kept = simplified(outline.vertices, tolerance: options.tolerance, curveError: options.tolerance * flattenShare,
                                   minSpacing: options.minSpacing)
-            let stroke = try paced(kept, options: options, limit: options.maxPoints - total)
+            let stroke = try paced(kept, closed: path.closed, options: options, limit: options.maxPoints - total)
             total += stroke.points.count
             out.append(stroke)
         }
@@ -153,6 +301,33 @@ public enum StrokeGeometry {
         guard length > 0 else { return peak }
         let u = max(0, min(1, min(distance, length - distance) / (taperRamp * length)))
         return taperEnd + (peak - taperEnd) * u * u * (3 - 2 * u)
+    }
+
+    /// Evaluates any pressure profile at arc-length `distance` along a stroke of `length`.
+    public static func pressureValue(for mode: Pressure, at distance: Double, of length: Double) -> Double? {
+        let u = length > 0 ? max(0.0, min(1.0, distance / length)) : 0.5
+        switch mode {
+        case .none:
+            return nil
+        case .constant(let p):
+            return p
+        case .taper:
+            return taper(at: distance, of: length)
+        case .fadeIn:
+            let s = u * u * (3 - 2 * u)
+            return taperEnd + (1.0 - taperEnd) * s
+        case .fadeOut:
+            let s = u * u * (3 - 2 * u)
+            return 1.0 - (1.0 - taperEnd) * s
+        case .swell:
+            return taperEnd + (1.0 - taperEnd) * sin(.pi * u)
+        case .curve(let pts):
+            guard pts.count >= 2 else { return pts.first ?? 1.0 }
+            let scaled = u * Double(pts.count - 1)
+            let lo = max(0, min(pts.count - 2, Int(scaled.rounded(.down))))
+            let frac = scaled - Double(lo)
+            return pts[lo] + (pts[lo + 1] - pts[lo]) * frac
+        }
     }
 
     // MARK: Sampling
@@ -347,44 +522,128 @@ public enum StrokeGeometry {
         return out
     }
 
+    /// Default closure overlap (in screen points) for closed `Z` subpaths in `.smooth` quality mode.
+    public static let defaultClosureOverlapPt = 2.5
+    /// Distance from stroke end over which `.smooth` quality mode decelerates so stabilizers catch up.
+    static let smoothEndDecelLength = 20.0
+    /// Curvature drag coefficient `c` in `v(κ) = v_max / (1 + c * |κ|)`.
+    static let curvatureDrag = 12.0
+
     /// The stroke with points added wherever two would lie farther apart than the pointer may travel between two
-    /// events, and with its pressures. A tapered stroke also gets enough points to show its ramps.
-    static func paced(_ v: [Vertex], options: Options, limit: Int) throws -> Stroke {
+    /// events, and with its pressures, optional stylus tilt/rotation, and stabilizer dwell.
+    static func paced(_ rawVertices: [Vertex], closed: Bool = false, options: Options, limit: Int) throws -> Stroke {
+        // Optional closed-path overlap (2–3 pt past start along first edge) so weighted brush stabilizers close cleanly.
+        var v = rawVertices
+        let overlapTarget = options.closureOverlapPt ?? (closed && options.quality == .smooth ? defaultClosureOverlapPt : 0)
+        if closed, overlapTarget > 0, v.count >= 3 {
+            var baseLen = 0.0
+            for i in 1..<v.count { baseLen += v[i - 1].p.distance(to: v[i].p) }
+            let capOverlap = min(overlapTarget, baseLen * 0.25)
+            if capOverlap > 1e-3 {
+                var remaining = capOverlap
+                var idx = 0
+                while remaining > 1e-6, idx < v.count - 1 {
+                    let a = v[idx].p, b = v[idx + 1].p
+                    let segLen = a.distance(to: b)
+                    if segLen <= 1e-9 { idx += 1; continue }
+                    if segLen <= remaining {
+                        v.append(Vertex(p: b, fixed: true, pressure: v[idx + 1].pressure, curved: v[idx + 1].curved))
+                        remaining -= segLen
+                        idx += 1
+                    } else {
+                        let f = remaining / segLen
+                        let pt = ScreenPoint(x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f)
+                        v.append(Vertex(p: pt, fixed: true, pressure: v[idx + 1].pressure, curved: v[idx + 1].curved))
+                        remaining = 0
+                    }
+                }
+            }
+        }
+
         var along = [0.0]
         for i in 1..<max(1, v.count) { along.append(along[i - 1] + v[i - 1].p.distance(to: v[i].p)) }
         let length = along[along.count - 1]
         let explicit = given(v, along: along)
-        var taper = false
-        if explicit == nil, case .taper = options.pressure { taper = true }
+        let isTaper: Bool = {
+            if explicit != nil { return false }
+            if case .taper = options.pressure { return true }
+            return false
+        }()
+        let hasDynamicEnvelope: Bool = {
+            if explicit != nil { return false }
+            switch options.pressure {
+            case .taper, .fadeIn, .fadeOut, .swell, .curve: return true
+            case .none, .constant: return false
+            }
+        }()
         func pressure(_ i: Int, _ fraction: Double) -> Double? {
             func between(_ a: Double, _ b: Double) -> Double { fraction == 1 ? b : a + (b - a) * fraction }
             if let explicit { return between(explicit[i], explicit[i + 1]) }
-            switch options.pressure {
-            case .none: return nil
-            case .constant(let p): return p
-            case .taper: return StrokeGeometry.taper(at: between(along[i], along[i + 1]), of: length)
+            return pressureValue(for: options.pressure, at: between(along[i], along[i + 1]), of: length)
+        }
+
+        // Estimate discrete curvature κ at each vertex for smooth quality speed modulation: v(κ) = v_max / (1 + c * |κ|).
+        var vertexCurvature = [Double](repeating: 0, count: v.count)
+        if options.quality == .smooth, v.count >= 3 {
+            for i in 1..<(v.count - 1) {
+                let d1x = v[i].p.x - v[i - 1].p.x, d1y = v[i].p.y - v[i - 1].p.y
+                let d2x = v[i + 1].p.x - v[i].p.x, d2y = v[i + 1].p.y - v[i].p.y
+                let l1 = hypot(d1x, d1y), l2 = hypot(d2x, d2y)
+                guard l1 > 1e-6, l2 > 1e-6 else { continue }
+                let cosA = max(-1.0, min(1.0, (d1x * d2x + d1y * d2y) / (l1 * l2)))
+                let turnAngle = acos(cosA)
+                let avgSpan = max(1.0, 0.5 * (l1 + l2))
+                vertexCurvature[i] = turnAngle / avgSpan
             }
         }
+
         let maxStep = options.maxSpeed * options.eventInterval
+        let straightStep = maxStep * max(1.0, options.straightStrideMultiplier)
         let ramp = taperRamp * length
         var points = [v[0].p]
         var pressures: [Double] = []
         if v.count == 1 {
-            if let p = explicit?[0] { pressures = [p] } else if case .constant(let p) = options.pressure { pressures = [p] } else if taper { pressures = [StrokeGeometry.taper(at: 0, of: 0)] }
+            if let p = explicit?[0] { pressures = [p] }
+            else if let p = pressureValue(for: options.pressure, at: 0, of: 0) { pressures = [p] }
         } else if let first = pressure(0, 0) {
             pressures = [first]
         }
         for i in 0..<(v.count - 1) {
             let a = v[i].p, b = v[i + 1].p
             let chord = along[i + 1] - along[i]
+            let isStraight = !hasDynamicEnvelope && explicit == nil && !v[i].curved && !v[i + 1].curved && options.quality == .fast
+            var segMaxStep = isStraight ? straightStep : maxStep
+            if options.quality == .smooth {
+                let kappa = max(vertexCurvature[i], vertexCurvature[i + 1])
+                let vCurv = options.maxSpeed / (1.0 + curvatureDrag * abs(kappa))
+                let clampedV = max(options.maxSpeed * 0.15, vCurv)
+                segMaxStep = min(segMaxStep, max(options.minSpacing, clampedV * options.eventInterval))
+            } else if hasDynamicEnvelope && !isTaper {
+                // Ensure non-taper pressure envelopes (`fade_in`, `fade_out`, `swell`, `curve`) have enough samples to render smoothly.
+                segMaxStep = min(segMaxStep, max(options.minSpacing, length / 12.0))
+            }
             var cuts = [0.0]
-            if taper {
+            if isTaper {
                 for edge in [ramp, length - ramp] where edge > along[i] + 1e-9 && edge < along[i + 1] - 1e-9 { cuts.append(edge - along[i]) }
             }
+            if options.quality == .smooth, length > smoothEndDecelLength {
+                let decelStart = length - smoothEndDecelLength
+                if decelStart > along[i] + 1e-9 && decelStart < along[i + 1] - 1e-9 {
+                    cuts.append(decelStart - along[i])
+                }
+            }
             cuts.append(chord)
-            for (from, to) in zip(cuts, cuts.dropFirst()) {
+            cuts.sort()
+            for (from, to) in zip(cuts, cuts.dropFirst()) where to - from > 1e-9 {
                 let middle = along[i] + (from + to) / 2
-                let step = taper && (middle < ramp || middle > length - ramp) ? min(maxStep, max(ramp / 4, options.minSpacing)) : maxStep
+                var step = isTaper && (middle < ramp || middle > length - ramp) ? min(maxStep, max(ramp / 4, options.minSpacing)) : segMaxStep
+                if options.quality == .smooth, length > 0 {
+                    let rem = max(0.0, length - middle)
+                    if rem < smoothEndDecelLength {
+                        let decelFactor = 0.30 + 0.70 * (rem / smoothEndDecelLength)
+                        step = min(step, max(options.minSpacing, maxStep * decelFactor))
+                    }
+                }
                 let pieces = max(1, ((to - from) / step - 1e-9).rounded(.up))
                 guard pieces.isFinite, Double(points.count) + pieces <= Double(limit) else { throw tooManyPoints(options.maxPoints) }
                 for k in 1...Int(pieces) {
@@ -394,7 +653,39 @@ public enum StrokeGeometry {
                 }
             }
         }
-        return Stroke(points: points, pressures: pressures.isEmpty ? nil : pressures)
+
+        // Propagate stylus tilt and rotation across every emitted stroke point.
+        var tiltX: [Double]?
+        var tiltY: [Double]?
+        switch options.tilt {
+        case .none:
+            break
+        case .fixed(let tx, let ty):
+            tiltX = Array(repeating: tx, count: points.count)
+            tiltY = Array(repeating: ty, count: points.count)
+        case .follow(let magnitude):
+            var xs = [Double](repeating: 0, count: points.count)
+            var ys = [Double](repeating: 0, count: points.count)
+            var lastUnit = (x: 1.0, y: 0.0)
+            for idx in points.indices {
+                let prev = idx > 0 ? points[idx - 1] : points[idx]
+                let next = idx + 1 < points.count ? points[idx + 1] : points[idx]
+                let dx = next.x - prev.x, dy = next.y - prev.y
+                let norm = hypot(dx, dy)
+                if norm > 1e-6 {
+                    lastUnit = (dx / norm, dy / norm)
+                }
+                xs[idx] = lastUnit.x * magnitude
+                ys[idx] = lastUnit.y * magnitude
+            }
+            tiltX = xs
+            tiltY = ys
+        }
+        let rotations: [Double]? = options.rotation.map { Array(repeating: $0, count: points.count) }
+        let dwell = options.dwellEndTicks ?? ((options.quality == .smooth || closed) ? 2 : 0)
+
+        return Stroke(points: points, pressures: pressures.isEmpty ? nil : pressures,
+                      tiltX: tiltX, tiltY: tiltY, rotation: rotations, dwellEndTicks: dwell)
     }
 
     /// Pressures written with the points, one per vertex: a point without one lies between its neighbours' values.
@@ -429,6 +720,7 @@ public enum StrokeGeometry {
         var start: ScreenPoint
         var startPressure: Double?
         var segments: [Segment] = []
+        var closed: Bool = false
     }
 
     /// An elliptical arc by its centre: the point at `angle` is the centre plus the rotated (rx·cos, ry·sin).
@@ -484,11 +776,295 @@ public enum StrokeGeometry {
         }
     }
 
+    private static let shapeKeywords: Set<String> = [
+        "rect", "circle", "ellipse", "line", "arrow", "poly", "polygon", "star", "grid", "hatch", "spline",
+    ]
+
     static func parse(_ data: String) throws -> [Path] {
-        guard let first = data.first(where: { !$0.isWhitespace }) else { throw GeometryError("the path data is empty") }
-        let paths = first.isLetter ? try parsePath(data) : try parsePoints(data)
+        guard data.first(where: { !$0.isWhitespace }) != nil else { throw GeometryError("the path data is empty") }
+        let rawParts = data.split(separator: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !rawParts.isEmpty else { throw GeometryError("the path data is empty") }
+        var paths: [Path] = []
+        for part in rawParts {
+            let head = part.split(maxSplits: 1, whereSeparator: { $0.isWhitespace || $0 == "," }).first.map { $0.lowercased() } ?? ""
+            if shapeKeywords.contains(head) {
+                paths.append(contentsOf: try parseShape(part))
+            } else if let first = part.first, first.isLetter {
+                paths.append(contentsOf: try parsePath(part))
+            } else {
+                paths.append(contentsOf: try parsePoints(part))
+            }
+        }
         guard !paths.isEmpty else { throw GeometryError("the path data holds no point") }
         return paths
+    }
+
+    /// High-level geometric shape primitives compiled directly into `[Path]` in the active viewBox:
+    /// `rect`, `circle`, `ellipse`, `line`, `arrow`, `poly`, `star`, `grid`, `hatch`.
+    static func parseShape(_ text: String) throws -> [Path] {
+        let tokens = text.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
+        guard let kind = tokens.first?.lowercased() else { throw GeometryError("empty shape") }
+        var nums: [Double] = []
+        var opts: [String: Double] = [:]
+        for tok in tokens.dropFirst() {
+            if let eq = tok.firstIndex(of: "=") {
+                let k = String(tok[..<eq]).lowercased()
+                let vRaw = String(tok[tok.index(after: eq)...]).lowercased()
+                if k == "closed", vRaw == "true" || vRaw == "false" {
+                    opts[k] = vRaw == "true" ? 1.0 : 0.0
+                } else {
+                    guard let v = Double(vRaw), v.isFinite else { throw GeometryError("\(kind): bad option '\(tok)'") }
+                    opts[k] = v
+                }
+            } else {
+                guard let v = Double(tok), v.isFinite else { throw GeometryError("\(kind): expected number, got '\(tok)'") }
+                nums.append(v)
+            }
+        }
+        func requireCount(_ n: Int, usage: String) throws {
+            guard nums.count == n else { throw GeometryError("\(kind): expected \(usage)") }
+        }
+        func closedPolygon(_ pts: [ScreenPoint]) -> Path {
+            var p = Path(start: pts[0], closed: true)
+            for pt in pts.dropFirst() { p.segments.append(.line(pt, pressure: nil)) }
+            p.segments.append(.line(pts[0], pressure: nil))
+            return p
+        }
+        func ellipsePath(cx: Double, cy: Double, rx: Double, ry: Double) -> Path {
+            let left = ScreenPoint(x: cx - rx, y: cy)
+            let right = ScreenPoint(x: cx + rx, y: cy)
+            var p = Path(start: left, closed: true)
+            if let top = Arc(from: left, to: right, rx: rx, ry: ry, rotation: 0, large: false, sweep: true),
+               let bot = Arc(from: right, to: left, rx: rx, ry: ry, rotation: 0, large: false, sweep: true) {
+                p.segments.append(.arc(top))
+                p.segments.append(.arc(bot))
+            }
+            return p
+        }
+
+        switch kind {
+        case "rect":
+            try requireCount(4, usage: "rect x y w h [r=radius]")
+            let (x, y, w, h) = (nums[0], nums[1], nums[2], nums[3])
+            guard w > 0, h > 0 else { throw GeometryError("rect: width and height must be positive") }
+            let r = min(max(0, opts["r"] ?? 0), min(w, h) / 2)
+            if r <= 1e-6 {
+                return [closedPolygon([
+                    ScreenPoint(x: x, y: y), ScreenPoint(x: x + w, y: y),
+                    ScreenPoint(x: x + w, y: y + h), ScreenPoint(x: x, y: y + h),
+                ])]
+            }
+            let p0 = ScreenPoint(x: x + r, y: y)
+            let p1 = ScreenPoint(x: x + w - r, y: y)
+            let p2 = ScreenPoint(x: x + w, y: y + r)
+            let p3 = ScreenPoint(x: x + w, y: y + h - r)
+            let p4 = ScreenPoint(x: x + w - r, y: y + h)
+            let p5 = ScreenPoint(x: x + r, y: y + h)
+            let p6 = ScreenPoint(x: x, y: y + h - r)
+            let p7 = ScreenPoint(x: x, y: y + r)
+            var path = Path(start: p0, closed: true)
+            path.segments.append(.line(p1, pressure: nil))
+            if let a = Arc(from: p1, to: p2, rx: r, ry: r, rotation: 0, large: false, sweep: true) { path.segments.append(.arc(a)) }
+            path.segments.append(.line(p3, pressure: nil))
+            if let a = Arc(from: p3, to: p4, rx: r, ry: r, rotation: 0, large: false, sweep: true) { path.segments.append(.arc(a)) }
+            path.segments.append(.line(p5, pressure: nil))
+            if let a = Arc(from: p5, to: p6, rx: r, ry: r, rotation: 0, large: false, sweep: true) { path.segments.append(.arc(a)) }
+            path.segments.append(.line(p7, pressure: nil))
+            if let a = Arc(from: p7, to: p0, rx: r, ry: r, rotation: 0, large: false, sweep: true) { path.segments.append(.arc(a)) }
+            return [path]
+
+        case "circle":
+            try requireCount(3, usage: "circle cx cy r")
+            guard nums[2] > 0 else { throw GeometryError("circle: radius must be positive") }
+            return [ellipsePath(cx: nums[0], cy: nums[1], rx: nums[2], ry: nums[2])]
+
+        case "ellipse":
+            try requireCount(4, usage: "ellipse cx cy rx ry")
+            guard nums[2] > 0, nums[3] > 0 else { throw GeometryError("ellipse: radii must be positive") }
+            return [ellipsePath(cx: nums[0], cy: nums[1], rx: nums[2], ry: nums[3])]
+
+        case "line":
+            try requireCount(4, usage: "line x1 y1 x2 y2")
+            return [Path(start: ScreenPoint(x: nums[0], y: nums[1]), segments: [.line(ScreenPoint(x: nums[2], y: nums[3]), pressure: nil)])]
+
+        case "arrow":
+            try requireCount(4, usage: "arrow x1 y1 x2 y2 [head=size]")
+            let a = ScreenPoint(x: nums[0], y: nums[1]), b = ScreenPoint(x: nums[2], y: nums[3])
+            let dx = b.x - a.x, dy = b.y - a.y, len = hypot(dx, dy)
+            guard len > 1e-6 else { throw GeometryError("arrow: start and end points must differ") }
+            let head = opts["head"] ?? min(max(len * 0.22, 4), 18)
+            guard head > 0 else { throw GeometryError("arrow: head size must be positive") }
+            let ang = atan2(dy, dx)
+            let spread = 28.0 * .pi / 180.0
+            let w1 = ScreenPoint(x: b.x - head * cos(ang - spread), y: b.y - head * sin(ang - spread))
+            let w2 = ScreenPoint(x: b.x - head * cos(ang + spread), y: b.y - head * sin(ang + spread))
+            let shaft = Path(start: a, segments: [.line(b, pressure: nil)])
+            let tip = Path(start: w1, segments: [.line(b, pressure: nil), .line(w2, pressure: nil)])
+            return [shaft, tip]
+
+        case "poly", "polygon":
+            if nums.count >= 6 && nums.count.isMultiple(of: 2) && opts.isEmpty {
+                // Explicit vertex list `poly x1,y1 x2,y2 x3,y3 ...` (auto-closed).
+                let count = nums.count / 2
+                guard count <= 256 else { throw GeometryError("\(kind): at most 256 vertices allowed") }
+                let pts = (0..<count).map { ScreenPoint(x: nums[$0 * 2], y: nums[$0 * 2 + 1]) }
+                return [closedPolygon(pts)]
+            }
+            try requireCount(4, usage: "poly cx cy r sides [rot=deg] or poly x1,y1 x2,y2 x3,y3 ...")
+            let (cx, cy, r, sidesRaw) = (nums[0], nums[1], nums[2], nums[3])
+            let sides = Int(sidesRaw.rounded())
+            guard r > 0, (3...64).contains(sides), abs(Double(sides) - sidesRaw) < 1e-6 else {
+                throw GeometryError("\(kind): r must be positive and sides an integer 3..64")
+            }
+            let rot = (opts["rot"] ?? -90.0) * .pi / 180.0
+            let pts = (0..<sides).map { k -> ScreenPoint in
+                let theta = rot + Double(k) * (2 * .pi / Double(sides))
+                return ScreenPoint(x: cx + r * cos(theta), y: cy + r * sin(theta))
+            }
+            return [closedPolygon(pts)]
+
+        case "star":
+            try requireCount(5, usage: "star cx cy r1 r2 points [rot=deg]")
+            let (cx, cy, r1, r2, ptsRaw) = (nums[0], nums[1], nums[2], nums[3], nums[4])
+            let count = Int(ptsRaw.rounded())
+            guard r1 > 0, r2 > 0, (3...32).contains(count), abs(Double(count) - ptsRaw) < 1e-6 else {
+                throw GeometryError("star: radii must be positive and points an integer 3..32")
+            }
+            let rot = (opts["rot"] ?? -90.0) * .pi / 180.0
+            let total = count * 2
+            let pts = (0..<total).map { k -> ScreenPoint in
+                let theta = rot + Double(k) * (.pi / Double(count))
+                let rad = k.isMultiple(of: 2) ? r1 : r2
+                return ScreenPoint(x: cx + rad * cos(theta), y: cy + rad * sin(theta))
+            }
+            return [closedPolygon(pts)]
+
+        case "grid":
+            try requireCount(6, usage: "grid x y w h cols rows")
+            let (x, y, w, h) = (nums[0], nums[1], nums[2], nums[3])
+            let cols = Int(nums[4].rounded()), rows = Int(nums[5].rounded())
+            guard w > 0, h > 0, (1...50).contains(cols), (1...50).contains(rows) else {
+                throw GeometryError("grid: positive w/h and cols/rows in 1..50 required")
+            }
+            var out: [Path] = []
+            for c in 0...cols {
+                let px = x + w * Double(c) / Double(cols)
+                out.append(Path(start: ScreenPoint(x: px, y: y), segments: [.line(ScreenPoint(x: px, y: y + h), pressure: nil)]))
+            }
+            for r in 0...rows {
+                let py = y + h * Double(r) / Double(rows)
+                out.append(Path(start: ScreenPoint(x: x, y: py), segments: [.line(ScreenPoint(x: x + w, y: py), pressure: nil)]))
+            }
+            return out
+
+        case "hatch":
+            try requireCount(5, usage: "hatch x y w h step [angle=deg]")
+            let (x, y, w, h, step) = (nums[0], nums[1], nums[2], nums[3], nums[4])
+            guard w > 0, h > 0, step > 0 else { throw GeometryError("hatch: w, h and step must be positive") }
+            let angle = (opts["angle"] ?? 45.0) * .pi / 180.0
+            let dx = cos(angle), dy = sin(angle)
+            let nx = -dy, ny = dx
+            let corners = [
+                ScreenPoint(x: x, y: y), ScreenPoint(x: x + w, y: y),
+                ScreenPoint(x: x + w, y: y + h), ScreenPoint(x: x, y: y + h),
+            ]
+            let proj = corners.map { $0.x * nx + $0.y * ny }
+            guard let lo = proj.min(), let hi = proj.max() else { return [] }
+            let lineCount = Int(((hi - lo) / step).rounded(.down))
+            guard lineCount <= 120 else { throw GeometryError("hatch: too many lines (\(lineCount) > 120); increase step") }
+            var out: [Path] = []
+            var d = lo + step
+            while d < hi - 1e-6 {
+                // Clip line nx*X + ny*Y = d against [x, x+w] x [y, y+h].
+                var hits: [ScreenPoint] = []
+                if abs(ny) > 1e-9 {
+                    for ex in [x, x + w] {
+                        let ey = (d - nx * ex) / ny
+                        if ey >= y - 1e-6 && ey <= y + h + 1e-6 { hits.append(ScreenPoint(x: ex, y: min(max(ey, y), y + h))) }
+                    }
+                }
+                if abs(nx) > 1e-9 {
+                    for ey in [y, y + h] {
+                        let ex = (d - ny * ey) / nx
+                        if ex >= x - 1e-6 && ex <= x + w + 1e-6 { hits.append(ScreenPoint(x: min(max(ex, x), x + w), y: ey)) }
+                    }
+                }
+                // Deduplicate corner hits and take the two extreme endpoints along (dx, dy).
+                if hits.count >= 2 {
+                    let sorted = hits.sorted { ($0.x * dx + $0.y * dy) < ($1.x * dx + $1.y * dy) }
+                    if let p0 = sorted.first, let p1 = sorted.last, hypot(p1.x - p0.x, p1.y - p0.y) > 1e-4 {
+                        out.append(Path(start: p0, segments: [.line(p1, pressure: nil)]))
+                    }
+                }
+                d += step
+            }
+            if out.isEmpty {
+                out.append(Path(start: ScreenPoint(x: x, y: y + h / 2), segments: [.line(ScreenPoint(x: x + w, y: y + h / 2), pressure: nil)]))
+            }
+            return out
+
+        case "spline":
+            // Centripetal Catmull-Rom (α = 0.5, cusp/loop-free): `spline x1,y1 x2,y2 x3,y3 ... [closed=1]`.
+            guard nums.count >= 4, nums.count.isMultiple(of: 2) else {
+                throw GeometryError("spline: expected at least 2 coordinate pairs (spline x1,y1 x2,y2 ... [closed=1])")
+            }
+            let rawCount = nums.count / 2
+            guard rawCount <= 256 else { throw GeometryError("spline: at most 256 waypoints allowed") }
+            var pts: [ScreenPoint] = []
+            pts.reserveCapacity(rawCount)
+            for k in 0..<rawCount {
+                let pt = ScreenPoint(x: nums[k * 2], y: nums[k * 2 + 1])
+                if let last = pts.last, last.distance(to: pt) < 1e-9 { continue }
+                pts.append(pt)
+            }
+            let closedFlag = (opts["closed"] ?? 0) >= 0.5
+            if closedFlag, pts.count >= 2, pts.first!.distance(to: pts.last!) < 1e-9 {
+                pts.removeLast()
+            }
+            guard pts.count >= 2 else {
+                return [Path(start: pts.first ?? ScreenPoint(x: nums[0], y: nums[1]))]
+            }
+            if pts.count == 2 {
+                var path = Path(start: pts[0], closed: closedFlag)
+                path.segments.append(.line(pts[1], pressure: nil))
+                if closedFlag { path.segments.append(.line(pts[0], pressure: nil)) }
+                return [path]
+            }
+            var path = Path(start: pts[0], closed: closedFlag)
+            let n = pts.count
+            let spanCount = closedFlag ? n : (n - 1)
+            for i in 0..<spanCount {
+                let p0: ScreenPoint
+                let p1: ScreenPoint
+                let p2: ScreenPoint
+                let p3: ScreenPoint
+                if closedFlag {
+                    p0 = pts[(i - 1 + n) % n]
+                    p1 = pts[i % n]
+                    p2 = pts[(i + 1) % n]
+                    p3 = pts[(i + 2) % n]
+                } else {
+                    p1 = pts[i]
+                    p2 = pts[i + 1]
+                    p0 = i == 0 ? ScreenPoint(x: 2 * p1.x - p2.x, y: 2 * p1.y - p2.y) : pts[i - 1]
+                    p3 = i + 2 >= n ? ScreenPoint(x: 2 * p2.x - p1.x, y: 2 * p2.y - p1.y) : pts[i + 2]
+                }
+                let d01 = max(1e-6, p0.distance(to: p1).squareRoot())
+                let d12 = max(1e-6, p1.distance(to: p2).squareRoot())
+                let d23 = max(1e-6, p2.distance(to: p3).squareRoot())
+                let m1x = d12 * ((p1.x - p0.x) / d01 - (p2.x - p0.x) / (d01 + d12) + (p2.x - p1.x) / d12)
+                let m1y = d12 * ((p1.y - p0.y) / d01 - (p2.y - p0.y) / (d01 + d12) + (p2.y - p1.y) / d12)
+                let m2x = d12 * ((p2.x - p1.x) / d12 - (p3.x - p1.x) / (d12 + d23) + (p3.x - p2.x) / d23)
+                let m2y = d12 * ((p2.y - p1.y) / d12 - (p3.y - p1.y) / (d12 + d23) + (p3.y - p2.y) / d23)
+                let c1 = ScreenPoint(x: p1.x + m1x / 3.0, y: p1.y + m1y / 3.0)
+                let c2 = ScreenPoint(x: p2.x - m2x / 3.0, y: p2.y - m2y / 3.0)
+                path.segments.append(.cubic(c1, c2, p2))
+            }
+            return [path]
+
+        default:
+            throw GeometryError("unknown shape '\(kind)'")
+        }
     }
 
     /// "x,y x,y; x,y,p …": points joined by straight lines, `;` between strokes, an optional pressure per point.
@@ -612,7 +1188,10 @@ public enum StrokeGeometry {
             guard "MLHVCSQTAZ".contains(name.uppercased()) else { throw GeometryError("unknown path command \"\(name)\"") }
             guard !paths.isEmpty || command == 0x4D || command == 0x6D else { throw GeometryError("path data starts with M, not \(name)") }
             if command == 0x5A || command == 0x7A {
-                if open, current != start { paths[paths.count - 1].segments.append(.line(start, pressure: nil)) }
+                if open {
+                    if current != start { paths[paths.count - 1].segments.append(.line(start, pressure: nil)) }
+                    paths[paths.count - 1].closed = true
+                }
                 current = start
                 open = false
                 cubicControl = nil

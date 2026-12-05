@@ -23,6 +23,8 @@ swift build -c release
 | `trace` | 1 circle, 2 star (sharp corners), 3 open curve | F1 of coverage and precision is at least 0.9. Coverage is the share of the outline with ink within 3 pt; precision is the share of ink within 3 pt of the outline. |
 | `drag` | handle of 48, 24 or 12 pt | The handle's centre ends within 3 pt of the ring's centre. The handle keeps the offset it was grabbed at. |
 | `chase` | dot still, then 60, 180 and 400 pt/s | 5 hits. A click hits when it lands within the dot's 14 pt radius, judged where the dot was when the window handled the press. |
+| `scene` | 1 geometric shapes + baseline, 2 diamond/circle/pentagon/links | F1 ≥ 0.85 across the full scene and per-shape outline coverage ≥ 0.80. |
+| `regions` | 1–2 seeded regions including concave L-shape (bbox center outside) | Every target region clicked inside its polygon within ≤ 2× target clicks. |
 
 Positions, sizes and directions come from the seed (`--seeds 1,2,3`), so a seed gives the same task on every machine.
 `rcu-bench list` prints every task with its goal.
@@ -173,3 +175,36 @@ what a correct run leaves and what several wrong runs leave (a square for a circ
 rotation keyed once), and expects one pass and the rest to fail. The Blender tasks need Blender installed, and the
 TextEdit case uses the system's own RTF writer. The Word, OpenToonz and OpenRaster cases follow the formats' published
 structure; they are not yet files exported by those apps, so a task's first real run is also a check of its verifier.
+
+### Non-intrusion watcher (`arena_watch.py`)
+
+To compare `ras-computer-use` head-to-head against other macOS computer-use drivers on non-intrusion as well as speed
+and task fidelity, `scripts/host-bench/arena_watch.py` runs a read-only desktop monitor alongside any benchmark trial
+without requiring macOS Input Monitoring permission:
+
+- **`focus_steal_count` and `focus_steal_ms`:** polls the window server's true frontmost process (`_SLPSGetFrontProcess`
+  and `GetProcessPID`) against a sentinel PID (defaults to the frontmost app when the watcher starts).
+- **`cursor_hijack_pt` and `cursor_max_displacement_pt`:** reads pointer movement via read-only CoreGraphics
+  (`CGEventGetLocation(CGEventCreate(NULL))`, no `CGEventTap`), filtering sub-point jitter.
+- **`clipboard_clobber` and `clipboard_restored`:** compares `NSPasteboard.generalPasteboard.changeCount` and a
+  start/end SHA-256 digest of the pasteboard without ever logging or returning clipboard content, distinguishing drivers
+  that restore the user's clipboard after pasting from those that overwrite it.
+
+```bash
+python3 -I scripts/host-bench/arena_watch.py --selftest
+python3 -I scripts/host-bench/arena_watch.py --duration 30 --out /tmp/arena-watch.json
+```
+
+### Multi-layer RCU 3.0 speed harness (L0 / L1 / L2)
+
+To separate raw engine latency from host-LLM turn and token cost across iterative optimization cycles, `scripts/host-bench/` adds a three-layer benchmark suite over five stock-app + canvas archetypes (`--suite rcu3`: `preview-menu`, `form-grid`, `cross-transfer`, `textedit-files`, `canvas-scene`):
+
+- **L0 micro-benchmark (`micro_bench.py`):** persistent MCP JSON-RPC harness measuring cold/warm `PrivateCopy` startup, `look()` latency and token counts (`default`, `menu:true`, `image:true`, `overlay:grid+marks`, `overlay:canvas`), and 1-step / 10-step `act()` timings.
+- **L1 deterministic oracle (`hostbench.py oracle --version v2|v3 --arena-watch`):** replays fixed minimal v2 and v3 programs through `bridge.py` and disk verifiers with zero LLM variance, measuring the exact engine + API turn floor and verifying zero non-intrusion violations.
+- **L2 live host-LLM (`workflow.js` + `costmodel.py` + `scoreboard.py`):** measures end-to-end wall time, turns, input/output tokens, and cold vs. warm (verified skill replay) speedups in separate columns; competitor baselines (Claude CU / Codex CU) are explicitly marked as model estimates `(E)` unless measured directly under the same disk verifiers and `arena_watch.py`.
+
+```bash
+python3 -I scripts/host-bench/micro_bench.py --selftest
+python3 -I scripts/host-bench/scoreboard.py --selftest
+python3 -I scripts/host-bench/hostbench.py oracle --suite rcu3 --version v3 --arena-watch
+```

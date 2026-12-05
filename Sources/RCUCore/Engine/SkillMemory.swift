@@ -149,38 +149,58 @@ public final class SkillMemory: @unchecked Sendable {
     /// different object) makes the goal a different task.
     static let fillerWords = ["exactly", "just", "please", "the", "a", "an", "simply", "also", "then", "both", "following", "precisely", "new"]
 
+    private final class RegexCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (NSRegularExpression, [String])?] = [:]
+
+        func get(_ key: String, build: () -> (NSRegularExpression, [String])?) -> (NSRegularExpression, [String])? {
+            if let hit = lock.withLock({ entries[key] }) { return hit }
+            let built = build()
+            lock.withLock {
+                if entries.count >= 256 { entries.removeAll(keepingCapacity: true) }
+                entries[key] = built
+            }
+            return built
+        }
+    }
+
+    private static let regexCache = RegexCache()
+
     /// Builds an anchored regex from a template like "set the foreground colour to {hex}". `loose` lets up to two filler
-    /// words stand between any two template words.
+    /// words stand between any two template words. Compiled patterns are cached for fast repeated skill matching.
     static func regex(for template: String, loose: Bool = false, appNames: [String]? = nil) -> (NSRegularExpression, [String])? {
         let norm = normalize(template, appNames: appNames)
-        func literal(_ text: String) -> String {
-            guard loose else { return NSRegularExpression.escapedPattern(for: text) }
-            let gap = "\\s+(?:(?:" + fillerWords.joined(separator: "|") + ")\\s+){0,2}"
-            return text.components(separatedBy: " ").map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: gap)
-        }
-        var pattern = "^"
-        var names: [String] = []
-        var rest = Substring(norm)
-        while let open = rest.firstIndex(of: "{"), let close = rest[open...].firstIndex(of: "}") {
-            var before = String(rest[..<open])
-            var after = rest[rest.index(after: close)...]
-            // A quoted placeholder ("{label}") also matches its value without the quotes: planners drop them when they
-            // restate a goal as a procedure call.
-            let quoted = before.hasSuffix("\"") && after.hasPrefix("\"")
-            if quoted {
-                before.removeLast()
-                after = after.dropFirst()
+        let cacheKey = (loose ? "1|" : "0|") + norm
+        return regexCache.get(cacheKey) {
+            func literal(_ text: String) -> String {
+                guard loose else { return NSRegularExpression.escapedPattern(for: text) }
+                let gap = "\\s+(?:(?:" + fillerWords.joined(separator: "|") + ")\\s+){0,2}"
+                return text.components(separatedBy: " ").map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: gap)
             }
-            pattern += literal(before)
-            let name = String(rest[rest.index(after: open)..<close])
-            guard name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil else { return nil }
-            names.append(name)
-            pattern += quoted ? "\"?(.+?)\"?" : "(.+?)"
-            rest = after
+            var pattern = "^"
+            var names: [String] = []
+            var rest = Substring(norm)
+            while let open = rest.firstIndex(of: "{"), let close = rest[open...].firstIndex(of: "}") {
+                var before = String(rest[..<open])
+                var after = rest[rest.index(after: close)...]
+                // A quoted placeholder ("{label}") also matches its value without the quotes: planners drop them when they
+                // restate a goal as a procedure call.
+                let quoted = before.hasSuffix("\"") && after.hasPrefix("\"")
+                if quoted {
+                    before.removeLast()
+                    after = after.dropFirst()
+                }
+                pattern += literal(before)
+                let name = String(rest[rest.index(after: open)..<close])
+                guard name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil else { return nil }
+                names.append(name)
+                pattern += quoted ? "\"?(.+?)\"?" : "(.+?)"
+                rest = after
+            }
+            pattern += literal(String(rest)) + "$"
+            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+            return (re, names)
         }
-        pattern += literal(String(rest)) + "$"
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
-        return (re, names)
     }
 
     /// Parameters of `goal` under `template`, or nil when the goal does not fit the template.
@@ -242,29 +262,51 @@ public final class SkillMemory: @unchecked Sendable {
     }
 
     /// The template for a verified goal, built from the goal itself: each planned parameter value found in the goal
-    /// (as a whole word) becomes its placeholder; values not in the goal stay fixed. Nil unless extraction round-trips.
-    /// `order` lists parameter names by first use in the program, so equal values (two "200"s) pair with their
-    /// occurrences in the goal in the same order.
+    /// (as a whole word) becomes its placeholder, and placeholders already written in an explicit `act` template
+    /// (`template: Export to {path}`) stay parameterized; values not in the goal stay fixed. Nil unless extraction
+    /// round-trips. `order` lists parameter names by first use in the program, so equal values (two "200"s) pair with
+    /// their occurrences in the goal in the same order.
     public static func learnTemplate(goal: String, params: [String: String], order: [String] = [], appNames: [String]? = nil) -> (template: String, fixed: [String: String])? {
         var template = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !template.isEmpty else { return nil }
         var fixed: [String: String] = [:]
         var used: [String: String] = [:]
+        var alreadyParameterized = false
         func rank(_ n: String) -> Int { order.firstIndex(of: n) ?? Int.max }
         for (name, value) in params.sorted(by: { ($0.value.count, -rank($0.key)) > ($1.value.count, -rank($1.key)) }) {
+            guard !value.isEmpty, name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil else {
+                fixed[name] = value
+                continue
+            }
+            let placeholder = "{\(name)}"
+            if template.contains(placeholder) {
+                used[name] = value
+                alreadyParameterized = true
+                continue
+            }
             let pattern = "(?<![\\p{L}\\p{N}{])" + NSRegularExpression.escapedPattern(for: value) + "(?![\\p{L}\\p{N}}])"
-            guard !value.isEmpty, name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil,
-                  let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
                   let m = re.firstMatch(in: template, range: NSRange(template.startIndex..., in: template)),
                   let r = Range(m.range, in: template) else {
                 fixed[name] = value
                 continue
             }
-            template.replaceSubrange(r, with: "{\(name)}")
+            template.replaceSubrange(r, with: placeholder)
             used[name] = value
         }
-        guard let extracted = extract(template: template, goal: goal, appNames: appNames), extracted.count == used.count,
+        let sampleGoal = alreadyParameterized ? Program.substitute(template, used) : goal
+        guard let extracted = extract(template: template, goal: sampleGoal, appNames: appNames), extracted.count == used.count,
               used.allSatisfy({ extracted[$0.key]?.caseInsensitiveCompare($0.value) == .orderedSame }) else { return nil }
         return (template, fixed)
+    }
+
+    /// Builds and verifies a reusable template for an explicit `act` program whose outcome was proven.
+    /// Returns nil unless the program carries a non-generic `template:` whose placeholders round-trip cleanly.
+    public static func learnExplicitTemplate(program: Program, inputs: [String: String] = [:], appNames: [String]? = nil) -> (template: String, fixed: [String: String])? {
+        guard let raw = program.template?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw.lowercased() != "act" else { return nil }
+        let combined = program.params.merging(inputs) { _, input in input }
+        return learnTemplate(goal: raw, params: combined, appNames: appNames)
     }
 
     /// The best skill for a goal, with parameters extracted from the goal text. Demoted skills are passed over.
@@ -274,6 +316,36 @@ public final class SkillMemory: @unchecked Sendable {
                 if let v = app.version, let sv = skill.appVersion, v != sv { continue }
                 if let l = language, let sl = skill.language, l != sl { continue }
                 if let params = Self.extract(template: skill.template, goal: goal, appNames: Self.names(of: app)) { return (skill, params) }
+            }
+            return nil
+        }
+    }
+
+    /// Direct template-name match for parameterized zero-LLM `call "<template>"` invocations whose `{param}` values
+    /// are supplied in `inputs` (e.g. `call "Export to {path}"` with `inputs: {"path": "/tmp/out.png"}`).
+    public func matchTemplate(_ templateQuery: String, inputs: [String: String], app: AppRef, language: String?) -> (Skill, [String: String])? {
+        let appNames = Self.names(of: app)
+        let wanted = Self.normalize(templateQuery, appNames: appNames)
+        guard !wanted.isEmpty else { return nil }
+        return lock.withLock {
+            for skill in Self.ranked(load(Self.key(app))) {
+                if let v = app.version, let sv = skill.appVersion, v != sv { continue }
+                if let l = language, let sl = skill.language, l != sl { continue }
+                guard Self.normalize(skill.template, appNames: appNames) == wanted else { continue }
+                guard let (_, names) = Self.regex(for: skill.template, loose: false, appNames: appNames) else { continue }
+                var bound: [String: String] = [:]
+                var allBound = true
+                for name in names {
+                    if let val = inputs[name], !val.isEmpty {
+                        bound[name] = val
+                    } else if let def = skill.program.params[name], !def.isEmpty {
+                        bound[name] = def
+                    } else {
+                        allBound = false
+                        break
+                    }
+                }
+                if allBound { return (skill, bound) }
             }
             return nil
         }

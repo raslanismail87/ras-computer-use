@@ -20,6 +20,12 @@ public enum BenchDriver {
         case .chase:
             let n = task.chase?.hitsWanted ?? 5
             return ("Click the moving orange dot on the canvas \(n) times.", "the window shows \"Hits: \(n) of \(n)\"")
+        case .scene:
+            let names = (task.scene?.shapes.map(\.name) ?? []).joined(separator: ", ")
+            return ("Trace all grey geometric shapes (\(names)) on the canvas as closely as you can.", nil)
+        case .regions:
+            let n = task.regions?.targets.count ?? 3
+            return ("Click inside each of the \(n) red geometric regions on the canvas.", "the window shows \"Hits: \(n) of \(n)\"")
         }
     }
 
@@ -32,6 +38,15 @@ public enum BenchDriver {
         }
         if let drag = task.drag {
             return Program(text: "1 drag \(point(drag.start)) \(point(drag.target))", inputs: [:])
+        }
+        if let scene = task.scene {
+            let combined = scene.shapes.map(\.path).joined(separator: " ")
+            return Program(text: "1 draw \(canvasTarget) \"{path}\" box=\(f(c.x)),\(f(c.y)),\(f(c.width)),\(f(c.height)) fit=stretch",
+                           inputs: ["path": combined])
+        }
+        if let regions = task.regions {
+            let lines = regions.targets.enumerated().map { idx, t in "\(idx + 1) click \(point(t.seedPoint))" }
+            return Program(text: lines.joined(separator: "\n"), inputs: [:])
         }
         return nil
     }

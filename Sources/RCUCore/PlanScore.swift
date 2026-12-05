@@ -156,19 +156,36 @@ public enum PlanScore {
     /// which refs exist; without one (none given, or a few lines of one) nothing is judged.
     static func unknownRefs(_ p: Program, observation: String) -> [String] {
         var named: [String] = []
-        func add(_ t: Target?) { if let ref = t?.ref { named.append(ref) } }
+        func add(_ t: Target?) {
+            guard let t else { return }
+            if let ref = t.ref { named.append(ref) }
+            if let scope = t.scope {
+                switch scope {
+                case .inside(let inner), .spatial(_, let inner): add(inner)
+                case .ordinal, .cell: break
+                }
+            }
+            for fb in t.fallbacks { add(fb) }
+        }
         func add(_ c: Condition?) {
             switch c {
-            case .exists(let t)?, .gone(let t)?, .valueEquals(let t, _)?, .contains(let t, _)?, .focused(let t)?, .colorIs(let t, _)?: add(t)
-            case .regionChanged(let t)?, .styled(let t, _, _)?: add(t)
-            case .all(let cs)?: cs.forEach { add($0) }
+            case .exists(let t)?, .gone(let t)?, .valueEquals(let t, _)?, .contains(let t, _)?, .focused(let t)?,
+                 .colorIs(let t, _)?, .regionColor(let t, _)?:
+                add(t)
+            case .regionChanged(let t)?, .styled(let t, _, _)?, .ocrContains(let t, _)?:
+                add(t)
+            case .all(let cs)?, .any(let cs)?:
+                cs.forEach { add($0) }
+            case .not(let inner)?:
+                add(inner)
             default: break
             }
         }
-        for step in p.steps + p.handlers.flatMap(\.steps) {
+        for step in PlanDSL.allSteps(p) {
             add(step.target)
             add(step.to)
             add(step.expect)
+            add(step.guardCondition)
         }
         p.handlers.forEach { add($0.when) }
         add(p.doneWhen)
@@ -217,7 +234,7 @@ public enum PlanScore {
                         i += 2
                         continue
                     }
-                    if (b == 0x65 || b == 0x77), i == 0 || !Self.alphanumeric(bytes[i - 1]), i + 1 < bytes.count, Self.digit(bytes[i + 1]) {
+                    if (b == 0x65 || b == 0x77 || b == 0x6D), i == 0 || !Self.alphanumeric(bytes[i - 1]), i + 1 < bytes.count, Self.digit(bytes[i + 1]) {
                         var end = i + 1, n = 0
                         while end < bytes.count, Self.digit(bytes[end]) {
                             if end - i <= Self.maxDigits { n = n * 10 + Int(bytes[end] - 0x30) }
@@ -248,6 +265,11 @@ public enum PlanScore {
                     for f in elements { spans.append(f...(f + width - 1)) }
                     if ellipsis, let low = elements.min() { openFrom = min(openFrom ?? low, low) }
                 } else if text.contains(" rows × "), let n = Self.number(before: " columns", in: text) {
+                    columns = n
+                } else if let xPos = text.range(of: "×"),
+                          let afterX = text[xPos.upperBound...].split(maxSplits: 1, whereSeparator: { !$0.isNumber }).first,
+                          let n = Int(afterX),
+                          text[..<xPos.lowerBound].last?.isNumber == true {
                     columns = n
                 }
             }
@@ -304,8 +326,7 @@ public enum PlanScore {
     /// step, or a table (a preview with more than one cell) handed to a paste or type step. An input used elsewhere,
     /// such as a caption that is typed, says nothing about a size the goal asks for.
     static func takesSizedData(_ p: Program, from inputs: [String]) -> Bool {
-        let r = p.resolved
-        let steps = r.steps + r.handlers.flatMap(\.steps)
+        let steps = PlanDSL.allSteps(p.resolved)
         return inputs.contains { entry in
             guard let name = inputName(entry) else { return false }
             let value = inputValue(entry)
@@ -410,6 +431,7 @@ public enum PlanScore {
     /// counts with what it really covers: a curve or an arc bulges past the points it ends at, and a curve's control
     /// points lie outside it.
     static func bounds(ofPathData data: String) -> ScreenRect? {
+        if let rect = StrokeGeometry.bounds(of: data) { return rect }
         var cover = Cover()
         guard data.range(of: "[MLHVCSQTAZmlhvcsqtaz]", options: .regularExpression) != nil else {
             for part in data.components(separatedBy: CharacterSet(charactersIn: "; \n\t")) {
@@ -808,7 +830,15 @@ public enum PlanScore {
     public static func uncheckedFormats(_ p: Program, goal: String) -> [String] {
         let wanted = formats(goal)
         guard !wanted.isEmpty else { return [] }
-        let conditions = (p.doneWhen?.parts ?? []) + p.steps.flatMap { $0.expect?.parts ?? [] }
+        func flatten(_ c: Condition?) -> [Condition] {
+            guard let c else { return [] }
+            switch c {
+            case .all(let cs), .any(let cs): return cs.flatMap { flatten($0) }
+            case .not: return [] // A negated format check does not prove the positive trait.
+            default: return [c]
+            }
+        }
+        let conditions = flatten(p.doneWhen) + PlanDSL.allSteps(p).flatMap { flatten($0.expect) }
         func words(_ trait: TextStyle.Trait) -> [String] {
             switch trait {
             case .bold: return ["bold", "fett"]
@@ -839,17 +869,26 @@ public enum PlanScore {
 
     /// Whether a program needs the visual judge: a mark target or a check question anywhere.
     public static func usesVisualJudge(_ p: Program) -> Bool {
-        func target(_ t: Target?) -> Bool { t?.mark != nil }
+        func target(_ t: Target?) -> Bool {
+            guard let t else { return false }
+            return !t.hasNoVisualQuery
+        }
         func condition(_ c: Condition?) -> Bool {
             switch c {
             case .check?: return true
-            case .exists(let t)?, .gone(let t)?, .valueEquals(let t, _)?, .contains(let t, _)?, .focused(let t)?, .colorIs(let t, _)?: return target(t)
-            case .all(let cs)?: return cs.contains { condition($0) }
+            case .exists(let t)?, .gone(let t)?, .valueEquals(let t, _)?, .contains(let t, _)?, .focused(let t)?,
+                 .colorIs(let t, _)?, .regionColor(let t, _)?:
+                return target(t)
+            case .regionChanged(let t)?, .styled(let t, _, _)?, .ocrContains(let t, _)?:
+                return target(t)
+            case .all(let cs)?, .any(let cs)?: return cs.contains { condition($0) }
+            case .not(let inner)?: return condition(inner)
             default: return false
             }
         }
-        let steps = p.steps + p.handlers.flatMap(\.steps)
-        return steps.contains { target($0.target) || target($0.to) || condition($0.expect) } || condition(p.doneWhen) || p.handlers.contains { condition($0.when) }
+        let steps = PlanDSL.allSteps(p)
+        return steps.contains { target($0.target) || target($0.to) || condition($0.expect) || condition($0.guardCondition) }
+            || condition(p.doneWhen) || p.handlers.contains { condition($0.when) }
     }
 
     static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField"]
@@ -888,15 +927,23 @@ public enum PlanScore {
                     out.append(String(header))
                 }
             }
+            if let scope = t.scope {
+                switch scope {
+                case .inside(let inner), .spatial(_, let inner): out += target(inner)
+                case .cell(let row, let col): out += [row, col].compactMap { $0 }
+                case .ordinal: break
+                }
+            }
+            for fb in t.fallbacks { out += target(fb) }
             return out
         }
-        let r = p.resolved
-        let steps = r.steps + r.handlers.flatMap(\.steps)
+        let steps = PlanDSL.allSteps(p.resolved)
         var parts: [String] = []
         for s in steps where counts(s) {
             if let text = s.text { parts.append(text) }
             for (key, value) in (s.options ?? [:]).sorted(by: { $0.key < $1.key }) { parts.append("\(key)=\(value)") }
             parts += s.menu ?? []
+            parts += (s.menuFallbacks ?? []).flatMap { $0 }
             parts += target(s.target) + target(s.to)
         }
         return parts.joined(separator: "\n").lowercased()
@@ -961,17 +1008,33 @@ public enum PlanScore {
 
     /// The name an observation line gives a ref (`e5 AXButton "Neues Dokument"`).
     static func label(of ref: String, in observation: String) -> String? {
-        let re = try! NSRegularExpression(pattern: "(?m)^\\s*" + NSRegularExpression.escapedPattern(for: ref) + #" AX[A-Za-z/]+ "((?:[^"\\]|\\.)*)""#)
+        let escaped = NSRegularExpression.escapedPattern(for: ref)
         let ns = observation as NSString
-        guard let m = re.firstMatch(in: observation, range: NSRange(location: 0, length: ns.length)) else { return nil }
-        return ns.substring(with: m.range(at: 1))
+        if let re = try? NSRegularExpression(pattern: "(?m)^\\s*" + escaped + #" [A-Za-z/]+ "((?:[^"\\]|\\.)*)""#),
+           let m = re.firstMatch(in: observation, range: NSRange(location: 0, length: ns.length)) {
+            return ns.substring(with: m.range(at: 1))
+        }
+        if let re = try? NSRegularExpression(pattern: "(?m)^\\s*(?:btn|chk|radio):.*?(?<![A-Za-z0-9])" + escaped + #"\*?"((?:[^"\\]|\\.)*)""#),
+           let m = re.firstMatch(in: observation, range: NSRange(location: 0, length: ns.length)) {
+            return ns.substring(with: m.range(at: 1))
+        }
+        return nil
     }
 
     static func role(of ref: String, in observation: String) -> String? {
-        let re = try! NSRegularExpression(pattern: "(?m)^\\s*" + NSRegularExpression.escapedPattern(for: ref) + " (AX[A-Za-z]+)")
+        let escaped = NSRegularExpression.escapedPattern(for: ref)
         let ns = observation as NSString
-        guard let m = re.firstMatch(in: observation, range: NSRange(location: 0, length: ns.length)) else { return nil }
-        return ns.substring(with: m.range(at: 1))
+        if let re = try? NSRegularExpression(pattern: "(?m)^\\s*" + escaped + " ([A-Za-z]+)"),
+           let m = re.firstMatch(in: observation, range: NSRange(location: 0, length: ns.length)) {
+            let tok = ns.substring(with: m.range(at: 1))
+            if tok.hasPrefix("AX") { return tok }
+            if let mapped = ObservationRenderer.axRole(tok) { return mapped }
+        }
+        if let re = try? NSRegularExpression(pattern: "(?m)^\\s*(btn|chk|radio):.*?(?<![A-Za-z0-9])" + escaped + #"(?![0-9])"#),
+           let m = re.firstMatch(in: observation, range: NSRange(location: 0, length: ns.length)) {
+            return ObservationRenderer.axRole(ns.substring(with: m.range(at: 1)))
+        }
+        return nil
     }
 
     /// Digit runs with grouping separators removed ("7.006.561" → "7006561"), and with `parts` their pieces too.
@@ -990,12 +1053,13 @@ public enum PlanScore {
     static func expectedValues(_ p: Program) -> [String] {
         func values(_ c: Condition?) -> [String] {
             switch c {
-            case .valueEquals(_, let v)?, .contains(_, let v)?: return [v]
-            case .all(let cs)?: return cs.flatMap { values($0) }
+            case .valueEquals(_, let v)?, .contains(_, let v)?, .ocrContains(_, let v)?: return [v]
+            case .all(let cs)?, .any(let cs)?: return cs.flatMap { values($0) }
+            case .not(let inner)?: return values(inner)
             default: return []
             }
         }
-        return p.steps.flatMap { values($0.expect) } + values(p.doneWhen)
+        return PlanDSL.allSteps(p).flatMap { values($0.expect) } + values(p.doneWhen)
     }
 
     /// FNV-1a of the program text: identifies a candidate in diagnostics without revealing it.

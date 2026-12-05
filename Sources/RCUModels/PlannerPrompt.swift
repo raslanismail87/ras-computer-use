@@ -124,7 +124,7 @@ enum PlannerPrompt {
         }
         var lists: Bool { finder || asks(#"\b(renam\w*|umbenenn\w*|benenn\w*)\b"#) }
         var keypad: Bool {
-            guard let re = try? NSRegularExpression(pattern: #"AXButton "\d""#) else { return false }
+            guard let re = try? NSRegularExpression(pattern: #"(?:(?:AXButton|btn) |e\d+\*?)"\d""#) else { return false }
             return re.numberOfMatches(in: observation, range: NSRange(observation.startIndex..., in: observation)) >= 6
         }
         var asksForDrawing: Bool {

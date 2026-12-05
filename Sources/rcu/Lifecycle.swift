@@ -32,10 +32,14 @@ enum Lifecycle {
         }
     }
 
-    /// Revokes every running operation and waits (bounded) until they have ended. False when input was still going
-    /// out after `timeoutMs`.
+    /// Revokes every running operation, waits (bounded) until they have ended, settles any background-focused apps,
+    /// and cleans up any RCU-owned assistive attributes (VoiceOver-safe).
+    /// False when input was still going out after `timeoutMs`.
     static func quiesce(reason: String, timeoutMs: Int = quiesceMs) async -> Bool {
-        await OperationRegistry.shared.stop(reason: reason, timeoutMs: timeoutMs)
+        let quiet = await OperationRegistry.shared.stop(reason: reason, timeoutMs: timeoutMs)
+        await desktop.settleAll()
+        await desktop.cleanupAssistiveClients()
+        return quiet
     }
 
     private static func stop(signal number: Int32) {
@@ -59,8 +63,15 @@ enum Lifecycle {
         lock.withLock { exitsByItself = true }
         let context = OperationContext()
         defer { context.signal.revoke("finished") }
-        return try await OperationRegistry.shared.track(context) {
-            try await OperationContext.$current.withValue(context) { try await work() }
+        do {
+            let result = try await OperationRegistry.shared.track(context) {
+                try await OperationContext.$current.withValue(context) { try await work() }
+            }
+            await desktop.cleanupAssistiveClients()
+            return result
+        } catch {
+            await desktop.cleanupAssistiveClients()
+            throw error
         }
     }
 }

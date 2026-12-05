@@ -139,93 +139,82 @@ public struct ToolDefinition: Sendable {
 }
 
 public enum ToolCatalog {
-    static let appProperty: JSONValue = ["type": "string", "description": "App name (as shown, in any of the system's languages), bundle id or pid. Default: the frontmost app."]
+    static let appProperty: JSONValue = ["type": "string"]
     static let allowProperty: JSONValue = [
         "type": "array",
         "items": ["type": "string", "enum": ["delete", "overwrite", "send", "purchase", "discard", "quit", "system", "settings"]],
-        "description": "Irreversible action classes the user has explicitly approved for this call. Without them such steps stop and ask.",
     ]
     static let inputsProperty: JSONValue = [
         "type": "object",
         "additionalProperties": ["type": "string"],
-        "description": "Named values (a table as tab-separated rows, a long text, path data). Refer to one as {name}; names are letters, digits and _.",
     ]
     static let budgetProperty: JSONValue = [
         "type": "integer", "minimum": 1000, "maximum": .number(Double(GoalArguments.maxBudgetMs)),
-        "description": .string("Time the run may take, in milliseconds (default \(GoalArguments.defaultBudgetMs))."),
+    ]
+    static let foregroundProperty: JSONValue = [
+        "type": "boolean",
     ]
 
     public static let all: [ToolDefinition] = [
         ToolDefinition(
             name: "do", title: "Do a task in a Mac app",
-            description: """
-            Hand a whole task to the server's own small planning model: it observes, plans, acts and checks inside ONE \
-            call (it needs a model key; `rcu doctor` says whether one is set). You plan better than it does and you \
-            know what the user wants: prefer `look` and `act`, and keep `do` for a short, self-contained routine task \
-            whose steps you do not care about. Put the entire task in `goal` with every value it needs; pass bulk data \
-            (table rows, long text) in `inputs` and name it in the goal as {name}. Repeated tasks with the same wording \
-            replay from memory without model calls. Returns status, the steps taken and timing: `succeeded` means the \
-            checks its plan wrote held (`verification: answer_shown` for a question: the answer is what the app shows, \
-            read from the screen and not checked), not that you have seen the result: confirm what matters with `look`. \
-            `needs_help` with `verification: unverified` means the steps ran but nothing proved the outcome; \
-            `needs_confirmation` means an irreversible step (delete, overwrite, send, buy) needs the user's approval \
-            via `allow`. A call still working after about 55 s returns a job id for `job`.
-            """,
+            description: "Delegate a short task to the internal planner (needs model key/local URL). Prefer look+act.",
             inputSchema: [
                 "type": "object",
                 "properties": [
-                    "goal": ["type": "string", "description": "The complete task in natural language, including file names and values."],
+                    "goal": ["type": "string"],
                     "app": appProperty,
-                    "success_criterion": ["type": "string", "description": "Optional extra condition that must hold at the end."],
+                    "success_criterion": ["type": "string"],
                     "inputs": inputsProperty,
                     "allow": allowProperty,
-                    "foreground": ["type": "boolean", "description": "Send pointer and key input as real input from the start: the app comes to the front and the real pointer and keyboard are used. Accessibility actions (presses, value writes, text inserted into AppKit fields) are still used where they apply. For an app that ignores background input; without it, input that shows no effect stays in the background."],
+                    "foreground": foregroundProperty,
                     "time_budget_ms": budgetProperty,
-                    "max_steps": ["type": "integer", "minimum": 1, "maximum": .number(Double(GoalArguments.maxSteps)),
-                                  "description": .string("Most steps the run may execute (default \(GoalArguments.defaultDoSteps)).")],
+                    "max_steps": ["type": "integer", "minimum": 1, "maximum": .number(Double(GoalArguments.maxSteps))],
                 ],
                 "required": ["goal"],
                 "additionalProperties": false,
             ],
-            readOnly: false, alwaysLoad: true),
+            readOnly: false, alwaysLoad: false),
         ToolDefinition(
             name: "look", title: "Look at a Mac app",
-            description: """
-            Read a macOS app's windows and controls as compact text, in milliseconds, without screenshots or model \
-            calls: one line per control with its ref (e12), role, label, value and state; windows are w1, w2. The \
-            window in use, dialogs and panels are listed with their controls, the app's other documents by their \
-            titles (`all_windows: true` lists those too). `find: "text"` returns only the lines that show the text \
-            (a label, a value, a role), with where they are, and the menu commands that show it: the quick way to a \
-            control in a crowded window. A ref \
-            keeps naming the same element for the whole session, so use refs in `act` and go on using them: every \
-            `act` result reports what changed, and you rarely need to look twice at one app. `menu: true` adds the \
-            app's menu commands by the names it shows (for `menu` steps). `image: true` adds a JPEG of the focused \
-            window (it works for windows in the background), for what text cannot tell: a canvas, a colour, a layout. \
-            `query` has a small model answer a question from the text instead (it needs a model key).
-            """,
+            description: "Read app windows/controls as compact text with refs (e#, w#, m#); no key needed. Supports canvas, zoom, probe, topology. Rarely call twice: act returns diffs.",
             inputSchema: [
                 "type": "object",
                 "properties": [
                     "app": appProperty,
-                    "query": ["type": "string", "description": "A question answered from the observation text (one fast model call)."],
-                    "image": ["type": "boolean", "description": "Also return a JPEG of the app's focused window."],
-                    "menu": ["type": "boolean", "description": "Include the app's menu commands."],
-                    "focused_only": ["type": "boolean", "description": "Only the focused window."],
-                    "all_windows": ["type": "boolean", "description": "List the controls of every window, including documents that are not in use."],
-                    "find": ["type": "string", "description": "Return only the lines (and menu commands) that show this text, each under the lines that say where it is. No model call."],
-                    "budget": ["type": "integer", "minimum": 200, "maximum": 20000, "description": "Token budget for the text (default 3000)."],
+                    "query": ["type": "string"],
+                    "image": ["type": "boolean"],
+                    "menu": ["type": "boolean"],
+                    "focused_only": ["type": "boolean"],
+                    "all_windows": ["type": "boolean"],
+                    "find": ["type": "string"],
+                    "budget": ["type": "integer", "minimum": 200, "maximum": 20000],
+                    "region": ["type": "string", "description": "[canvas:]x,y,w,h"],
+                    "overlay": ["type": "string", "enum": ["none", "grid", "marks", "grid+marks", "canvas", "canvas+grid"]],
+                    "under": ["type": "string"],
+                    "canvas_rect": ["type": "string"],
+                    "zoom": ["type": "integer", "enum": [2, 4]],
+                    "probe": ["type": "array", "maxItems": 32, "items": ["type": "string"]],
+                    "topology": [
+                        "oneOf": [
+                            ["type": "boolean"],
+                            [
+                                "type": "object",
+                                "properties": [
+                                    "gap_px": ["type": "integer", "minimum": 1, "maximum": 64],
+                                    "preview_fill": ["type": "string"],
+                                ],
+                                "additionalProperties": false,
+                            ],
+                        ],
+                    ],
                 ],
                 "additionalProperties": false,
             ],
             readOnly: true, alwaysLoad: true),
         ToolDefinition(
             name: "ask", title: "Ask about what a Mac app shows",
-            description: """
-            Have a small vision model answer typed questions about what an app's focused window visibly shows (yes/no, \
-            choose one option, or a score on a scale), from one screenshot in about a second (it needs a model key). \
-            All questions go in one call. It can be wrong about fine detail: for text, values and formatting use \
-            `look`, and to see for yourself use `look` with `image: true`.
-            """,
+            description: "Answer visual yes_no/choice/score questions on focused window (returns JPEG if no vision model).",
             inputSchema: [
                 "type": "object",
                 "properties": [
@@ -237,8 +226,7 @@ public enum ToolCatalog {
                             "properties": [
                                 "kind": ["type": "string", "enum": ["yes_no", "choice", "score"]],
                                 "question": ["type": "string"],
-                                "options": ["type": "array", "items": ["type": "string"],
-                                            "description": "Options for choice; ordered levels (low to high) for score."],
+                                "options": ["type": "array", "items": ["type": "string"]],
                             ],
                             "required": ["kind", "question"],
                             "additionalProperties": false,
@@ -248,125 +236,116 @@ public enum ToolCatalog {
                 "required": ["questions"],
                 "additionalProperties": false,
             ],
-            readOnly: true, alwaysLoad: true),
+            readOnly: true, alwaysLoad: false),
         ToolDefinition(
             name: "act", title: "Run a program of UI steps",
             description: actDescription,
             inputSchema: [
                 "type": "object",
                 "properties": [
-                    "program": ["type": "string", "description": "The program, one step per line. Give this or `program_file`."],
-                    "program_file": ["type": "string",
-                                     "description": "Path of a text file holding the program, for one too large to inline (a drawing with thousands of points). It must be a regular file you own."],
+                    "program": ["type": "string"],
+                    "program_file": ["type": "string"],
                     "app": appProperty,
                     "inputs": inputsProperty,
                     "allow": allowProperty,
-                    "foreground": ["type": "boolean", "description": "Send pointer and key input as real input from the start: the app comes to the front and the real pointer and keyboard are used. Accessibility actions (presses, value writes, text inserted into AppKit fields) are still used where they apply. For an app that ignores background input; without it, input that shows no effect stays in the background."],
+                    "foreground": foregroundProperty,
                     "time_budget_ms": budgetProperty,
-                    "max_steps": ["type": "integer", "minimum": 1, "maximum": .number(Double(GoalArguments.maxSteps)),
-                                  "description": .string("Most steps the run may execute (default \(GoalArguments.defaultActSteps)); a draw or paste is one step whatever its size.")],
-                    "image": ["type": "boolean", "description": "Attach a JPEG of the app's focused window after the run."],
-                    "observe": ["type": "string", "enum": ["changes", "full", "none"],
-                                "description": "What the result says of the app after the run: `changes` since your last observation (default), the `full` observation, or `none`."],
+                    "max_steps": ["type": "integer", "minimum": 1, "maximum": .number(Double(GoalArguments.maxSteps))],
+                    "image": [
+                        "oneOf": [
+                            ["type": "boolean"],
+                            ["type": "string", "enum": ["none", "full", "diff", "canvas", "roi"]],
+                        ],
+                    ],
+                    "image_roi": ["type": "string", "description": "[canvas:]x,y,w,h"],
+                    "observe": ["type": "string", "enum": ["changes", "full", "none"]],
+                    "heal": ["type": "string", "enum": ["off", "safe"]],
                 ],
                 "additionalProperties": false,
             ],
             readOnly: false, alwaysLoad: true),
         ToolDefinition(
+            name: "decompose_image", title: "Decompose reference image",
+            description: "Decompose a local image into $ref strokes and color layers for draw.",
+            inputSchema: [
+                "type": "object",
+                "properties": [
+                    "path": ["type": "string"],
+                    "mode": ["type": "string", "enum": ["lineart", "contours"]],
+                    "max_colors": ["type": "integer", "minimum": 1, "maximum": 16],
+                    "max_strokes": ["type": "integer", "minimum": 1, "maximum": 500],
+                    "min_area": ["type": "number", "minimum": .number(0.0001), "maximum": .number(0.5)],
+                ],
+                "required": ["path"],
+                "additionalProperties": false,
+            ],
+            readOnly: true, alwaysLoad: false),
+        ToolDefinition(
             name: "job", title: "Follow a long-running job",
-            description: "Check, wait for (up to 40 s per call) or cancel a job returned by `do` or `act`; without an id, list jobs. A finished job returns the call's own result, with the job state first.",
+            description: "Check, wait (<=40 s) or cancel a do/act job; omit job_id to list jobs.",
             inputSchema: [
                 "type": "object",
                 "properties": [
                     "job_id": ["type": "string"],
-                    "action": ["type": "string", "enum": ["status", "wait", "cancel"], "description": "Default: wait."],
+                    "action": ["type": "string", "enum": ["status", "wait", "cancel"]],
                     "wait_ms": ["type": "integer", "minimum": 0, "maximum": 40000],
                 ],
                 "additionalProperties": false,
             ],
-            readOnly: false, alwaysLoad: true),
+            readOnly: false, alwaysLoad: false),
     ]
 
-    /// The plan language as a host needs it to write a program: every act, target and expectation, with one drawing and
-    /// one bulk-entry example. docs/plan-language.md is the full reference; the two must say the same.
+    /// Dense PlanDSL 4.0 inline BNF kept compact for always-loaded MCP tool budgets.
+    /// docs/plan-language.md is the full specification; the two must match.
     static let actDescription = """
-    Run steps you write in a macOS app, in ONE call, and get back what changed. No planning model: you decide, and \
-    the server carries each step out against the live UI (it finds the target again, checks the window and the field \
-    that has the keyboard, waits for the app) and stops at the first step that fails. Write as many steps as you can \
-    foresee. The result gives each step's outcome and then the changes in the app since your last observation of it \
-    (`~` changed, `+` new under unmarked lines that say where, `-` gone; a new window or dialog is shown whole), so \
-    act again from the result without looking: refs stay valid from one call to the next. `observe: "full"` returns \
-    the whole observation instead, `"none"` nothing. Steps pace themselves (a key or text waits until the app has \
-    reacted to the input before it); give a step an expectation where the next one needs what it opens, and keep \
-    `wait` for what the app does in its own time. Prefer `act` over `do`: you see what every call did and you know \
-    what the user wants.
-
-    One step per line: `[<n>] <act> <args> [-> <expectation>]` (the number is optional; the expectation stays on its \
-    step's line, and the step waits for it and fails when it does not come). An optional last line `done: \
-    <expectation> [and <expectation> …]` names the outcome to verify. Lines starting with # are comments. The whole \
-    program is rejected before anything runs when a line is none of these (nor an `on …` handler, below), names an \
-    unknown act, or has an expectation that does not parse.
-
-    Acts (T is a target):
-    press T · click T · dclick T · rclick T · hover T · focus T
-    type [T] "text" (\\t and \\n inside the text are the real Tab and Return keys: next cell, commit and next row)
-    paste [T] "text" (one paste for any amount of text; tab-separated columns and line-separated rows fill a table \
-    from the selected cell; the pasteboard is put back afterwards)
-    set T "value" · select [T] "text" · key <combo> (cmd+s, shift+tab, return) · keydown <key> · keyup <key> (hold a \
-    key or modifier across steps)
-    menu "File › Export…" (by the names the app shows; `look` with menu: true lists them) · drag T T · \
-    scroll T <dy> [<dx>] · wait <ms> · launch "app" · activate
-    draw T "<data>" [box=minx,miny,width,height] [fit=stretch] [pressure=taper|<0..1>] [speed=<points per second>]
-    click, dclick, rclick, drag, scroll and draw take `with <mods>`: `click e5 with shift`, `drag e3 e9 with option+cmd`.
-    escalate "reason" (stop and ask the user) · call "learned procedure" · a line `on <expectation> : <act> <args>` is \
-    a handler that runs when the expectation becomes true during the run (a dialog appears).
-
-    Targets: e12 (a ref from `look` or from a result) · w1 (a window; a click goes to its centre) · @AXButton"Save" \
-    (role and label) · @"label" · @AXTable (a role alone) · text"visible text" · mark"description" (an unlabeled \
-    control, found visually; needs a model key) · e42@(0.3,0.6) or w1@(0.5,0.5) (a point as fractions of the element \
-    or window) · (x,y) (screen points).
-
-    Expectations: window "title" · gone window "title" · exists T · gone T · value T "text" · contains T "text" (T or \
-    anything inside it, such as a table's cells or a list's rows, shows the text) · focused T · changed [T] (the \
-    pixels of T; without T anything the app shows or reports as changed, a reaction and no proof) · file "path" \
-    [contains "text"] · \
-    front "app" · style [T] "text" bold,!italic · color T "#RRGGBB" · check "visual question" (needs a model key). \
-    "{=12*3}" is computed exactly. A target by role or label is looked for in the window in use, its dialogs and \
-    panels; name something in another document by its ref (`contains w2 "text"`).
-
-    draw makes strokes inside T (an element, or a window ref such as w1), all in one input batch. <data> is SVG path \
-    data (M L H V C S Q T A Z, absolute and relative; each subpath is one stroke) or a point list "x,y x,y …; x,y …" \
-    (";" starts a new stroke; an optional third number per point is pen pressure 0-1). Coordinates live in a box \
-    (default 0 0 100 100) that is mapped into T's frame keeping proportions and centred; fit=stretch maps it onto the \
-    whole frame. pressure draws as a pen (taper = light at both ends; default is the plain pointer). speed is the \
-    fastest pointer travel (default 2400). Choose the tool and colour with the app's own controls first:
-    1 press @AXButton"Brush"
-    2 draw e7 "M 20 80 C 20 20 80 20 80 80 Z M 40 55 L 60 55" pressure=taper
-
-    Tables: select the first cell, then paste the rows (columns separated by tabs, rows by line breaks):
-    1 click e31
-    2 paste "{rows}"
-    done: contains @AXTable "Pears"
-    with inputs {"rows": "Item\\tQty\\nApples\\t3\\nPears\\t5"}. Values passed in `inputs` are used as {name}; put \
-    large data there instead of inside the program.
-
-    Save and open panels: once the panel is there, type the full path; the server enters the folder and the name \
-    through the panel (this step brings the app to the front for a moment). In an open panel that opens the file. \
-    In a save panel, `press @AXButton"Save"` is the panel's default button whatever the app calls it:
-    1 key cmd+s -> exists @AXSheet
-    2 type "/Users/me/Documents/report.rtf"
-    3 press @AXButton"Save" -> gone @AXSheet within 10s
-    done: file "/Users/me/Documents/report.rtf"
-
-    Result: `completed` means every step ran and its own checks held, and no outcome was proven: the program names \
-    none (no `done:`), or one that shows only a reaction (`changed`, a window that went). Judge it from the changes \
-    reported. `succeeded` means the `done:` outcome was verified; \
-    `needs_confirmation`, `needs_help` and `failed` are as for `do`. Pointer and keyboard input reach windows in the \
-    background without moving the cursor or taking focus. Input that shows no effect stays in the background and is \
-    not sent again; a step whose expectation fails while the app shows no change, or typed or pasted text its \
-    readable field did not show after the first key, is sent once more as real input. A call still working after \
-    about 55 s returns a job id for `job`.
+    Run multi-step UI programs in ONE call (background-first; cursor untouched). Returns status+diff (`+`/`~`/`-`); chain without re-looking.
+    Grammar (step numbers optional; spaces around `:` and `;`; `#` comments):
+    SUB:=ACT [`->` COND [`within` DUR]]; STEP:=[n](SUB | `if` COND `:` SUB(`;` SUB){0,5})
+    DECL:=`template:` t | `param` k `=` v | `on` COND `:` SUB(`;` SUB)* | `done:` COND
+    LOOP:=`repeat` N|a..b [`step` s] [`as` {i}] (`:` S;S|end) | `foreach` {k,..} `in` {rows}|[...] (`:` S;S|end) | [`export`] `def` f(a,..) ... `end` · `use` f(v,..)
+    Acts (T=target; `|` <=4 fallbacks):
+    press|click|dclick|rclick|hover|focus T (`with cmd+shift+option+ctrl+fn`)
+    type|paste|set|select [T] "text" (\\t=Tab, \\n=Return; paste restores pasteboard)
+    key|keydown|keyup <combo> · menu "A › B" [| "C › D"] · drag T T · scroll [T] dy [dx] · scroll_to T [in C] [within DUR]
+    wait <ms> · launch "App" · app "App" · activate · read T -> {var} · read color T -> {v} · call "skill" · escalate "reason"
+    draw T "<svg|pts|shapes>"|$refN:ink [box=x,y,w,h] [fit=stretch] [pressure=taper|0..1] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
+    Targets: e12 · w1 · m1 · canvas · r1@seed · @btn|@field|@chk|@sheet|@Role"label"#id · @"label" · text"OCR" · mark"desc" · T@(0.5,0.5) · (x,y); scopes: `inside`, near|right_of|left_of|below|above, `#1`/`#-1`, `[B2]`, `in "Win"`.
+    Conds (`and`/`or`/`!`): exists|gone|focused T · window|gone window "re" · value|contains T "s" · ocr_contains [T] "s" · style [T] "s" bold,!italic,24pt · color|region_color T "#RRGGBB" [tol=dE] · file "p" [contains "s"] · front "App" · changed [T] · check "q?" · `{=expr}`.
+    Save: `key cmd+s -> exists @sheet`, `type "/abs/path.ext"`, `press @btn"Save" -> gone @sheet within 10s`, `done: file "/abs/path.ext"`.
+    `succeeded`=`done:` proven; `completed`=steps ran.
     """
+
+    /// A normalized `0..1` region crop, optionally bound to the active `CanvasFrame` (`"canvas:x,y,w,h"`).
+    public struct RegionSpec: Sendable, Equatable {
+        public var rect: ScreenRect
+        public var inCanvas: Bool
+
+        public init(rect: ScreenRect, inCanvas: Bool = false) {
+            self.rect = rect
+            self.inCanvas = inCanvas
+        }
+    }
+
+    /// Parses a normalized `"x,y,w,h"` crop string with values in `0...1` and positive width/height.
+    public static func parseNormalizedRegion(_ raw: String) -> ScreenRect? {
+        let parts = raw.split(whereSeparator: { $0 == "," || $0.isWhitespace }).compactMap { Double($0) }
+        guard parts.count == 4, parts.allSatisfy(\.isFinite) else { return nil }
+        let (x, y, w, h) = (parts[0], parts[1], parts[2], parts[3])
+        guard x >= 0, x <= 1, y >= 0, y <= 1, w > 0, h > 0, x + w <= 1.001, y + h <= 1.001 else { return nil }
+        return ScreenRect(x: x, y: y, width: min(w, 1 - x), height: min(h, 1 - y))
+    }
+
+    /// Parses `"x,y,w,h"` or `"canvas:x,y,w,h"` with normalized `0...1` bounds and positive width/height.
+    public static func parseRegionSpec(_ raw: String) -> RegionSpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("canvas:") {
+            let rest = String(trimmed.dropFirst("canvas:".count))
+            guard let rect = parseNormalizedRegion(rest) else { return nil }
+            return RegionSpec(rect: rect, inCanvas: true)
+        }
+        guard let rect = parseNormalizedRegion(trimmed) else { return nil }
+        return RegionSpec(rect: rect, inCanvas: false)
+    }
 
     public static func named(_ name: String) -> ToolDefinition? { all.first { $0.name == name } }
 
@@ -380,20 +359,77 @@ public enum ToolCatalog {
             }
             if let problem = invalid(value, property, name: "`\(key)`") { return problem }
         }
+        if tool == "look" {
+            if let region = arguments["region"]?.string, parseRegionSpec(region) == nil {
+                return "`region` must be normalized \"[canvas:]x,y,w,h\" in 0..1 with positive width and height (got \"\(region.prefix(40))\")"
+            }
+            if let canvasRect = arguments["canvas_rect"]?.string,
+               canvasRect.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "auto",
+               parseNormalizedRegion(canvasRect) == nil {
+                return "`canvas_rect` must be normalized \"x,y,w,h\" in 0..1 with positive width and height, or \"auto\" (got \"\(canvasRect.prefix(40))\")"
+            }
+            if let probes = arguments["probe"]?.array {
+                for (i, item) in probes.enumerated() {
+                    if let s = item.string, GoalArguments.parseProbeSpec(s) == nil {
+                        return "`probe` item \(i + 1) must be \"canvas@(x,y[,w,h])\" or \"w1@(x,y[,w,h])\" in 0..1 (got \"\(s.prefix(40))\")"
+                    }
+                }
+            }
+            if let preview = arguments["topology"]?["preview_fill"]?.string, GoalArguments.parseProbeSpec(preview) == nil {
+                return "`topology`.preview_fill must be \"canvas@(x,y)\" or \"w1@(x,y)\" in 0..1 (got \"\(preview.prefix(40))\")"
+            }
+        }
+        if tool == "act", let roi = arguments["image_roi"]?.string, parseRegionSpec(roi) == nil {
+            return "`image_roi` must be normalized \"[canvas:]x,y,w,h\" in 0..1 with positive width and height (got \"\(roi.prefix(40))\")"
+        }
         for key in (schema["required"]?.array ?? []).compactMap(\.string) where arguments[key] == nil {
             return "`\(key)` is required"
         }
         return nil
     }
 
+    private static func matchesRuntimeType(_ value: JSONValue, schemaType: String?) -> Bool {
+        switch (value, schemaType) {
+        case (.bool, "boolean"), (.string, "string"), (.number, "integer"), (.number, "number"),
+             (.array, "array"), (.object, "object"):
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func invalid(_ value: JSONValue, _ schema: JSONValue, name: String) -> String? {
+        if let variants = schema["oneOf"]?.array ?? schema["anyOf"]?.array {
+            var matchedTypeProblem: String?
+            var fallbackProblems: [String] = []
+            for variant in variants {
+                if let problem = invalid(value, variant, name: name) {
+                    if matchedTypeProblem == nil, matchesRuntimeType(value, schemaType: variant["type"]?.string) {
+                        matchedTypeProblem = problem
+                    }
+                    fallbackProblems.append(problem)
+                } else {
+                    return nil
+                }
+            }
+            return matchedTypeProblem ?? fallbackProblems.last ?? "\(name) has invalid value (got \(value.debugText))"
+        }
         switch schema["type"]?.string {
         case "integer":
             guard case .number(let n) = value, n.isFinite, n.rounded() == n, abs(n) <= 9.0e15 else {
                 return "\(name) must be a whole number (got \(value.debugText))"
             }
+            if let allowed = schema["enum"]?.array?.compactMap(\.int), !allowed.contains(Int(n)) {
+                return "\(name) must be one of \(allowed.map(String.init).joined(separator: ", ")) (got \(Int(n)))"
+            }
             if let lo = schema["minimum"]?.number, n < lo { return "\(name) must be at least \(Int(lo)) (got \(Int(n)))" }
             if let hi = schema["maximum"]?.number, n > hi { return "\(name) must be at most \(Int(hi)) (got \(Int(n)))" }
+        case "number":
+            guard case .number(let n) = value, n.isFinite else {
+                return "\(name) must be a finite number (got \(value.debugText))"
+            }
+            if let lo = schema["minimum"]?.number, n < lo { return "\(name) must be at least \(lo) (got \(n))" }
+            if let hi = schema["maximum"]?.number, n > hi { return "\(name) must be at most \(hi) (got \(n))" }
         case "boolean":
             if value.bool == nil { return "\(name) must be true or false (got \(value.debugText))" }
         case "string":
@@ -409,7 +445,16 @@ public enum ToolCatalog {
             }
         case "object":
             guard let members = value.object else { return "\(name) must be an object (got \(value.debugText))" }
-            if let member = schema["additionalProperties"], member.object != nil {
+            if let props = schema["properties"]?.object {
+                let forbidExtra = schema["additionalProperties"]?.bool == false
+                for (k, v) in members.sorted(by: { $0.key < $1.key }) {
+                    if let prop = props[k] {
+                        if let problem = invalid(v, prop, name: "\(name).\(k)") { return problem }
+                    } else if forbidExtra {
+                        return "unknown argument `\(k)` in \(name) (takes \(props.keys.sorted().map { "`\($0)`" }.joined(separator: ", ")))"
+                    }
+                }
+            } else if let member = schema["additionalProperties"], member.object != nil {
                 for (k, v) in members.sorted(by: { $0.key < $1.key }) { if let problem = invalid(v, member, name: "\(name).\(k)") { return problem } }
             }
         default:

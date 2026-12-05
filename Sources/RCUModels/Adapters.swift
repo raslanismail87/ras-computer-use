@@ -6,7 +6,7 @@ public final class DecisionScreenChecker: ScreenChecker, @unchecked Sendable {
     let desktop: DesktopIO
     let judge: Judge
     let sessionId: String
-    public static let remoteImagesDisabled = ProcessInfo.processInfo.environment["RCU_NO_REMOTE_IMAGES"] == "1"
+    public static let remoteImagesDisabled = Secrets.setting("RCU_NO_REMOTE_IMAGES") == "1"
 
     public init(desktop: DesktopIO, judge: Judge, sessionId: String) {
         self.desktop = desktop
@@ -21,7 +21,9 @@ public final class DecisionScreenChecker: ScreenChecker, @unchecked Sendable {
 
     /// Several yes/no questions about the same window: one capture and one request, the answers in question order.
     public func check(_ questions: [String], app: AppRef, detail: Bool) async throws -> (pYes: [Double], usage: ModelUsage) {
-        if Self.remoteImagesDisabled { throw ModelError.unavailable("visual checks disabled by RCU_NO_REMOTE_IMAGES") }
+        if Self.remoteImagesDisabled && !(judge is LocalFoundationJudge) {
+            throw ModelError.unavailable("visual checks disabled by RCU_NO_REMOTE_IMAGES")
+        }
         guard !questions.isEmpty else { throw ModelError.invalidResponse("no question to check") }
         let image = try await desktop.capture(.window(app, windowId: nil))
         let jpeg = try desktop.encodeJPEG(image, maxSide: detail ? 1600 : 1024, quality: detail ? 0.9 : 0.8)
@@ -50,7 +52,7 @@ public final class MarkGrounder: VisualGrounder, @unchecked Sendable {
         self.desktop = desktop
         self.judge = judge
         self.sessionId = sessionId
-        self.remoteImages = remoteImages
+        self.remoteImages = remoteImages || (judge is LocalFoundationJudge)
     }
 
     public func ground(_ description: String, app: AppRef, region: ScreenRect?, hints: [ScreenRect], covered: [ScreenRect]) async throws -> (rect: ScreenRect, probability: Double, usage: ModelUsage)? {
@@ -81,5 +83,107 @@ public final class MarkGrounder: VisualGrounder, @unchecked Sendable {
         guard let g = try await MarkOverlay.ground(description, image: image, candidates: candidates, crop: region, refine: false,
                                                    judge: judge, sessionId: sessionId) else { return nil }
         return (g.mark - 1, g.probability, g.usage)
+    }
+}
+
+/// Tries a local on-device `Judge` first and escalates cleanly to a cloud `Judge` on `.unavailable`,
+/// timeout, error, or low-confidence answers.
+public final class HybridJudge: Judge, Sendable {
+    public let local: Judge
+    public let remote: Judge?
+    public let minConfidence: Double
+
+    public init(local: Judge, remote: Judge?, minConfidence: Double = HealPolicy.minConfidence) {
+        self.local = local
+        self.remote = remote
+        self.minConfidence = minConfidence
+    }
+
+    public func decide(state: [JudgeItem], questions: [Question], sessionId: String) async throws -> Verdict {
+        do {
+            let localVerdict = try await local.decide(state: state, questions: questions, sessionId: sessionId)
+            if Self.isConfident(localVerdict, for: questions, minConfidence: minConfidence) {
+                return localVerdict
+            }
+            if let remote {
+                return try await remote.decide(state: state, questions: questions, sessionId: sessionId)
+            }
+            throw ModelError.unavailable("local judge confidence below \(minConfidence) and no remote judge configured")
+        } catch {
+            if let remote {
+                return try await remote.decide(state: state, questions: questions, sessionId: sessionId)
+            }
+            throw error
+        }
+    }
+
+    static func isConfident(_ verdict: Verdict, for questions: [Question], minConfidence: Double) -> Bool {
+        for q in questions {
+            guard let answer = verdict.answers[q.name] else { return false }
+            switch answer {
+            case .yesNo(let p):
+                let certainty = max(p, 1.0 - p)
+                if !certainty.isFinite || certainty < minConfidence { return false }
+            case .choice(_, _, let confidence):
+                if !confidence.isFinite || confidence < minConfidence { return false }
+            case .score(_, _, let confidence):
+                if !confidence.isFinite || confidence < minConfidence { return false }
+            }
+        }
+        return true
+    }
+}
+
+/// Central wiring for `LocalFoundationJudge` + cloud `DecisionJudge`:
+/// - `RCU_LOCAL_JUDGE=1`: prefers `LocalFoundationJudge` first (escalating to OpenRouter via `HybridJudge` when a cloud key is present).
+/// - Zero-key offline fallback: when no OpenRouter cloud client is configured and `LocalFoundationJudge.isAvailable`, automatically provides `LocalFoundationJudge` as both `Judge` and `CandidateHealer`.
+public enum JudgeFactory {
+    public static var preferLocalJudge: Bool {
+        Secrets.setting("RCU_LOCAL_JUDGE") == "1"
+    }
+
+    public static func makeJudge(
+        remoteClient: OpenRouterClient?,
+        preferLocal: Bool = JudgeFactory.preferLocalJudge,
+        localAvailable: Bool = LocalFoundationJudge.isAvailable,
+        makeLocal: () -> Judge = { LocalFoundationJudge() },
+        makeRemote: (OpenRouterClient) -> Judge = { DecisionJudge(client: $0) }
+    ) -> Judge? {
+        let cloudClient: OpenRouterClient? = {
+            guard let client = remoteClient, !client.isLocalOpenAI else { return nil }
+            return client
+        }()
+
+        if preferLocal && localAvailable {
+            let local = makeLocal()
+            if let cloudClient {
+                return HybridJudge(local: local, remote: makeRemote(cloudClient))
+            }
+            return local
+        }
+
+        if let cloudClient {
+            return makeRemote(cloudClient)
+        }
+
+        if localAvailable {
+            return makeLocal()
+        }
+
+        return nil
+    }
+
+    public static func makeHealer(
+        localAvailable: Bool = LocalFoundationJudge.isAvailable,
+        makeLocal: () -> CandidateHealer = { LocalFoundationJudge() }
+    ) -> CandidateHealer? {
+        guard localAvailable else { return nil }
+        return makeLocal()
+    }
+
+    /// Best-effort ~7 ms prewarm of the on-device `FoundationModels` session when available.
+    public static func prewarmIfAvailable() async {
+        guard LocalFoundationJudge.isAvailable else { return }
+        await LocalFoundationJudge().prewarm()
     }
 }

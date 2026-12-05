@@ -4,10 +4,10 @@ A native macOS computer-use plugin for Claude Code and Codex. The host model dri
 sends the steps it can foresee in one call, and every result says what changed in the app, so it acts again without
 looking. No model sits between the host and the app, and `look` and `act` need no API key.
 
-The engine uses accessibility, keyboard and mouse input, OCR, and window capture. Pointer and keyboard input are
-addressed to the app's window, so they reach apps in the background without moving the cursor or taking focus;
-screenshots also work on windows that are covered or in the background. Every step is resolved against the live UI
-and waits for the app through its events, not through fixed pauses.
+The engine uses accessibility, keyboard and mouse input, on-device Apple Vision OCR and contour mark detection, and
+window capture. Pointer and keyboard input are addressed to the app's window, so they reach apps in the background
+without moving the cursor or taking focus; screenshots also work on windows that are covered or in the background.
+Every step is resolved against the live UI and waits for the app through its events, not through fixed pauses.
 
 A task can also be handed over whole (`do`): a small planning model inside the server then observes, plans, acts and
 checks. That path needs a model key and is slower and less sure than a host that drives the app itself. Planning uses
@@ -18,7 +18,7 @@ through OpenRouter. `RCU_PLANNER_MODEL` selects another planner. See [configurat
 
 - macOS 15.2 or later, on Apple silicon or Intel.
 - Xcode 26 / Swift 6.2 to build.
-- An [OpenRouter API key](https://openrouter.ai/keys), only for `do`, `ask`, `look` with `query`, and `mark` / `check` in programs.
+- An [OpenRouter API key](https://openrouter.ai/keys) or local OpenAI-compatible server (`RCU_LOCAL_BASE_URL` / `RCU_PLANNER_BASE_URL`), only for `do`, remote `mark` / `check` in programs, or server-side model answers in `ask` and `look(query:)`. `look` (including `overlay` visual marks `m#`) and `act` need no API key, and without one `look(query:)` returns the compact observation and `ask` returns the focused window screenshot for the host model to answer directly.
 - Claude Code or Codex with plugin support.
 
 ## Setup
@@ -43,8 +43,9 @@ plugin/ras-computer-use/libexec/rcu doctor
 ```
 
 The file must contain `OPENROUTER_API_KEY`. Setup stores it in `~/.config/ras-computer-use/.env` with owner-only
-permissions. `doctor` shows where the key was found and which planner model is used. The key is never printed or
-logged.
+permissions. Persistent settings for hosts that do not forward environment variables (such as Codex) can also live in
+`~/.config/ras-computer-use/config.toml` or `config.env`. `doctor` shows where the key was found and which planner
+model is used. The key is never printed or logged.
 
 Install from the repository directory with either host:
 
@@ -71,11 +72,11 @@ Codex caches plugin files. After rebuilding, remove and add the plugin again to 
 
 | Tool | Purpose |
 |---|---|
-| `look` | Read the app's windows and controls as text with element refs, in milliseconds; optionally with its menu commands or a screenshot. `find` returns only the lines and menu commands that show a text; `all_windows` also lists the documents that are not in use. |
-| `act` | Run the [plan-language](docs/plan-language.md) steps the host writes, one or many per call, and report each step's outcome and what changed in the app. Takes the program inline or from a file, named `inputs`, a time budget and a step limit, and can attach a screenshot. |
-| `do` | Hand a whole task, described in words, to the server's planning model. Takes named `inputs` for bulk data. |
-| `ask` | Have a vision model answer typed questions about the app's focused window. |
-| `job` | Wait for, inspect, or cancel long-running work. |
+| `look` | Always loaded. Read the app's windows and controls as text with element refs (`e#`, `w#`), in milliseconds; optionally with menu commands, a screenshot, a normalized `region`, an `overlay` (`none`, `grid`, `marks`, `grid+marks` returning zero-key `m#` perceptual marks), or an expanded subtree (`under: "e#"`). `find` returns only matching lines and menus; `all_windows` also lists inactive documents. |
+| `act` | Always loaded. Run the [plan-language](docs/plan-language.md) steps the host writes, one or many per call, and report each step's outcome and what changed in the app. Takes the program inline or from a file, named `inputs`, a time budget and a step limit, and can attach a screenshot. |
+| `do` | On-demand. Hand a whole task, described in words, to the server's planning model. Takes named `inputs` for bulk data. |
+| `ask` | On-demand. Answer typed visual questions about the app's focused window using a vision model when configured, or return the window JPEG with the questions so the multimodal host can answer directly with no API key. |
+| `job` | On-demand. Wait for, inspect, or cancel long-running work. |
 
 ### The host's loop
 
@@ -99,6 +100,14 @@ still working about 55 seconds after it arrived returns a job ID.
 
 ### What a program can do
 
+- **Conditionals, fallbacks, and scopes.** Single-pass `if [!] <cond> : <steps>` guards, target fallbacks
+  (`T1 | T2`), menu fallbacks (`menu "A › B" | "A › C"`), and spatial, ordinal, or cell scopes (`inside`, `near`,
+  `right_of`, `left_of`, `below`, `above`, `#N`, `[B2]`).
+- **Scrolling, reading, and multi-app.** `scroll_to` reveals off-screen elements (and pointer actions auto-scroll
+  within scroll areas), `read T -> {var}` captures live text as a tainted literal, and `app "Name"` switches apps
+  within one program while settling each app cleanly.
+- **Zero-key visual perception.** `m#` perceptual marks from `look` (with `overlay: "marks"` or `"grid+marks"`),
+  `ocr_contains`, and `region_color` work locally on custom/GPU canvases via Apple Vision without an API key.
 - **Drawing.** Choose the tool and colour through the app's controls, then `draw T "<data>"` on the canvas element or
   window. The data is SVG path data or a point list; all strokes of a step go out as one input batch, optionally with
   pen pressure.
@@ -122,10 +131,10 @@ The same binary provides a CLI:
 .build/release/rcu --help
 ```
 
-`--input name=value` passes a named value to `do` or `act`; `name=@/path/to/file` takes it from a file. Progress goes
-to stderr. Use `doctor` for permission and API-key problems, and `skills list`, `skills show`, or `skills forget` to
-manage learned tasks. Ctrl-C stops a run: input in progress ends with its key and button releases before the process
-exits.
+`--input name=value` passes a named value to `do` or `act`; `name=@/path/to/file` takes it from a file. `rcu mcp
+--no-structured` omits `structuredContent` for hosts that prefer plain text blocks. Progress goes to stderr. Use
+`doctor` for permission and API-key problems, and `skills list`, `skills show`, or `skills forget` to manage learned
+tasks. Ctrl-C stops a run: input in progress ends with its key and button releases before the process exits.
 
 ## Safety and privacy
 

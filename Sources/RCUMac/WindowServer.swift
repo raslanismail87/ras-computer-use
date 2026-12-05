@@ -40,6 +40,20 @@ enum WindowServer {
         }
     }
 
+    /// Fast (~0.2 ms) WindowServer check whether `id` is currently listed and on screen (zero AX IPC).
+    static func windowExists(id: CGWindowID) -> Bool {
+        guard id != 0 else { return false }
+        return Background.window(id)?.onScreen == true
+    }
+
+    /// Fast (~0.2 ms) WindowServer read of a single window's title (`kCGWindowName`), zero AX IPC.
+    static func windowTitle(id: CGWindowID) -> String? {
+        guard id != 0,
+              let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]],
+              let info = list.first(where: { ($0[kCGWindowNumber as String] as? CGWindowID) == id }) else { return nil }
+        return info[kCGWindowName as String] as? String
+    }
+
     /// Whether the window is ordered into a Space's window list; nil when SkyLight does not answer.
     static func orderedIn(_ id: CGWindowID) -> Bool? {
         guard let mainConnection, let isOrderedIn else { return nil }

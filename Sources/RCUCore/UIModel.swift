@@ -274,3 +274,591 @@ public struct TextBox: Codable, Hashable, Sendable {
         self.confidence = confidence
     }
 }
+
+/// Optional visual annotation rendered onto a captured window or region image.
+public enum VisualOverlay: String, Codable, Hashable, Sendable, CaseIterable {
+    case none
+    case grid
+    case marks
+    case gridAndMarks = "grid+marks"
+    case canvas
+    case canvasAndGrid = "canvas+grid"
+}
+
+/// Image return policy for `act` tool calls.
+public enum ImageMode: String, Codable, Hashable, Sendable, CaseIterable {
+    case none
+    case full
+    case diff
+    case canvas
+    case roi
+}
+
+/// Compact summary of pixel changes between pre-step and post-step window captures (`act(image: "diff")`).
+public struct VisualDiffSummary: Codable, Hashable, Sendable {
+    public var changedFraction: Double
+    public var changedPixels: Int
+    public var meanDeltaE: Double
+    public var windowBox: ScreenRect?
+    public var canvasBox: ScreenRect?
+    public var omittedImage: Bool
+    public var cropped: Bool
+
+    public init(changedFraction: Double, changedPixels: Int, meanDeltaE: Double,
+                windowBox: ScreenRect? = nil, canvasBox: ScreenRect? = nil,
+                omittedImage: Bool = false, cropped: Bool = false) {
+        self.changedFraction = changedFraction
+        self.changedPixels = changedPixels
+        self.meanDeltaE = meanDeltaE
+        self.windowBox = windowBox
+        self.canvasBox = canvasBox
+        self.omittedImage = omittedImage
+        self.cropped = cropped
+    }
+
+    /// Concise single-line summary for text observations.
+    public var summaryLine: String {
+        func rectStr(_ r: ScreenRect) -> String {
+            String(format: "(%.2f,%.2f,%.2f,%.2f)", r.x, r.y, r.width, r.height)
+        }
+        let pct = String(format: "%.1f%%", changedFraction * 100.0)
+        let de = String(format: "%.1f", meanDeltaE)
+        var parts = ["visual_diff: \(pct) (\(changedPixels) px, dE=\(de))"]
+        if let cb = canvasBox { parts.append("canvas=\(rectStr(cb))") }
+        if let wb = windowBox { parts.append("win=\(rectStr(wb))") }
+        if omittedImage {
+            parts.append("[image omitted]")
+        } else if cropped {
+            parts.append("[cropped]")
+        }
+        return parts.joined(separator: " ")
+    }
+}
+
+/// Result of a GPU-cropped color sample (`sampleColor`, `look(probe: ...)`, or PlanDSL `read color`).
+public struct ColorProbeResult: Codable, Hashable, Sendable {
+    public var hex: String
+    public var r: UInt8
+    public var g: UInt8
+    public var b: UInt8
+    public var labL: Double
+    public var labA: Double
+    public var labB: Double
+    public var stddev: Double
+    public var palette: [String]
+    public var location: String
+
+    public init(hex: String, r: UInt8, g: UInt8, b: UInt8,
+                labL: Double, labA: Double, labB: Double,
+                stddev: Double = 0, palette: [String] = [], location: String = "") {
+        self.hex = hex
+        self.r = r
+        self.g = g
+        self.b = b
+        self.labL = labL
+        self.labA = labA
+        self.labB = labB
+        self.stddev = stddev
+        self.palette = palette
+        self.location = location
+    }
+
+    public var rgb: (r: Int, g: Int, b: Int) { (Int(r), Int(g), Int(b)) }
+
+    /// Concise 1-line summary for `look(probe: ...)` text output.
+    public var summaryLine: String {
+        let loc = location.isEmpty ? "" : "\(location) "
+        let lab = String(format: "Lab(%.1f,%.1f,%.1f)", labL, labA, labB)
+        let sd = String(format: "sd=%.1f", stddev)
+        let pal = palette.isEmpty ? "" : " palette=[\(palette.joined(separator: ","))]"
+        return "probe: \(loc)\(hex) \(lab) \(sd)\(pal)"
+    }
+}
+
+/// A perceptually anchored local visual control mark (`m1..mK`) bound to a window, normalized box and luma patch.
+public struct VisualMark: Codable, Hashable, Sendable {
+    public var ref: String
+    public var windowId: UInt32?
+    public var windowFrame: ScreenRect
+    public var normalizedRect: ScreenRect
+    public var patchHash: [UInt8]
+    public var observedHostTime: UInt64
+    public var observedEpoch: UInt64?
+    public var ocrText: String?
+    public var enclosingPanelText: String?
+
+    public init(ref: String, windowId: UInt32? = nil, windowFrame: ScreenRect, normalizedRect: ScreenRect,
+                patchHash: [UInt8] = [], observedHostTime: UInt64 = 0, observedEpoch: UInt64? = nil,
+                ocrText: String? = nil, enclosingPanelText: String? = nil) {
+        self.ref = ref
+        self.windowId = windowId
+        self.windowFrame = windowFrame
+        self.normalizedRect = normalizedRect
+        self.patchHash = patchHash
+        self.observedHostTime = observedHostTime
+        self.observedEpoch = observedEpoch
+        self.ocrText = ocrText
+        self.enclosingPanelText = enclosingPanelText
+    }
+
+    /// Samples a deterministic 16×16 mean/std-normalized grayscale patch over `rect` expanded by `borderPt`
+    /// and clipped to `image.frame`. Returns 256 bytes (uniform 128 on flat or out-of-bounds regions).
+    public static func patch16x16(from image: CapturedImage, rect: ScreenRect, borderPt: Double = 4) -> [UInt8] {
+        let flat = [UInt8](repeating: 128, count: 256)
+        guard image.width > 0, image.height > 0, image.scale > 0,
+              image.pixels.count >= image.width * image.height * 4 else { return flat }
+        let expanded = ScreenRect(
+            x: rect.x - borderPt,
+            y: rect.y - borderPt,
+            width: rect.width + 2 * borderPt,
+            height: rect.height + 2 * borderPt
+        )
+        guard let clipped = expanded.intersection(image.frame), !clipped.isEmpty else { return flat }
+
+        let topLeft = image.pixel(of: ScreenPoint(x: clipped.minX, y: clipped.minY))
+        let bottomRight = image.pixel(of: ScreenPoint(x: clipped.maxX, y: clipped.maxY))
+        let pxMin = max(0.0, min(Double(image.width), topLeft.x))
+        let pyMin = max(0.0, min(Double(image.height), topLeft.y))
+        let pxMax = max(pxMin, min(Double(image.width), bottomRight.x))
+        let pyMax = max(pyMin, min(Double(image.height), bottomRight.y))
+        let spanX = pxMax - pxMin
+        let spanY = pyMax - pyMin
+        guard spanX > 0, spanY > 0 else { return flat }
+
+        var luma = [Double](repeating: 0, count: 256)
+        let w = image.width
+        let h = image.height
+        let pixels = image.pixels
+        for gy in 0..<16 {
+            let cy0 = pyMin + (Double(gy) / 16.0) * spanY
+            let cy1 = pyMin + (Double(gy + 1) / 16.0) * spanY
+            let y0 = max(0, min(h - 1, Int(cy0.rounded(.down))))
+            let y1 = max(y0 + 1, min(h, Int(cy1.rounded(.up))))
+            let stepY = max(1, (y1 - y0) / 4)
+            for gx in 0..<16 {
+                let cx0 = pxMin + (Double(gx) / 16.0) * spanX
+                let cx1 = pxMin + (Double(gx + 1) / 16.0) * spanX
+                let x0 = max(0, min(w - 1, Int(cx0.rounded(.down))))
+                let x1 = max(x0 + 1, min(w, Int(cx1.rounded(.up))))
+                let stepX = max(1, (x1 - x0) / 4)
+
+                var sum = 0.0
+                var count = 0
+                var py = y0
+                while py < y1 {
+                    let rowBase = py * w
+                    var px = x0
+                    while px < x1 {
+                        let idx = (rowBase + px) * 4
+                        sum += 0.299 * Double(pixels[idx]) + 0.587 * Double(pixels[idx + 1]) + 0.114 * Double(pixels[idx + 2])
+                        count += 1
+                        px += stepX
+                    }
+                    py += stepY
+                }
+                luma[gy * 16 + gx] = count > 0 ? sum / Double(count) : 0.0
+            }
+        }
+
+        let mean = luma.reduce(0, +) / 256.0
+        var variance = 0.0
+        for v in luma {
+            let d = v - mean
+            variance += d * d
+        }
+        let std = (variance / 256.0).squareRoot()
+        guard std >= 1e-3 else { return flat }
+
+        var out = [UInt8](repeating: 128, count: 256)
+        for i in 0..<256 {
+            let normalized = 128.0 + ((luma[i] - mean) / std) * 48.0
+            out[i] = UInt8(max(0.0, min(255.0, normalized.rounded())))
+        }
+        return out
+    }
+
+    /// Normalized cross-correlation in `-1.0...1.0`. Returns `1.0` when both patches are constant-luma with
+    /// `|meanA - meanB| <= 8`, and `0.0` when lengths mismatch or only one patch is constant.
+    public static func ncc(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard !a.isEmpty, a.count == b.count else { return 0.0 }
+        let n = Double(a.count)
+        var sumA = 0.0
+        var sumB = 0.0
+        for i in 0..<a.count {
+            sumA += Double(a[i])
+            sumB += Double(b[i])
+        }
+        let meanA = sumA / n
+        let meanB = sumB / n
+
+        var dot = 0.0
+        var normA = 0.0
+        var normB = 0.0
+        for i in 0..<a.count {
+            let da = Double(a[i]) - meanA
+            let db = Double(b[i]) - meanB
+            dot += da * db
+            normA += da * da
+            normB += db * db
+        }
+
+        let flatA = normA < 1e-6
+        let flatB = normB < 1e-6
+        if flatA && flatB { return abs(meanA - meanB) <= 8.0 ? 1.0 : 0.0 }
+        if flatA || flatB { return 0.0 }
+        let r = dot / (normA.squareRoot() * normB.squareRoot())
+        return max(-1.0, min(1.0, r))
+    }
+}
+
+/// Platform-free visual perception result returned by `DesktopIO.visualScene` (OCR labels + anchored `m#` marks).
+public struct VisualScene: Codable, Hashable, Sendable {
+    public var windowId: UInt32?
+    public var windowFrame: ScreenRect?
+    public var textBoxes: [TextBox]
+    public var marks: [VisualMark]
+    public var epoch: UInt64?
+    public var capturedHostTime: UInt64
+
+    public init(windowId: UInt32? = nil, windowFrame: ScreenRect? = nil, textBoxes: [TextBox] = [],
+                marks: [VisualMark] = [], epoch: UInt64? = nil, capturedHostTime: UInt64 = 0) {
+        self.windowId = windowId
+        self.windowFrame = windowFrame
+        self.textBoxes = textBoxes
+        self.marks = marks
+        self.epoch = epoch
+        self.capturedHostTime = capturedHostTime
+    }
+}
+
+/// One detected closed region inside a canvas, with a guaranteed interior seed point (safe for concave/ring shapes).
+/// Coordinates (`normalizedRect`, `interiorSeed`) are canvas-normalized `0..1` when carried by `CanvasFrame` /
+/// `CanvasTopologyResult`, and window-normalized `0..1` when carried by legacy `CanvasScene`.
+public struct CanvasRegion: Codable, Hashable, Sendable {
+    /// Compact stable label within the canvas (`r1`, `r2`, …).
+    public var id: String
+    /// Region bounding box (`0..1` normalized).
+    public var normalizedRect: ScreenRect
+    /// Guaranteed interior seed point (`0..1` normalized) for 1-click fill or selection.
+    public var interiorSeed: ScreenPoint
+    /// Distance-transform clearance radius in pixels at `interiorSeed` (`0` if uncomputed).
+    public var clearancePx: Double
+    /// Fraction of the canvas/viewport area covered by this region (`0..1`).
+    public var areaFraction: Double
+    /// Average sRGB color formatted as `"#RRGGBB"` (empty if uncomputed).
+    public var avgRGB: String
+    /// Simplified polygon vertices (`0..1` normalized), at most 12 points.
+    public var vertices: [ScreenPoint]
+
+    /// Legacy alias for `normalizedRect`.
+    public var bounds: ScreenRect {
+        get { normalizedRect }
+        set { normalizedRect = newValue }
+    }
+
+    public init(id: String, normalizedRect: ScreenRect, interiorSeed: ScreenPoint,
+                clearancePx: Double = 0, areaFraction: Double = 0,
+                avgRGB: String = "", vertices: [ScreenPoint] = []) {
+        self.id = id
+        self.normalizedRect = normalizedRect
+        self.interiorSeed = interiorSeed
+        self.clearancePx = clearancePx
+        self.areaFraction = areaFraction
+        self.avgRGB = avgRGB
+        self.vertices = vertices
+    }
+
+    public init(id: String, bounds: ScreenRect, areaFraction: Double, interiorSeed: ScreenPoint,
+                avgRGB: String, vertices: [ScreenPoint] = [], clearancePx: Double = 0) {
+        self.id = id
+        self.normalizedRect = bounds
+        self.interiorSeed = interiorSeed
+        self.clearancePx = clearancePx
+        self.areaFraction = areaFraction
+        self.avgRGB = avgRGB
+        self.vertices = vertices
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, normalizedRect, bounds, interiorSeed, clearancePx, areaFraction, avgRGB, vertices
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        if let rect = try c.decodeIfPresent(ScreenRect.self, forKey: .normalizedRect) {
+            self.normalizedRect = rect
+        } else {
+            self.normalizedRect = try c.decode(ScreenRect.self, forKey: .bounds)
+        }
+        self.interiorSeed = try c.decode(ScreenPoint.self, forKey: .interiorSeed)
+        self.clearancePx = try c.decodeIfPresent(Double.self, forKey: .clearancePx) ?? 0
+        self.areaFraction = try c.decodeIfPresent(Double.self, forKey: .areaFraction) ?? 0
+        self.avgRGB = try c.decodeIfPresent(String.self, forKey: .avgRGB) ?? ""
+        self.vertices = try c.decodeIfPresent([ScreenPoint].self, forKey: .vertices) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(normalizedRect, forKey: .normalizedRect)
+        try c.encode(interiorSeed, forKey: .interiorSeed)
+        try c.encode(clearancePx, forKey: .clearancePx)
+        try c.encode(areaFraction, forKey: .areaFraction)
+        if !avgRGB.isEmpty { try c.encode(avgRGB, forKey: .avgRGB) }
+        if !vertices.isEmpty { try c.encode(vertices, forKey: .vertices) }
+    }
+}
+
+/// One detected lineart gap inside a canvas that leaks a region into the exterior or a neighbor.
+public struct CanvasGap: Codable, Hashable, Sendable {
+    public var id: String
+    /// Gap midpoint in canvas-normalized `0..1` coordinates (`canvas@(u,v)`).
+    public var point: ScreenPoint
+    /// Measured gap opening width in canvas pixels.
+    public var widthPx: Double
+    /// Advisory repair stroke in canvas units (`0..unitsWidth x 0..unitsHeight`), e.g. `"line x1 y1 x2 y2"`.
+    public var repair: String
+    /// Region id (or `"exterior"`) that this gap leaks into.
+    public var leaksTo: String?
+
+    public init(id: String, point: ScreenPoint, widthPx: Double, repair: String, leaksTo: String? = nil) {
+        self.id = id
+        self.point = point
+        self.widthPx = widthPx
+        self.repair = repair
+        self.leaksTo = leaksTo
+    }
+}
+
+/// First-class persistent, live-guarded coordinate frame for a detected paper sheet, artboard, or viewport.
+public struct CanvasFrame: Codable, Hashable, Sendable {
+    public enum Kind: String, Codable, Hashable, Sendable {
+        case sheet
+        case viewport
+        case explicit
+    }
+
+    public var kind: Kind
+    public var windowId: UInt32
+    public var windowFrame: ScreenRect
+    /// Normalized `0..1` rectangle of the canvas sheet/viewport inside `windowFrame`.
+    public var normalizedRect: ScreenRect
+    /// Logical width in aspect-preserving canvas units (default `1000`).
+    public var unitsWidth: Int
+    /// Logical height in aspect-preserving canvas units (`round(unitsWidth * sheetHeight / sheetWidth)`).
+    public var unitsHeight: Int
+    /// 4-corner 16×16 luma border fingerprint for live pan/zoom/resize guard.
+    public var borderHash: [UInt8]
+    /// Detected closed regions inside the canvas (in canvas-normalized `0..1` coordinates).
+    public var regions: [CanvasRegion]
+    /// False on borderless / zoomed-in infinite viewports where no paper edge was detected.
+    public var borderVisible: Bool
+
+    public init(kind: Kind, windowId: UInt32, windowFrame: ScreenRect, normalizedRect: ScreenRect,
+                unitsWidth: Int = 1000, unitsHeight: Int? = nil,
+                borderHash: [UInt8] = [], regions: [CanvasRegion] = [],
+                borderVisible: Bool? = nil) {
+        self.kind = kind
+        self.windowId = windowId
+        self.windowFrame = windowFrame
+        self.normalizedRect = normalizedRect
+        let wUnits = max(1, unitsWidth)
+        self.unitsWidth = wUnits
+        if let h = unitsHeight, h > 0 {
+            self.unitsHeight = h
+        } else {
+            let sw = max(1e-6, normalizedRect.width * max(1.0, windowFrame.width))
+            let sh = max(1e-6, normalizedRect.height * max(1.0, windowFrame.height))
+            self.unitsHeight = max(1, Int((Double(wUnits) * sh / sw).rounded()))
+        }
+        self.borderHash = borderHash
+        self.regions = regions
+        self.borderVisible = borderVisible ?? (kind != .viewport)
+    }
+
+    /// Screen-point rectangle of this canvas inside `liveWindowFrame` (defaults to recorded `windowFrame`).
+    public func screenRect(in liveWindowFrame: ScreenRect? = nil) -> ScreenRect {
+        let wf = liveWindowFrame ?? windowFrame
+        return ScreenRect(
+            x: wf.x + normalizedRect.x * wf.width,
+            y: wf.y + normalizedRect.y * wf.height,
+            width: normalizedRect.width * wf.width,
+            height: normalizedRect.height * wf.height
+        )
+    }
+
+    /// Screen-point rectangle using the recorded `windowFrame`.
+    public var screenRect: ScreenRect { screenRect(in: nil) }
+
+    /// Default `StrokeGeometry` viewBox (`0, 0, unitsWidth, unitsHeight`).
+    public var defaultViewBox: ScreenRect {
+        ScreenRect(x: 0, y: 0, width: Double(unitsWidth), height: Double(unitsHeight))
+    }
+
+    /// Converts canvas-normalized `(u, v)` (`0..1`) to window-normalized `(x, y)` (`0..1`).
+    public func windowNormalized(fromCanvas uv: ScreenPoint) -> ScreenPoint {
+        ScreenPoint(
+            x: normalizedRect.x + uv.x * normalizedRect.width,
+            y: normalizedRect.y + uv.y * normalizedRect.height
+        )
+    }
+
+    /// Converts a canvas-normalized rectangle (`0..1`) to a window-normalized rectangle (`0..1`).
+    public func windowNormalized(fromCanvasRect rect: ScreenRect) -> ScreenRect {
+        ScreenRect(
+            x: normalizedRect.x + rect.x * normalizedRect.width,
+            y: normalizedRect.y + rect.y * normalizedRect.height,
+            width: rect.width * normalizedRect.width,
+            height: rect.height * normalizedRect.height
+        )
+    }
+
+    /// Converts window-normalized `(x, y)` (`0..1`) to canvas-normalized `(u, v)` (`0..1`).
+    public func canvasNormalized(fromWindowNormalized xy: ScreenPoint) -> ScreenPoint {
+        let w = max(1e-9, normalizedRect.width)
+        let h = max(1e-9, normalizedRect.height)
+        return ScreenPoint(
+            x: (xy.x - normalizedRect.x) / w,
+            y: (xy.y - normalizedRect.y) / h
+        )
+    }
+
+    /// Converts a window-normalized rectangle (`0..1`) to a canvas-normalized rectangle (`0..1`).
+    public func canvasNormalized(fromWindowNormalizedRect rect: ScreenRect) -> ScreenRect {
+        let w = max(1e-9, normalizedRect.width)
+        let h = max(1e-9, normalizedRect.height)
+        return ScreenRect(
+            x: (rect.x - normalizedRect.x) / w,
+            y: (rect.y - normalizedRect.y) / h,
+            width: rect.width / w,
+            height: rect.height / h
+        )
+    }
+
+    /// Converts canvas-normalized `(u, v)` (`0..1`) directly to screen coordinates.
+    public func screenPoint(fromCanvas uv: ScreenPoint, in liveWindowFrame: ScreenRect? = nil) -> ScreenPoint {
+        let sr = screenRect(in: liveWindowFrame)
+        return ScreenPoint(x: sr.x + uv.x * sr.width, y: sr.y + uv.y * sr.height)
+    }
+
+    /// Converts a screen-point position back to canvas-normalized `(u, v)` (`0..1`).
+    public func canvasNormalized(fromScreen point: ScreenPoint, in liveWindowFrame: ScreenRect? = nil) -> ScreenPoint {
+        let sr = screenRect(in: liveWindowFrame)
+        let w = max(1e-9, sr.width)
+        let h = max(1e-9, sr.height)
+        return ScreenPoint(x: (point.x - sr.x) / w, y: (point.y - sr.y) / h)
+    }
+
+    /// Converts canvas logical units `(0..unitsWidth, 0..unitsHeight)` to screen coordinates.
+    public func screenPoint(fromUnits p: ScreenPoint, in liveWindowFrame: ScreenRect? = nil) -> ScreenPoint {
+        let uv = ScreenPoint(x: p.x / Double(max(1, unitsWidth)), y: p.y / Double(max(1, unitsHeight)))
+        return screenPoint(fromCanvas: uv, in: liveWindowFrame)
+    }
+
+    /// Converts canvas-normalized `(u, v)` (`0..1`) to logical canvas units `(0..unitsWidth, 0..unitsHeight)`.
+    public func unitsPoint(fromCanvas uv: ScreenPoint) -> ScreenPoint {
+        ScreenPoint(x: uv.x * Double(unitsWidth), y: uv.y * Double(unitsHeight))
+    }
+
+    /// Looks up a region by id (e.g. `"r1"`), case-insensitively.
+    public func region(_ id: String) -> CanvasRegion? {
+        let target = id.lowercased()
+        return regions.first { $0.id.lowercased() == target }
+    }
+}
+
+/// Read-only advisory result of `analyzeCanvasTopology` (distance-transform regions, lineart gap leaks, and optional flood-fill preview).
+public struct CanvasTopologyResult: Codable, Hashable, Sendable {
+    public var regions: [CanvasRegion]
+    public var gaps: [CanvasGap]
+    public var previewEnclosed: Bool?
+    public var previewLeaksTo: String?
+    public var previewAreaFraction: Double?
+    public var previewSeed: ScreenPoint?
+    public var previewGapIds: [String]
+
+    public init(regions: [CanvasRegion] = [], gaps: [CanvasGap] = [],
+                previewEnclosed: Bool? = nil, previewLeaksTo: String? = nil,
+                previewAreaFraction: Double? = nil, previewSeed: ScreenPoint? = nil,
+                previewGapIds: [String] = []) {
+        self.regions = regions
+        self.gaps = gaps
+        self.previewEnclosed = previewEnclosed
+        self.previewLeaksTo = previewLeaksTo
+        self.previewAreaFraction = previewAreaFraction
+        self.previewSeed = previewSeed
+        self.previewGapIds = previewGapIds
+    }
+}
+
+/// General-purpose native visual geometry summary of a canvas/drawing viewport (normalized to window `0..1`).
+public struct CanvasScene: Codable, Hashable, Sendable {
+    public var windowId: UInt32?
+    public var windowFrame: ScreenRect?
+    /// Detected main canvas viewport normalized to the window (`0..1`).
+    public var viewport: ScreenRect
+    /// Dominant canvas background color formatted as `"#RRGGBB"`.
+    public var backgroundRGB: String
+    /// Tight bounding box of non-background ink normalized to the window (`0..1`), nil when blank.
+    public var inkBounds: ScreenRect?
+    /// Largest blank rectangular regions available for placing new artwork (normalized to window `0..1`).
+    public var openSpaces: [ScreenRect]
+    /// Detected closed regions with interior seed points (`r1..rK`).
+    public var regions: [CanvasRegion]
+    public var durationMs: Double
+
+    public init(windowId: UInt32? = nil, windowFrame: ScreenRect? = nil, viewport: ScreenRect,
+                backgroundRGB: String, inkBounds: ScreenRect? = nil, openSpaces: [ScreenRect] = [],
+                regions: [CanvasRegion] = [], durationMs: Double = 0) {
+        self.windowId = windowId
+        self.windowFrame = windowFrame
+        self.viewport = viewport
+        self.backgroundRGB = backgroundRGB
+        self.inkBounds = inkBounds
+        self.openSpaces = openSpaces
+        self.regions = regions
+        self.durationMs = durationMs
+    }
+}
+
+public typealias WindowPlacement = WindowInfo.Placement
+
+/// Lightweight live window-state check (~1–2 ms via WindowServer + batched AX app header) used as Fence 1
+/// for target-scoped snapshot reuse without running a full `AXSnapshotter.walk`.
+public struct WindowHeaderCheck: Sendable, Hashable {
+    public struct WindowEntry: Sendable, Hashable {
+        public var windowId: UInt32?
+        public var frame: ScreenRect?
+        public var isFocused: Bool
+        public var isMain: Bool
+        public var isDialogOrSheet: Bool
+        public var placement: WindowPlacement?
+
+        public init(windowId: UInt32? = nil, frame: ScreenRect? = nil, isFocused: Bool = false,
+                    isMain: Bool = false, isDialogOrSheet: Bool = false, placement: WindowPlacement? = nil) {
+            self.windowId = windowId
+            self.frame = frame
+            self.isFocused = isFocused
+            self.isMain = isMain
+            self.isDialogOrSheet = isDialogOrSheet
+            self.placement = placement
+        }
+    }
+
+    public var windows: [WindowEntry]
+    /// True if the app currently shows a dialog, attached `AXSheet`, or blocking/unlisted popover window.
+    public var hasDialogOrSheet: Bool
+    /// Live `windowId` of the focused window (nil if none or unknown).
+    public var focusedWindowId: UInt32?
+    /// Live `windowId` of the main window (nil if none or unknown).
+    public var mainWindowId: UInt32?
+
+    public init(windows: [WindowEntry], hasDialogOrSheet: Bool = false,
+                focusedWindowId: UInt32? = nil, mainWindowId: UInt32? = nil) {
+        self.windows = windows
+        self.hasDialogOrSheet = hasDialogOrSheet
+        self.focusedWindowId = focusedWindowId
+        self.mainWindowId = mainWindowId
+    }
+}

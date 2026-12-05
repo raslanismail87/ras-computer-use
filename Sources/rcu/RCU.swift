@@ -39,31 +39,76 @@ func parseRect(_ s: String) throws -> ScreenRect {
 struct Doctor: AsyncParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Check permissions and environment.")
     @Flag var json = false
+    @Flag(help: "Trigger macOS permission prompts and open the required System Settings pane.") var fix = false
+    @Flag(help: "With --fix, poll up to 60 s until missing permissions are granted.") var wait = false
 
     func run() async throws {
-        let report = Permissions.report()
+        var report = Permissions.report()
+        let host = Permissions.hostInfo()
+        let hostLabel = host.bundlePath.map { "\(host.name) (\($0))" } ?? host.name
+        if fix, (!report.accessibility || !report.screenRecording) {
+            let outcome = Permissions.promptAndOpenSettings(
+                missingAccessibility: !report.accessibility,
+                missingScreenRecording: !report.screenRecording,
+                force: true
+            )
+            if !json {
+                if outcome.suppressed {
+                    print("permission prompt:   suppressed (RCU_NO_PERMISSION_PROMPT=1 or test environment)")
+                } else if let pane = outcome.openedPane {
+                    print("opened settings:     System Settings › \(pane) for \(hostLabel)")
+                } else {
+                    print("permission prompt:   requested for \(hostLabel)")
+                }
+                if !report.screenRecording {
+                    print("→ Note: after enabling Screen Recording, quit and restart \(host.name) for macOS to apply it.")
+                }
+            }
+            if wait {
+                if !json { print("waiting up to 60 s for missing permissions...") }
+                let deadline = DispatchTime.now() + .seconds(60)
+                while DispatchTime.now() < deadline {
+                    report = Permissions.report()
+                    if report.accessibility && report.screenRecording { break }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+                report = Permissions.report()
+                if !json {
+                    if report.accessibility && report.screenRecording {
+                        print("permissions:         all granted.")
+                    } else {
+                        print("permissions:         still missing after 60 s (Screen Recording may need \(host.name) restart).")
+                    }
+                }
+            }
+        }
         if json { printJSON(report); return }
-        print("host app:            \(report.host)")
+        print("host app:            \(hostLabel)")
         print("accessibility:       \(report.accessibility ? "granted" : "MISSING")")
         print("screen recording:    \(report.screenRecording ? "granted" : "MISSING")")
         print("background delivery: \(report.backgroundDelivery ? "available" : "unavailable (foreground only)")")
+        let localURL = OpenRouterClient.resolveLocalBaseURL()
         let key = Secrets.resolve()
-        print("openrouter key:      \(key.key != nil ? "found in \(key.source ?? "environment")" : "MISSING")")
+        if let localURL {
+            print("local endpoint:      \(localURL.absoluteString)\(OpenRouterClient.isLoopback(localURL) ? " (loopback; keyless allowed)" : "")")
+        }
+        print("openrouter key:      \(key.key != nil ? "found in \(key.source ?? "environment")" : "not configured (optional; look + act work without a key)")")
         var rejected = false
-        if key.key != nil, let client = try? Models.client() {
+        if (key.key != nil || localURL != nil), let client = try? Models.client() {
             switch await client.keyStatus() {
             case .accepted(let credit):
-                print("openrouter accepts:  yes\(credit.map { String(format: " (credit left: $%.2f)", $0) } ?? "")")
+                print("model route accepts: yes\(credit.map { String(format: " (credit left: $%.2f)", $0) } ?? "")")
             case .rejected(let status):
                 rejected = true
-                print("openrouter accepts:  NO (HTTP \(status): the key is invalid, revoked, expired or out of credits)")
+                print("model route accepts: NO (HTTP \(status): the key is invalid, revoked, expired or out of credits)")
             case .unreachable(let reason):
-                print("openrouter accepts:  not checked (\(reason))")
+                print("model route accepts: not checked (\(reason))")
             }
         }
         let inception = Secrets.resolveInception()
         let mercury = OpenRouterClient.isMercury(ModelPlanner.model)
-        print("planner model:       \(ModelPlanner.model) (\(mercury ? "Inception's API, or OpenRouter where it serves it" : "OpenRouter"))")
+        let routeLabel = localURL != nil ? "local OpenAI-compatible" : (mercury ? "Inception's API, or OpenRouter where it serves it" : "OpenRouter")
+        print("planner model:       \(ModelPlanner.model) (\(routeLabel))")
         print("inception key:       \(inception.key != nil ? "found in \(inception.source ?? "environment")" : "not configured")\(mercury ? "" : " (only a Mercury planner uses it)")")
         print("judge models:        \(DecisionJudge.primaryModel), \(DecisionJudge.fallbackModel) (more than \(DecisionJudge.primaryMaxImages) images, or when the first fails)")
         print("skills:              \(SkillMemory.defaultDirectory)")
@@ -71,12 +116,13 @@ struct Doctor: AsyncParsableCommand {
         for g in report.guidance { print("→ \(g)") }
         for w in key.warnings { print("→ \(w)") }
         for w in inception.warnings { print("→ \(w)") }
-        if key.key == nil { print("→ Run `rcu setup --from <path to .env>` to store OPENROUTER_API_KEY for every host.") }
-        if rejected || key.key == nil {
-            let planning = mercury ? (inception.key != nil ? "planning goes to Inception's API only" : "nothing can plan") : "nothing can plan"
-            print("→ Without an accepted OpenRouter key, \(planning) and visual checks are off. Store a working key with `rcu setup --from <path to .env>`.")
+        if key.key == nil && localURL == nil {
+            print("→ Zero-key mode active: `look` (with on-device OCR/marks) and `act` work out of the box.")
+            print("→ For optional `do` / remote `ask`, set RCU_LOCAL_BASE_URL in ~/.config/ras-computer-use/config.toml or run `rcu setup --from <path to .env>`.")
+        } else if rejected {
+            print("→ Model route rejected credentials. Store a working key with `rcu setup --from <path to .env>`.")
         }
-        if mercury, inception.key == nil { print("→ The Mercury planner needs INCEPTION_API_KEY: OpenRouter no longer serves Mercury.") }
+        if localURL == nil, mercury, inception.key == nil { print("→ The Mercury planner needs INCEPTION_API_KEY: OpenRouter no longer serves Mercury.") }
     }
 }
 
@@ -86,7 +132,7 @@ struct Look: AsyncParsableCommand {
     @Flag(help: "Only the focused window.") var focusedOnly = false
     @Flag(help: "List the elements of every window, not only of the window in use, dialogs and panels.") var allWindows = false
     @Flag(help: "Include the menu command index.") var menu = false
-    @Option(help: "Token budget for the text rendering.") var budget = 3000
+    @Option(help: "Token budget for the text rendering.") var budget = 1500
     @Option(help: "Write a JPEG of the app window to this path.") var image: String?
     @Flag var json = false
 
@@ -95,7 +141,7 @@ struct Look: AsyncParsableCommand {
         let snap = try await desktop.snapshot(target, options: SnapshotOptions(allWindows: !focusedOnly, walkAllWindows: allWindows))
         if json { printJSON(snap); return }
         let commands = menu ? try await desktop.menuIndex(target) : []
-        print(ObservationRenderer(tokenBudget: budget).render(snap, menu: commands))
+        print(ObservationRenderer.compact(tokenBudget: budget).render(snap, menu: commands))
         if let image {
             let cap = try await desktop.capture(.window(target, windowId: snap.windows.first?.windowId))
             try desktop.encodeJPEG(cap, maxSide: 1600, quality: 0.85).write(to: URL(fileURLWithPath: image))

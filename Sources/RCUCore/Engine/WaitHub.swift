@@ -28,12 +28,18 @@ public final class WaitHub: @unchecked Sendable {
     let checker: ScreenChecker?
     /// Applied to every snapshot taken here (the engine restores text that only OCR could read).
     var decorate: (@Sendable (inout Snapshot) -> Void)?
+    /// Optional lookup for the active persisted `CanvasFrame` of an app (for `canvas`/`r#` color & OCR checks).
+    var activeCanvas: (@Sendable (AppRef) -> CanvasFrame?)?
     private let lock = NSLock()
     private var eventCounts: [Int32: Int] = [:]
-    /// Each app's notification count at its last notification of changed content, and of a window coming or going.
+    /// Each app's notification count at its last notification of changed content, focus, and of a window coming or going.
     private var contentCounts: [Int32: Int] = [:]
     private var windowCounts: [Int32: Int] = [:]
     private var windowSetCounts: [Int32: Int] = [:]
+    private var focusCounts: [Int32: Int] = [:]
+    private var structuralCounts: [Int32: Int] = [:]
+    private var windowStructuralCounts: [Int32: Int] = [:]
+    private var lastEventTimes: [Int32: DispatchTime] = [:]
     private var listeners: [Int32: Task<Void, Never>] = [:]
     private var waiters: [Int32: [UInt64: Waiter]] = [:]
     private var lastWaiter: UInt64 = 0
@@ -44,6 +50,7 @@ public final class WaitHub: @unchecked Sendable {
     private final class Waiter: @unchecked Sendable {
         var continuation: CheckedContinuation<Void, Never>?
         var done = false
+        var filter: Set<UIEventKind>?
     }
 
     public init(desktop: DesktopIO, resolver: Resolver, checker: ScreenChecker?) {
@@ -59,9 +66,19 @@ public final class WaitHub: @unchecked Sendable {
     static let contentKinds: Set<UIEventKind> = [.valueChanged, .titleChanged, .windowCreated, .windowDestroyed, .sheetCreated,
                                                  .elementDestroyed, .menuOpened, .layoutChanged, .selectionChanged]
     static let windowKinds: Set<UIEventKind> = [.windowCreated, .windowDestroyed, .sheetCreated, .focusedWindowChanged]
+    static let focusKinds: Set<UIEventKind> = [.focusedElementChanged, .focusedWindowChanged, .selectionChanged, .appActivated]
     /// A window or sheet that came or went, or a window that changed its size (a rotated picture, a pane that
     /// opened): unlike a change of the focused window or a move, input delivery does not cause these.
     static let windowSetKinds: Set<UIEventKind> = [.windowCreated, .windowDestroyed, .sheetCreated, .windowResized]
+    /// Window/sheet/menu structural notifications (excludes `.elementDestroyed`, which Finder outline/list arrow
+    /// navigation fires on every keystroke as ephemeral rows/previews recycle).
+    static let windowStructuralKinds: Set<UIEventKind> = [.windowCreated, .windowDestroyed, .sheetCreated, .focusedWindowChanged,
+                                                          .windowResized, .menuOpened, .menuClosed]
+    /// Notifications that may add, remove, resize or reorder controls/windows (invalidating structural snapshot reuse).
+    /// Excludes `.layoutChanged` because list/outline navigation (e.g. Finder arrow keys) fires `AXLayoutChanged`
+    /// without altering windows or dialogs; Fence 1 (`windowHeaderCheck`) and Fence 2 (`refresh`/`focusedElement`)
+    /// live-verify geometry, focus and target identity.
+    static let structuralKinds: Set<UIEventKind> = windowStructuralKinds.union([.elementDestroyed])
 
     /// Starts counting accessibility notifications for the app (idempotent).
     public func listen(_ app: AppRef) async {
@@ -84,14 +101,26 @@ public final class WaitHub: @unchecked Sendable {
         let ready: [CheckedContinuation<Void, Never>] = lock.withLock {
             let count = (eventCounts[pid] ?? 0) + 1
             eventCounts[pid] = count
+            lastEventTimes[pid] = DispatchTime.now()
             if Self.contentKinds.contains(event.kind) { contentCounts[pid] = count }
             if Self.windowKinds.contains(event.kind) { windowCounts[pid] = count }
             if Self.windowSetKinds.contains(event.kind) { windowSetCounts[pid] = count }
-            return (waiters.removeValue(forKey: pid) ?? [:]).values.compactMap { w -> CheckedContinuation<Void, Never>? in
+            if Self.focusKinds.contains(event.kind) { focusCounts[pid] = count }
+            if Self.structuralKinds.contains(event.kind) { structuralCounts[pid] = count }
+            if Self.windowStructuralKinds.contains(event.kind) { windowStructuralCounts[pid] = count }
+            guard var bucket = waiters[pid], !bucket.isEmpty else { return [] }
+            var wakeList: [CheckedContinuation<Void, Never>] = []
+            for (id, w) in bucket {
+                if let filter = w.filter, !filter.contains(event.kind) { continue }
+                bucket.removeValue(forKey: id)
                 w.done = true
-                defer { w.continuation = nil }
-                return w.continuation
+                if let c = w.continuation {
+                    w.continuation = nil
+                    wakeList.append(c)
+                }
             }
+            if bucket.isEmpty { waiters.removeValue(forKey: pid) } else { waiters[pid] = bucket }
+            return wakeList
         }
         for c in ready { c.resume() }
     }
@@ -114,16 +143,47 @@ public final class WaitHub: @unchecked Sendable {
         lock.withLock { (windowSetCounts[app.pid] ?? 0) > mark }
     }
 
-    /// A revoked operation resumes no waiter by itself, so a wait looks at its operation at least this often.
+    func focusChanged(_ app: AppRef, since mark: Int) -> Bool {
+        lock.withLock { (focusCounts[app.pid] ?? 0) > mark }
+    }
+
+    func isListening(_ app: AppRef) -> Bool {
+        lock.withLock { listeners[app.pid] != nil }
+    }
+
+    func structuralEvents(_ app: AppRef) -> Int {
+        lock.withLock { structuralCounts[app.pid] ?? 0 }
+    }
+
+    func structuralChanged(_ app: AppRef, since mark: Int) -> Bool {
+        lock.withLock { (structuralCounts[app.pid] ?? 0) > mark }
+    }
+
+    func windowStructuralEvents(_ app: AppRef) -> Int {
+        lock.withLock { windowStructuralCounts[app.pid] ?? 0 }
+    }
+
+    func windowStructuralChanged(_ app: AppRef, since mark: Int) -> Bool {
+        lock.withLock { (windowStructuralCounts[app.pid] ?? 0) > mark }
+    }
+
+    func lastEventTime(_ app: AppRef) -> DispatchTime? {
+        lock.withLock { lastEventTimes[app.pid] }
+    }
+
+    /// Slice interval for `RegionWatch` waits that lack a revocation callback.
     static let liveCheckMs = 100.0
 
-    /// Suspends until the app posts a notification after the count `seen`, until `ms` have passed, or until the task is
-    /// cancelled, whichever comes first.
-    func wake(_ app: AppRef, after seen: Int, withinMs ms: Double) async {
-        let ms = OperationContext.current == nil ? ms : min(ms, Self.liveCheckMs)
-        guard ms > 0 else { return }
+    /// Exponential backoff polling schedule (ms) for full tree walks when an app posts no notifications.
+    static let walkPollSchedule: [Double] = [15, 30, 60, 120, 250]
+
+    /// Suspends until the app posts a matching notification after the count `seen`, until `ms` have passed,
+    /// until the `OperationSignal` is revoked (push-woken immediately, zero polling), or until the task is cancelled.
+    func wake(_ app: AppRef, after seen: Int, withinMs ms: Double, kinds: Set<UIEventKind>? = nil) async {
+        guard ms > 0, !Self.stopped else { return }
         let pid = app.pid
         let waiter = Waiter()
+        waiter.filter = kinds
         let id: UInt64? = lock.withLock {
             guard (eventCounts[pid] ?? 0) == seen else { return nil }
             lastWaiter += 1
@@ -131,6 +191,8 @@ public final class WaitHub: @unchecked Sendable {
             return lastWaiter
         }
         guard let id else { return }
+        let signal = OperationContext.current?.signal
+        let revokeToken = signal?.addRevocationWaiter { [weak self] in self?.finish(pid, id) }
         let timer = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: UInt64(ms * 1_000_000)) } catch { return }
             self?.finish(pid, id)
@@ -148,6 +210,7 @@ public final class WaitHub: @unchecked Sendable {
             self.finish(pid, id)
         }
         timer.cancel()
+        signal?.removeRevocationWaiter(revokeToken)
     }
 
     private func finish(_ pid: Int32, _ id: UInt64) {
@@ -170,11 +233,22 @@ public final class WaitHub: @unchecked Sendable {
                       firstEventMs: Double = 200, maxMs: Double = 400) async -> Double {
         let start = DispatchTime.now()
         var last = events(app)
+        let alreadyReacted = mark.map { last > $0 } ?? false
+        var reacted = mark == nil || alreadyReacted
         var lastChange = 0.0
-        var reacted = mark.map { last > $0 } ?? true
+        var effectiveMinMs = minMs
+        // When `since` is given and the app already emitted its reaction before `quiet` was called (e.g. during
+        // resolution or `settle`), credit the silent time already elapsed since that event. Explicit pacing calls
+        // (`mark == nil`, such as `confirmPacingMs` and `commandPacingMs`) never enter this fast-path.
+        if alreadyReacted, let lastAt = lastEventTime(app) {
+            let priorQuiet = Self.ms(since: lastAt)
+            if priorQuiet >= max(quietMs, minMs) { return 0 }
+            lastChange = -priorQuiet
+            effectiveMinMs = max(0, minMs - priorQuiet)
+        }
         while true {
             let now = Self.ms(since: start)
-            let due = min(maxMs, reacted ? max(minMs, lastChange + quietMs) : firstEventMs)
+            let due = min(maxMs, reacted ? max(effectiveMinMs, lastChange + quietMs) : firstEventMs)
             if now >= due || Self.stopped { break }
             await wake(app, after: last, withinMs: due - now)
             let count = events(app)
@@ -235,9 +309,21 @@ public final class WaitHub: @unchecked Sendable {
     static func needsElements(_ c: Condition) -> Bool {
         switch c {
         case .windowAppears, .windowGone, .frontmost, .fileExists, .fileContains, .check, .regionChanged: return false
-        case .all(let cs): return cs.contains(where: needsElements)
+        case .all(let cs), .any(let cs): return cs.contains(where: needsElements)
+        case .not(let inner): return needsElements(inner)
+        case .ocrContains, .regionColor: return true
         default: return true
         }
+    }
+
+    /// Event kinds that can change whether `parts` hold; nil means wake on any notification.
+    static func wakeFilter(for parts: [Condition], settleActive: Bool) -> Set<UIEventKind>? {
+        // When settle is armed, content events must wake us to reset the settle timer.
+        if settleActive { return nil }
+        guard !parts.isEmpty else { return nil }
+        if parts.allSatisfy(isWindowPart) { return windowKinds.union(windowSetKinds).union([.elementDestroyed]) }
+        if parts.allSatisfy({ if case .focused = $0 { return true }; return false }) { return focusKinds.union(windowKinds) }
+        return nil
     }
 
     // MARK: Evaluation
@@ -267,9 +353,61 @@ public final class WaitHub: @unchecked Sendable {
     static func holdsByAbsence(_ c: Condition, _ snap: Snapshot) -> Bool {
         switch c {
         case .windowGone: return windowHolds(c, snap)
-        case .gone(let t): return t.mark == nil && evaluateElements(c, snap)
+        case .gone(let t): return t.hasNoVisualQuery && evaluateElements(c, snap)
+        case .not(let inner):
+            switch inner {
+            case .windowAppears: return !windowHolds(inner, snap)
+            case .exists(let t): return t.hasNoVisualQuery && !evaluateElements(inner, snap)
+            case .contains, .valueEquals, .focused: return !evaluateElements(inner, snap)
+            case .ocrContains: return true
+            case .all(let cs): return cs.contains { !evaluateElements($0, snap) }
+            case .any(let cs): return cs.allSatisfy { !evaluateElements($0, snap) }
+            default: return false
+            }
+        case .any(let cs): return cs.contains { holdsByAbsence($0, snap) }
+        case .all(let cs): return cs.contains { holdsByAbsence($0, snap) }
         default: return false
         }
+    }
+
+    /// When a snapshot has culled collection rows (`hiddenRows > 0`), absence of an element cannot be proven.
+    static func culledForAbsence(_ c: Condition, _ snap: Snapshot) -> String? {
+        let target: Target?
+        switch c {
+        case .gone(let t):
+            guard !isWindowPart(c), window(t, snap) == nil else { return nil }
+            target = t
+        case .not(let inner):
+            switch inner {
+            case .exists(let t):
+                guard window(t, snap) == nil, !isWindowPart(inner) else { return nil }
+                target = t
+            case .contains(let t, _):
+                if let why = unreadText(inner, snap) { return why }
+                target = t
+            default:
+                return nil
+            }
+        default:
+            return nil
+        }
+        guard let t = target else { return nil }
+        let dialog = Resolver.blockingDialog(snap)
+        let blocked = Resolver.blockedBySheet(snap)
+        let windowRefs: Set<String>? = t.window.map(Resolver.matchers.matcher).map { m in
+            Set(snap.windows.filter { m.score([$0.title]) != nil }.map(\.ref))
+        }
+        if let cut = snap.elements.first(where: { el in
+            guard (el.hiddenRows ?? 0) > 0 else { return false }
+            if let windowRefs, !windowRefs.isEmpty, let w = el.windowRef, !windowRefs.contains(w) { return false }
+            if blocked.contains(el.ref) { return false }
+            if let dialog, let w = el.windowRef, w != dialog,
+               !Resolver.insideSheetShownAs(dialog, el, in: snap), !Resolver.isSheetShownAs(dialog, el, in: snap) { return false }
+            return true
+        }), let rows = cut.hiddenRows {
+            return "\(rows) rows of \(cut.ref) are out of view and were not read, so absence is unproven"
+        }
+        return nil
     }
 
     /// How many elements a read that has to prove absence may hold, when a default read was cut at its limit.
@@ -297,16 +435,17 @@ public final class WaitHub: @unchecked Sendable {
     /// One evaluation of a deterministic condition against the current UI. A window missing from a window list that
     /// was cut short counts as absent only after a full snapshot confirmed it, when that absence would make the
     /// condition hold.
-    public func evaluate(_ c: Condition, app: AppRef) async -> Bool {
+    public func evaluate(_ c: Condition, app: AppRef, canvas: CanvasFrame? = nil) async -> Bool {
         guard c.isDeterministic else { return false }
         var bound: [Int: ElementHandle] = [:]
-        return await look(c.parts, app: app, bound: &bound, quick: true, everyWindow: false).met
+        return await look(c.parts, app: app, bound: &bound, quick: true, everyWindow: false, canvas: canvas).met
     }
 
     /// Evaluates all parts at one instant on at most one snapshot. File and frontmost parts need no UI and go first.
     /// With `quick`, a part bound to an element reads that element alone and window parts read the window list alone;
     /// whatever that leaves undecided is settled on one full snapshot, which also binds the elements it finds.
-    func look(_ parts: [Condition], app: AppRef, bound: inout [Int: ElementHandle], quick: Bool, everyWindow: Bool = false) async -> Verdict {
+    func look(_ parts: [Condition], app: AppRef, bound: inout [Int: ElementHandle], quick: Bool, everyWindow: Bool = false,
+              goneWindowIds: [Int: [UInt32]] = [:], canvas: CanvasFrame? = nil) async -> Verdict {
         var open: [Int] = []
         var notYet: Condition?
         var unreadablePart: (Condition, String)?
@@ -348,6 +487,19 @@ public final class WaitHub: @unchecked Sendable {
         if let notYet { return Verdict(met: false, firm: false, unmet: notYet) }
         if open.isEmpty { return met() }
 
+        // Zero-IPC WindowServer fast-path for `.windowGone` / `gone w#`: while the closing window's CGWindowID is
+        // still on screen in WindowServer (~0.2 ms), avoid stalling on slow AX window-list IPC during modal teardown.
+        if quick {
+            for i in open {
+                guard let ids = goneWindowIds[i], !ids.isEmpty else { continue }
+                for wid in ids {
+                    if await desktop.windowExists(id: wid) == true {
+                        return Verdict(met: false, firm: true, unmet: parts[i])
+                    }
+                }
+            }
+        }
+
         // The window list read by itself, once read (nil inside: it could not be read).
         var list: Snapshot??
         if quick, open.allSatisfy({ Self.isWindowPart(parts[$0]) }) {
@@ -357,11 +509,15 @@ public final class WaitHub: @unchecked Sendable {
             list = .some(listed)
             let read = open.map { i -> (part: Condition, holds: Bool, firm: Bool) in
                 let present = listed.map { Self.windowListed(parts[i], $0) } ?? false
-                return (parts[i], present == Self.awaitsPresence(parts[i]), present || listed.map { !$0.truncated } == true)
+                return (parts[i], present == Self.awaitsPresence(parts[i]), present || listed.map { !$0.truncated && !$0.unanswered } == true)
             }
             let missed = read.filter { !$0.holds }
             if let miss = missed.first(where: \.firm) ?? missed.first { return Verdict(met: false, firm: miss.firm, unmet: miss.part) }
             if read.allSatisfy(\.firm) { return met() }
+            if listed?.unanswered == true {
+                let unfirm = read.first(where: { !$0.firm })?.part ?? parts[open[0]]
+                return Verdict(met: false, firm: false, unmet: unfirm, snapshot: listed, unreadable: Self.partialRead)
+            }
         }
 
         guard var snap = try? await desktop.snapshot(app, options: SnapshotOptions(walkAllWindows: everyWindow)) else { return Verdict(met: false, unmet: parts[open[0]]) }
@@ -391,52 +547,134 @@ public final class WaitHub: @unchecked Sendable {
         var unproven: Condition?
         for i in open {
             let part = parts[i]
-            if snap.truncated, Self.holdsByAbsence(part, snap) {
-                // A window list read by itself is complete even when the element walk was cut.
-                if Self.isWindowPart(part) {
-                    if list == nil { list = .some(try? await desktop.snapshot(app, options: SnapshotOptions(allWindows: true, maxElements: 0))) }
-                    if let listed = list ?? nil, !listed.truncated, Self.windowHolds(part, listed) { continue }
+            let outcome = await evaluatePart(part, in: snap, front: front, app: app, list: &list, canvas: canvas)
+            if outcome.holds { continue }
+            if let why = outcome.unreadable {
+                if outcome.deferUnreadable {
+                    unreadablePart = unreadablePart ?? (part, why)
+                    continue
                 }
+                return Verdict(met: false, firm: outcome.firm, unmet: part, snapshot: snap, unreadable: why)
+            }
+            if outcome.unproven {
                 if unproven == nil { unproven = part }
                 continue
             }
-            let holds: Bool
-            switch part {
-            case .windowAppears, .windowGone:
-                holds = Self.windowHolds(part, snap)
-            case .colorIs(let target, let hex):
-                holds = await showsColour(target, hex, in: snap, app: app)
-            case .styled(let target?, let text, let traits):
-                if let el = Self.styleSubject(target, text: text, snap),
-                   let style = try? await desktop.textStyle(app, element: ElementHandle(snapshotId: snap.id, ref: el.ref), text: text) {
-                    holds = style.matches(traits)
-                    if !holds, let why = style.unreadable(traits) {
-                        unreadablePart = unreadablePart ?? (part, why)
-                        continue
-                    }
-                } else {
-                    holds = false
-                }
-            default:
-                // With a dialog in front, its own window usually holds the answer.
-                holds = (Self.positive(part) && front.map { Self.evaluateElements(part, $0) } == true) || Self.evaluateElements(part, snap)
-                if !holds, case let cut = Self.cutValues(part, snap), !cut.isEmpty {
-                    let (whole, unread) = await uncut(cut, in: snap, app: app)
-                    if Self.evaluateElements(part, whole) { continue }
-                    if let el = unread.first {
-                        let why = "\(el.ref) shows only the first \(Self.shownValueLimit) characters of its text and the rest could not be read"
-                        return Verdict(met: false, unmet: part, snapshot: snap, unreadable: why)
-                    }
-                }
-                if !holds, let why = Self.unreadText(part, snap) {
-                    return Verdict(met: false, unmet: part, snapshot: snap, unreadable: why)
-                }
-            }
-            if !holds { return Verdict(met: false, unmet: part, snapshot: snap) }
+            return Verdict(met: false, unmet: part, snapshot: snap, note: outcome.note)
         }
         // Not firm: a later look may read the app in full.
         if let unproven { return Verdict(met: false, firm: false, unmet: unproven, snapshot: snap, unreadable: Self.partialRead) }
         return met(snap)
+    }
+
+    private struct PartOutcome {
+        var holds: Bool
+        var unproven = false
+        var unreadable: String?
+        var deferUnreadable = false
+        var firm = true
+        var note: String?
+    }
+
+    private func evaluatePart(_ part: Condition, in snap: Snapshot, front: Snapshot?, app: AppRef,
+                              list: inout Snapshot??, canvas: CanvasFrame? = nil) async -> PartOutcome {
+        if (snap.truncated || snap.unanswered), Self.holdsByAbsence(part, snap) {
+            // A window list read by itself is complete even when the element walk was cut.
+            if Self.isWindowPart(part) {
+                if list == nil { list = .some(try? await desktop.snapshot(app, options: SnapshotOptions(allWindows: true, maxElements: 0))) }
+                if let listed = list ?? nil, !listed.truncated, !listed.unanswered, Self.windowHolds(part, listed) { return PartOutcome(holds: true) }
+            } else if case .not(let inner) = part, Self.isWindowPart(inner) {
+                if list == nil { list = .some(try? await desktop.snapshot(app, options: SnapshotOptions(allWindows: true, maxElements: 0))) }
+                if let listed = list ?? nil, !listed.truncated, !listed.unanswered { return PartOutcome(holds: !Self.windowHolds(inner, listed)) }
+            }
+            return PartOutcome(holds: false, unproven: true, firm: false)
+        }
+        if let culled = Self.culledForAbsence(part, snap), Self.holdsByAbsence(part, snap) {
+            return PartOutcome(holds: false, unreadable: culled, firm: false)
+        }
+        switch part {
+        case .fileExists, .fileContains, .frontmost:
+            let file = await holdsWithoutUI(part)
+            return PartOutcome(holds: file.holds, note: file.note)
+        case .windowAppears, .windowGone:
+            return PartOutcome(holds: Self.windowHolds(part, snap))
+        case .colorIs(let target, let spec):
+            return PartOutcome(holds: await showsColour(target, spec, in: snap, app: app, canvas: canvas))
+        case .regionColor(let target, let spec):
+            return PartOutcome(holds: await showsRegionColour(target, spec, in: snap, app: app, canvas: canvas))
+        case .ocrContains(let target, let text):
+            let ocr = await checkOCRContains(target, text, in: snap, app: app, canvas: canvas)
+            return PartOutcome(holds: ocr.matched, unreadable: ocr.unreadable)
+        case .styled(let target, let text, let traits):
+            if let target {
+                if let el = Self.styleSubject(target, text: text, snap),
+                   let style = try? await desktop.textStyle(app, element: ElementHandle(snapshotId: snap.id, ref: el.ref), text: text) {
+                    if style.matches(traits) { return PartOutcome(holds: true) }
+                    if let why = style.unreadable(traits) { return PartOutcome(holds: false, unreadable: why, deferUnreadable: true) }
+                }
+                return PartOutcome(holds: false)
+            } else {
+                let style = try? await desktop.textStyle(app, element: nil, text: text)
+                if let style, style.matches(traits) { return PartOutcome(holds: true) }
+                if let why = style?.unreadable(traits) { return PartOutcome(holds: false, unreadable: why, deferUnreadable: true) }
+                return PartOutcome(holds: false)
+            }
+        case .all(let cs):
+            for sub in cs {
+                let r = await evaluatePart(sub, in: snap, front: front, app: app, list: &list, canvas: canvas)
+                if !r.holds { return r }
+            }
+            return PartOutcome(holds: true)
+        case .any(let cs):
+            var firstUnproven: PartOutcome?
+            var firstUnreadable: PartOutcome?
+            for sub in cs {
+                let r = await evaluatePart(sub, in: snap, front: front, app: app, list: &list, canvas: canvas)
+                if r.holds { return PartOutcome(holds: true) }
+                if r.unreadable != nil, firstUnreadable == nil { firstUnreadable = r }
+                if r.unproven, firstUnproven == nil { firstUnproven = r }
+            }
+            return firstUnreadable ?? firstUnproven ?? PartOutcome(holds: false)
+        case .not(let inner):
+            // Negation of absence-sensitive checks requires complete observation (never satisfied on truncated/unanswered reads).
+            if snap.unanswered {
+                return PartOutcome(holds: false, unproven: true, unreadable: Self.partialRead, firm: false)
+            }
+            if case .ocrContains(let target, let text) = inner {
+                let ocr = await checkOCRContains(target, text, in: snap, app: app, canvas: canvas)
+                if let why = ocr.unreadable { return PartOutcome(holds: false, unreadable: why, firm: false) }
+                return PartOutcome(holds: !ocr.matched)
+            }
+            if case .windowAppears = inner {
+                if snap.truncated {
+                    if list == nil { list = .some(try? await desktop.snapshot(app, options: SnapshotOptions(allWindows: true, maxElements: 0))) }
+                    if let listed = list ?? nil, !listed.truncated, !listed.unanswered { return PartOutcome(holds: !Self.windowHolds(inner, listed)) }
+                    return PartOutcome(holds: false, unproven: true, firm: false)
+                }
+                return PartOutcome(holds: !Self.windowHolds(inner, snap))
+            }
+            let r = await evaluatePart(inner, in: snap, front: front, app: app, list: &list, canvas: canvas)
+            if r.unproven { return PartOutcome(holds: false, unproven: true, firm: false) }
+            if let why = r.unreadable { return PartOutcome(holds: false, unreadable: why, firm: false) }
+            return PartOutcome(holds: !r.holds)
+        default:
+            // With a dialog in front, its own window usually holds the answer.
+            let holds = (Self.positive(part) && front.map { Self.evaluateElements(part, $0) } == true) || Self.evaluateElements(part, snap)
+            if holds { return PartOutcome(holds: true) }
+            let cut = Self.cutValues(part, snap)
+            if !cut.isEmpty {
+                let (whole, unread) = await uncut(cut, in: snap, app: app)
+                if Self.evaluateElements(part, whole) { return PartOutcome(holds: true) }
+                if let el = unread.first {
+                    let why = "\(el.ref) shows only the first \(Self.shownValueLimit) characters of its text and the rest could not be read"
+                    return PartOutcome(holds: false, unreadable: why)
+                }
+            }
+            if let why = Self.unreadText(part, snap) {
+                return PartOutcome(holds: false, unreadable: why)
+            }
+            return PartOutcome(holds: false)
+        }
     }
 
     /// A snapshot shows at most this much of an element's value, followed by "…". The native snapshot cuts at exactly
@@ -566,6 +804,26 @@ public final class WaitHub: @unchecked Sendable {
         }
     }
 
+    /// WindowServer IDs of windows known from `seed` (or target anchor) that a `.windowGone` / `gone w#` part waits
+    /// to close. Non-empty only when every matching window in `seed` has a concrete `windowId`.
+    static func watchedGoneWindowIds(_ part: Condition, in seed: Snapshot?) -> [UInt32]? {
+        switch part {
+        case .windowGone(let pattern):
+            guard let seed else { return nil }
+            let matched = seed.windows.filter { Resolver.windowMatches(pattern, $0) }
+            guard !matched.isEmpty else { return nil }
+            let ids = matched.compactMap(\.windowId)
+            return ids.count == matched.count ? ids : nil
+        case .gone(let t):
+            guard let ref = windowRef(t) else { return nil }
+            if case .window(let id?, _, _)? = t.anchor { return [id] }
+            if let id = seed?.window(ref)?.windowId { return [id] }
+            return nil
+        default:
+            return nil
+        }
+    }
+
     static func windowHolds(_ c: Condition, _ snap: Snapshot) -> Bool { windowListed(c, snap) == awaitsPresence(c) }
 
     /// The focused window by itself when it is not the main window (a dialog or panel in front).
@@ -616,14 +874,90 @@ public final class WaitHub: @unchecked Sendable {
         }
     }
 
-    private func showsColour(_ target: Target, _ hex: String, in snap: Snapshot, app: AppRef) async -> Bool {
+    private func showsColour(_ target: Target, _ spec: String, in snap: Snapshot, app: AppRef, canvas: CanvasFrame? = nil) async -> Bool {
+        guard let parsed = ColourSample.parseSpec(spec), let want = ColourSample.parse(parsed.hex) else { return false }
         // A colour well states its colour exactly ("rgb 1 0 0 1"); its few pixels are drawn in the display's space.
-        if target.relative == nil, let well = Self.firstElement(target, snap), well.role == "AXColorWell", ColourPanel.components(well.value) != nil {
-            return Self.shows(well.value, hex)
+        if target.relative == nil, target.canvasTarget == nil, let well = Self.firstElement(target, snap),
+           well.role == "AXColorWell", let comp = ColourPanel.components(well.value) {
+            if let tol = parsed.deltaE {
+                return ColourSample.matches((comp.r, comp.g, comp.b), want, deltaETolerance: tol) && comp.a > 0.99
+            }
+            return Self.shows(well.value, parsed.hex)
         }
-        guard let (rect, window) = Self.colourRegion(target, snap), let want = ColourSample.parse(hex),
-              let c = await colour(rect, window: window, app: app) else { return false }
-        return shows(c, want)
+        let resolvedCanvas = canvas ?? activeCanvas?(app)
+        guard let region = Self.colourRegionInfo(target, snap, canvas: resolvedCanvas) else { return false }
+        // Fast path: GPU-cropped sampleColor when supported by the desktop.
+        if let wid = region.windowId, let norm = region.normalizedRect,
+           let probe = try? await desktop.sampleColor(windowId: wid, normalizedRect: norm) {
+            return matchesColour(probe.rgb, want, deltaE: parsed.deltaE)
+        }
+        guard let c = await colour(region.rect, window: region.windowId, app: app) else { return false }
+        return matchesColour(c, want, deltaE: parsed.deltaE)
+    }
+
+    private func showsRegionColour(_ target: Target, _ spec: String, in snap: Snapshot, app: AppRef, canvas: CanvasFrame? = nil) async -> Bool {
+        guard let parsed = ColourSample.parseSpec(spec), let want = ColourSample.parse(parsed.hex) else { return false }
+        let resolvedCanvas = canvas ?? activeCanvas?(app)
+        guard let region = Self.colourRegionInfo(target, snap, canvas: resolvedCanvas) else { return false }
+        // Fast path: GPU-cropped sampleColor when supported by the desktop.
+        if let wid = region.windowId, let norm = region.normalizedRect,
+           let probe = try? await desktop.sampleColor(windowId: wid, normalizedRect: norm) {
+            return matchesColour(probe.rgb, want, deltaE: parsed.deltaE)
+        }
+        guard let image = try? await desktop.capture(.window(app, windowId: region.windowId)) else { return false }
+        if let m = RowHighlight.mean(region.rect, image) {
+            let avg = (r: Int(m[0].rounded()), g: Int(m[1].rounded()), b: Int(m[2].rounded()))
+            if matchesColour(avg, want, deltaE: parsed.deltaE) { return true }
+        }
+        if let med = ColourSample.median(in: image, rect: region.rect), matchesColour(med, want, deltaE: parsed.deltaE) { return true }
+        return false
+    }
+
+    private func checkOCRContains(_ target: Target?, _ text: String, in snap: Snapshot, app: AppRef, canvas: CanvasFrame? = nil) async -> (matched: Bool, unreadable: String?) {
+        let resolvedCanvas = canvas ?? activeCanvas?(app)
+        let region: ScreenRect?
+        if let target {
+            region = Self.colourRegionInfo(target, snap, canvas: resolvedCanvas)?.rect ?? Self.firstElement(target, snap)?.frame ?? Self.window(target, snap)?.frame
+        } else {
+            region = snap.windows.first(where: \.isFocused)?.frame ?? snap.windows.first?.frame
+        }
+        guard let region, !region.isEmpty else {
+            return (false, "no readable window or target region for ocr_contains")
+        }
+        guard let boxes = try? await desktop.ocr(region, in: app) else {
+            return (false, "text recognition could not read the region")
+        }
+        let wanted = Resolver.drawn(text)
+        guard !wanted.isEmpty else { return (false, nil) }
+        for box in boxes {
+            if Self.mentions(box.text, text) || Resolver.drawn(box.text).contains(wanted) { return (true, nil) }
+        }
+        let joined = boxes.map(\.text).joined(separator: " ")
+        return (Self.mentions(joined, text) || Resolver.drawn(joined).contains(wanted), nil)
+    }
+
+    /// Screen rect, windowId, and window-normalized `0..1` rect (when available) for pixel/color sampling.
+    static func colourRegionInfo(_ t: Target, _ s: Snapshot, canvas: CanvasFrame? = nil) -> (rect: ScreenRect, windowId: UInt32?, normalizedRect: ScreenRect?)? {
+        func normalize(_ rect: ScreenRect, in winFrame: ScreenRect?) -> ScreenRect? {
+            guard let wf = winFrame, wf.width > 1, wf.height > 1 else { return nil }
+            let x0 = max(0.0, min(1.0, (rect.minX - wf.minX) / wf.width))
+            let y0 = max(0.0, min(1.0, (rect.minY - wf.minY) / wf.height))
+            let x1 = max(x0, min(1.0, (rect.maxX - wf.minX) / wf.width))
+            let y1 = max(y0, min(1.0, (rect.maxY - wf.minY) / wf.height))
+            let w = max(1.0 / wf.width, x1 - x0)
+            let h = max(1.0 / wf.height, y1 - y0)
+            return ScreenRect(x: min(x0, max(0, 1 - w)), y: min(y0, max(0, 1 - h)), width: min(1.0, w), height: min(1.0, h))
+        }
+        if t.canvasTarget != nil {
+            guard let canvas, let resolved = try? Resolver.resolveCanvasTarget(t, canvas: canvas, in: s),
+                  let rect = resolved.frame else { return nil }
+            let win = s.windows.first { $0.windowId == canvas.windowId }
+            return (rect, canvas.windowId, normalize(rect, in: win?.frame ?? canvas.windowFrame))
+        }
+        guard let (rect, wid) = colourRegion(t, s) else { return nil }
+        let win = wid.flatMap { id in s.windows.first { $0.windowId == id } }
+            ?? s.windows.first { $0.frame?.contains(rect.center) == true }
+        return (rect, wid ?? win?.windowId, normalize(rect, in: win?.frame))
     }
 
     /// Where a colour check reads pixels: a relative point's small area, or the inner part of an element or window.
@@ -643,6 +977,13 @@ public final class WaitHub: @unchecked Sendable {
     /// shows it (its UI controls put the numbers on a wide-gamut display unconverted).
     func shows(_ c: (r: Int, g: Int, b: Int), _ want: (r: Int, g: Int, b: Int)) -> Bool {
         ColourSample.matches(c, want) || desktop.uncorrected(want).map { ColourSample.matches(c, $0) } == true
+    }
+
+    /// Matches `c` against `want` using perceptual CIEDE2000 when `deltaE` is set, or the default RGB ±10 tolerance when nil.
+    func matchesColour(_ c: (r: Int, g: Int, b: Int), _ want: (r: Int, g: Int, b: Int), deltaE: Double?) -> Bool {
+        guard let tol = deltaE else { return shows(c, want) }
+        return ColourSample.matches(c, want, deltaETolerance: tol)
+            || desktop.uncorrected(want).map { ColourSample.matches(c, $0, deltaETolerance: tol) } == true
     }
 
     func colour(_ rect: ScreenRect, window: UInt32?, app: AppRef) async -> (r: Int, g: Int, b: Int)? {
@@ -670,18 +1011,26 @@ public final class WaitHub: @unchecked Sendable {
         return out
     }
 
-    /// True when the condition can only be confirmed by finding something (no `gone` part), so one window suffices.
+    /// True when the condition can only be confirmed by finding something (no `gone` or `!` part), so one window suffices.
     static func positive(_ c: Condition) -> Bool {
         switch c {
-        case .gone: return false
-        case .all(let cs): return cs.allSatisfy(positive)
+        case .gone, .not: return false
+        case .all(let cs), .any(let cs): return cs.allSatisfy(positive)
         default: return true
         }
     }
 
     static func firstElement(_ t: Target, _ snap: Snapshot) -> UIElement? {
+        if !t.fallbacks.isEmpty {
+            var primary = t
+            primary.fallbacks = []
+            for alt in [primary] + t.fallbacks {
+                if let hit = firstElement(alt, snap) { return hit }
+            }
+            return nil
+        }
         guard t.mark == nil else { return nil }
-        if let ref = t.ref, t.role == nil, t.label == nil {
+        if let ref = t.ref, t.role == nil, t.label == nil, t.scope == nil {
             guard let anchor = t.anchor else { return snap.element(ref) }
             return Resolver.locate(anchor, ref: ref, in: snap).flatMap { snap.element($0) }
         }
@@ -695,23 +1044,48 @@ public final class WaitHub: @unchecked Sendable {
         guard t.mark == nil, t.relative == nil, let ref = t.ref, t.role == nil, t.label == nil, t.identifier == nil else { return nil }
         switch t.anchor {
         case .window?: return Resolver.locate(t.anchor!, ref: ref, in: snap).flatMap { snap.window($0) }
-        case .element?: return nil
+        case .element?, .visualMark?: return nil
         case nil: return snap.element(ref) == nil ? snap.window(ref) : nil
         }
     }
 
+    /// Trailing display unit on a single-number readout ("120 px", "35%", "24 pt", "2.0 m"), never multi-number strings ("120 x 80").
+    static let singleUnitSuffix = try! NSRegularExpression(
+        pattern: #"(?i)\s*(%|px|pt|pts|points?|punkte?|mm|cm|in|inch(?:es)?|m|em|rem|vw|vh|deg|°[cf]?|ms|s|sec|hz|khz|dpi|ppi|db|kb|mb|gb)\.?\s*$"#)
+
+    /// Parses a single number optionally followed by one measurement unit; returns empty set for multi-number strings.
+    static func unitNumberReadings(_ raw: String) -> (readings: Set<Decimal>, unit: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let plain = numberReadings(trimmed)
+        if !plain.isEmpty { return (plain, nil) }
+        let ns = trimmed as NSString
+        guard let m = singleUnitSuffix.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) else {
+            return ([], nil)
+        }
+        let body = ns.substring(to: m.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+        let readings = numberReadings(body)
+        guard !readings.isEmpty else { return ([], nil) }
+        var unit = ns.substring(with: m.range(at: 1)).lowercased()
+        if ["pts", "point", "points", "punkt", "punkte"].contains(unit) { unit = "pt" }
+        if ["inch", "inches"].contains(unit) { unit = "in" }
+        if unit == "sec" { unit = "s" }
+        return (readings, unit)
+    }
+
     /// Whether a shown value is the wanted one. A number must be the shown number, never part of a longer one
-    /// ("7.006.561" is not in "7.006.561.234"), in any grouping or decimal convention.
+    /// ("7.006.561" is not in "7.006.561.234"), in any grouping or decimal convention. Unit-suffixed single numbers
+    /// ("120 px", "35%", "24 pt", "2.0 m") match their numeric value while multi-number strings ("120 x 80") do not.
     static func shows(_ shown: String?, _ wanted: String) -> Bool {
         // A colour well shows "rgb 1 0 0 1" for "#FF0000".
         if let rgb = ColourSample.parse(wanted), let c = ColourPanel.components(shown) {
             return ColourSample.matches((c.r, c.g, c.b), rgb, tolerance: 3) && c.a > 0.99
         }
         let want = Resolver.fold(wanted), have = Resolver.fold(shown ?? "")
-        let b = numberReadings(wanted)
-        if !b.isEmpty {
-            let a = numberReadings(shown ?? "")
-            return have == want || (!a.isEmpty && !a.isDisjoint(with: b))
+        let b = unitNumberReadings(wanted)
+        if !b.readings.isEmpty {
+            let a = unitNumberReadings(shown ?? "")
+            let unitsCompatible = a.unit == nil || b.unit == nil || a.unit == b.unit
+            return have == want || (unitsCompatible && !a.readings.isEmpty && !a.readings.isDisjoint(with: b.readings))
         }
         if have == want || have.contains(want) { return true }
         // Observations show a value on one line, so an expectation written from one has spaces where the text breaks
@@ -742,7 +1116,8 @@ public final class WaitHub: @unchecked Sendable {
     }
 
     /// The text editor that has the keyboard inside a table, and the cells holding it: what they show is an edit in
-    /// progress, which the table holds only once Return, Tab or a click elsewhere committed it.
+    /// progress, which the table holds only once Return, Tab or a click elsewhere committed it. Handles both nested
+    /// editors (under `AXCell`/`AXRow`/`AXTable`) and sibling-floated editors geometrically overlaid on an `AXCell`.
     static func uncommitted(_ snap: Snapshot) -> Set<String> {
         guard let ref = snap.focusedRef ?? snap.elements.first(where: \.focused)?.ref, let editor = snap.element(ref),
               textRoles.contains(editor.role) else { return [] }
@@ -753,6 +1128,15 @@ public final class WaitHub: @unchecked Sendable {
             if el.role == "AXCell" { held.insert(p) }
             if ["AXRow", "AXTable", "AXOutline"].contains(el.role) { return held }
             parent = el.parentRef
+        }
+        // Fallback: sibling-floated cell editors (Qt/LibreOffice/Electron/Numbers) whose frame sits inside an AXCell.
+        var floated: Set<String> = []
+        for el in snap.elements where el.role == "AXCell" && el.windowRef == editor.windowRef && editing(editor, in: el) {
+            floated.insert(el.ref)
+        }
+        if !floated.isEmpty {
+            floated.insert(ref)
+            return floated
         }
         return []
     }
@@ -847,6 +1231,10 @@ public final class WaitHub: @unchecked Sendable {
             guard let el = first(t) else { return false }
             return holds(c, for: el)
         case .all(let cs): return cs.allSatisfy { evaluateElements($0, snap) }
+        case .any(let cs): return cs.contains { evaluateElements($0, snap) }
+        case .not(let inner):
+            guard !snap.truncated, !snap.unanswered else { return false }
+            return !evaluateElements(inner, snap)
         default: return false
         }
     }
@@ -860,7 +1248,13 @@ public final class WaitHub: @unchecked Sendable {
         switch c {
         case .regionChanged: return .pixels
         case .check: return .visual
-        case .exists(let t), .gone(let t), .colorIs(let t, _): return t.mark == nil ? .state : .visual
+        case .exists(let t), .gone(let t), .colorIs(let t, _), .regionColor(let t, _): return t.hasNoVisualQuery ? .state : .visual
+        case .ocrContains(let t, _): return (t?.hasNoVisualQuery ?? true) ? .state : .visual
+        case .any(let cs):
+            if cs.contains(where: { stage($0) == .visual }) { return .visual }
+            if cs.contains(where: { stage($0) == .pixels }) { return .pixels }
+            return .state
+        case .not(let inner): return stage(inner)
         default: return .state
         }
     }
@@ -883,9 +1277,12 @@ public final class WaitHub: @unchecked Sendable {
     /// long: the window the input opened is there, and it is not the one expected.
     /// `everyWindow`: the step acted in a document that is not the one in use, so what it expects is looked for in
     /// every window, as its target was.
+    /// `silentDropMs`: when non-nil (strictly gated by the engine to repeatable uncertain background steps), gives up
+    /// early if the app emitted zero notifications for this duration and attaches a fresh complete snapshot to `Outcome`.
     public func wait(_ c: Condition, app: AppRef, timeoutMs: Int, regionWatch: (any RegionWatch)? = nil, unwatched: Unwatched? = nil,
                      gatesIrreversible: Bool = false, settleMs: Double? = nil, since mark: Int? = nil,
-                     from seed: Snapshot? = nil, otherWindowSettleMs: Double? = nil, everyWindow: Bool = false) async -> Outcome {
+                     from seed: Snapshot? = nil, otherWindowSettleMs: Double? = nil, everyWindow: Bool = false,
+                     silentDropMs: Double? = nil, canvas: CanvasFrame? = nil) async -> Outcome {
         let start = DispatchTime.now()
         func elapsed() -> Double { Self.ms(since: start) }
         let parts = c.parts
@@ -898,7 +1295,7 @@ public final class WaitHub: @unchecked Sendable {
         var snapshot: Snapshot?
         if !state.isEmpty {
             let o = await awaitState(state, of: c, app: app, timeoutMs: timeoutMs, settleMs: settleMs, mark: mark, seed: seed, start: start,
-                                     otherWindowSettleMs: otherWindowSettleMs, everyWindow: everyWindow)
+                                     otherWindowSettleMs: otherWindowSettleMs, everyWindow: everyWindow, silentDropMs: silentDropMs, canvas: canvas)
             guard o.satisfied else { return o }
             snapshot = later.isEmpty ? o.snapshot : nil
         }
@@ -926,7 +1323,7 @@ public final class WaitHub: @unchecked Sendable {
                 answer = await judge("Is the following visible on the screen: \(target.mark ?? "")?", app: app, gatesIrreversible: gatesIrreversible, timeoutMs: left)
             case .gone(let target):
                 answer = await judge("Is the following absent from the screen: \(target.mark ?? "")?", app: app, gatesIrreversible: gatesIrreversible, timeoutMs: left)
-            case .colorIs(let target, let hex):
+            case .colorIs(let target, let hex), .regionColor(let target, let hex):
                 answer = await awaitMarkColour(target, hex, app: app, timeoutMs: Double(left))
             default:
                 answer = Judged(yes: false)
@@ -943,14 +1340,19 @@ public final class WaitHub: @unchecked Sendable {
     }
 
     private func awaitState(_ parts: [Condition], of c: Condition, app: AppRef, timeoutMs: Int, settleMs: Double?, mark: Int?,
-                            seed: Snapshot?, start: DispatchTime, otherWindowSettleMs: Double? = nil, everyWindow: Bool = false) async -> Outcome {
+                            seed: Snapshot?, start: DispatchTime, otherWindowSettleMs: Double? = nil, everyWindow: Bool = false,
+                            silentDropMs: Double? = nil, canvas: CanvasFrame? = nil) async -> Outcome {
         func elapsed() -> Double { Self.ms(since: start) }
         func met(_ v: Verdict) -> Outcome { Outcome(satisfied: true, ms: elapsed(), usage: [], detail: nil, snapshot: v.snapshot) }
         await listen(app)
         var bound: [Int: ElementHandle] = [:]
-        if let seed {
-            for (i, part) in parts.enumerated() {
+        var goneWindowIds: [Int: [UInt32]] = [:]
+        for (i, part) in parts.enumerated() {
+            if let seed {
                 bound[i] = Self.refreshable(part).flatMap { Self.firstElement($0, seed) }.map { ElementHandle(snapshotId: seed.id, ref: $0.ref) }
+            }
+            if let ids = Self.watchedGoneWindowIds(part, in: seed) {
+                goneWindowIds[i] = ids
             }
         }
         var seen = events(app)
@@ -958,16 +1360,18 @@ public final class WaitHub: @unchecked Sendable {
         // The settle clock runs from changed content only: activation and focus follow from delivering the input.
         var content = contentEvents(app)
         var lastChange: Double? = mark.map { content > $0 } == true ? 0 : nil
-        var verdict = await look(parts, app: app, bound: &bound, quick: true, everyWindow: everyWindow)
+        var verdict = await look(parts, app: app, bound: &bound, quick: true, everyWindow: everyWindow, goneWindowIds: goneWindowIds, canvas: canvas)
         if verdict.met { return met(verdict) }
         var lastLook = elapsed()
         var lastFirm = verdict.firm ? lastLook : 0
         // The notification count the last firm verdict had seen: a window that came or went since then is news.
         var firmSeen = verdict.firm ? seen : mark ?? seen
+        var walkPollIndex = 0
+        let filter = Self.wakeFilter(for: parts, settleActive: settleMs != nil || otherWindowSettleMs != nil)
         // A "not yet" that rests on cheap evidence alone is confirmed on a full snapshot before the wait gives up.
-        func gaveUp(_ why: (Condition) -> String) async -> Outcome {
+        func gaveUp(attachFreshSnapshot: Bool = false, _ why: (Condition) -> String) async -> Outcome {
             if !verdict.firm {
-                verdict = await look(parts, app: app, bound: &bound, quick: false, everyWindow: everyWindow)
+                verdict = await look(parts, app: app, bound: &bound, quick: false, everyWindow: everyWindow, canvas: canvas)
                 if verdict.met { return met(verdict) }
             }
             var detail = why(verdict.unmet ?? c)
@@ -979,32 +1383,50 @@ public final class WaitHub: @unchecked Sendable {
                     detail += " (the text is \(style.summary))"
                 }
             }
+            var postSnap: Snapshot? = nil
+            if attachFreshSnapshot {
+                if let s = verdict.snapshot, !s.truncated, !s.unanswered {
+                    postSnap = s
+                } else if var fresh = try? await desktop.snapshot(app, options: SnapshotOptions(walkAllWindows: everyWindow)) {
+                    decorate?(&fresh)
+                    postSnap = fresh
+                }
+            }
             return Outcome(satisfied: false, ms: elapsed(), usage: [], detail: verdict.unreadable.map { "\(detail): \($0)" } ?? detail,
-                           unobserved: verdict.unreadable != nil)
+                           snapshot: postSnap, unobserved: verdict.unreadable != nil)
         }
         while true {
             let now = elapsed()
             if now >= Double(timeoutMs) { return await gaveUp { "timed out after \(timeoutMs) ms waiting for \($0)" } }
-            // A look that walked the tree is repeated sparingly; one that read a single element or the window list is cheap.
+            // A look that walked the tree uses exponential backoff (25 → 50 → 120 → 250 → 400 ms); a single-element or
+            // window-list check is cheap and polls every 40 ms.
             let walked = verdict.snapshot != nil
-            let pollMs = walked ? 150.0 : 40.0, gapMs = walked ? 20.0 : 0.0
+            let pollMs = walked ? Self.walkPollSchedule[min(walkPollIndex, Self.walkPollSchedule.count - 1)] : 20.0
+            let gapMs = walked ? 4.0 : 0.0
             let settles = settleMs.flatMap { ms in Self.isFilePart(verdict.unmet) ? nil : lastChange.map { $0 + ms } }
-            let due = min(Double(timeoutMs), lastLook + (seen != judged ? gapMs : pollMs), settles ?? .infinity)
+            let silentDue: Double? = silentDropMs.flatMap { ms in
+                guard let mark, seen == mark, lastChange == nil, !Self.isFilePart(verdict.unmet) else { return nil }
+                return ms
+            }
+            let due = min(Double(timeoutMs), lastLook + (seen != judged ? gapMs : pollMs), settles ?? .infinity, silentDue ?? .infinity)
             // A window missing from a list that may be cut short is looked for on a full snapshot as soon as the app
             // reports that a window came or went.
             let windowNews = !verdict.firm && verdict.unmet.map(Self.isWindowPart) == true && windowsChanged(app, since: firmSeen)
-            if due > now, !windowNews { await wake(app, after: seen, withinMs: due - now) }
+            if due > now, !windowNews { await wake(app, after: seen, withinMs: due - now, kinds: filter) }
             if Self.stopped { return Outcome(satisfied: false, ms: elapsed(), usage: [], detail: "cancelled while waiting for \(c)") }
             seen = events(app)
             let changed = contentEvents(app)
             if changed != content {
                 content = changed
                 lastChange = elapsed()
+                walkPollIndex = 0
             }
             let sinceLook = elapsed() - lastLook
-            if windowNews || seen != judged && sinceLook >= gapMs || sinceLook >= pollMs {
+            let eventDriven = seen != judged
+            if windowNews || (eventDriven && sinceLook >= gapMs) || sinceLook >= pollMs {
                 judged = events(app)
-                verdict = await look(parts, app: app, bound: &bound, quick: !windowNews && elapsed() - lastFirm < Self.confirmAfterMs, everyWindow: everyWindow)
+                if eventDriven || windowNews { walkPollIndex = 0 } else if walked { walkPollIndex = min(walkPollIndex + 1, Self.walkPollSchedule.count - 1) }
+                verdict = await look(parts, app: app, bound: &bound, quick: !windowNews && elapsed() - lastFirm < Self.confirmAfterMs, everyWindow: everyWindow, goneWindowIds: goneWindowIds, canvas: canvas)
                 if verdict.met { return met(verdict) }
                 lastLook = elapsed()
                 if verdict.firm {
@@ -1018,6 +1440,12 @@ public final class WaitHub: @unchecked Sendable {
             if let ms = otherWindowSettleMs, let mark, let unmet = verdict.unmet, case .windowAppears = unmet, windowsChanged(app, since: mark),
                let lastChange, elapsed() - lastChange >= ms {
                 return await gaveUp { "another window opened and the UI settled without \($0)" }
+            }
+            if let silentDropMs, let mark, seen == mark, lastChange == nil, !Self.isFilePart(verdict.unmet), elapsed() >= silentDropMs {
+                // Take a fresh complete snapshot at/after tAct + 2000 ms for background-drop reuse.
+                verdict = await look(parts, app: app, bound: &bound, quick: false, everyWindow: everyWindow, canvas: canvas)
+                if verdict.met { return met(verdict) }
+                return await gaveUp(attachFreshSnapshot: true) { "the app stayed silent for \(Int(silentDropMs)) ms without \($0)" }
             }
         }
     }
@@ -1097,26 +1525,41 @@ public final class WaitHub: @unchecked Sendable {
 
     /// A visual control is located once (a model call, which has to answer within the time left), then its pixels are
     /// read until they show the colour.
-    private func awaitMarkColour(_ target: Target, _ hex: String, app: AppRef, timeoutMs: Double) async -> Judged {
+    private func awaitMarkColour(_ target: Target, _ spec: String, app: AppRef, timeoutMs: Double) async -> Judged {
         let start = DispatchTime.now()
+        guard let parsed = ColourSample.parseSpec(spec), let want = ColourSample.parse(parsed.hex) else {
+            return Judged(yes: false, detail: "bad color spec \(spec)")
+        }
         guard timeoutMs > 0, var taken = try? await desktop.snapshot(app, options: SnapshotOptions()) else { return Judged(yes: false, detail: "\(target) not found") }
         decorate?(&taken)
         let snap = taken, resolver = resolver
         let located = await Deadline.race(ms: Int(timeoutMs), { try? await resolver.resolve(target, in: snap, app: app) }, fallback: { nil })
         guard let (r, usage) = located, let rect = r.frame else { return Judged(yes: false, detail: "\(target) not found") }
-        let window = snap.windows.first { $0.frame?.contains(rect.center) == true }?.windowId
+        let win = snap.windows.first { $0.frame?.contains(rect.center) == true }
+        let window = win?.windowId
+        let normRect: ScreenRect? = win?.frame.flatMap { wf -> ScreenRect? in
+            guard wf.width > 1, wf.height > 1 else { return nil }
+            let x0 = max(0.0, min(1.0, (rect.minX - wf.minX) / wf.width))
+            let y0 = max(0.0, min(1.0, (rect.minY - wf.minY) / wf.height))
+            let x1 = max(x0, min(1.0, (rect.maxX - wf.minX) / wf.width))
+            let y1 = max(y0, min(1.0, (rect.maxY - wf.minY) / wf.height))
+            return ScreenRect(x: x0, y: y0, width: max(1.0 / wf.width, x1 - x0), height: max(1.0 / wf.height, y1 - y0))
+        }
         var shown: String?
         while true {
             let seen = events(app)
-            if let c = await colour(rect, window: window, app: app) {
+            if let wid = window, let nr = normRect, let probe = try? await desktop.sampleColor(windowId: wid, normalizedRect: nr) {
+                shown = probe.hex
+                if matchesColour(probe.rgb, want, deltaE: parsed.deltaE) { return Judged(yes: true, usage: usage) }
+            } else if let c = await colour(rect, window: window, app: app) {
                 shown = ColourSample.hex(c)
-                if let want = ColourSample.parse(hex), shows(c, want) { return Judged(yes: true, usage: usage) }
+                if matchesColour(c, want, deltaE: parsed.deltaE) { return Judged(yes: true, usage: usage) }
             }
             let left = timeoutMs - Self.ms(since: start)
             if left <= 0 || Self.stopped { break }
             await wake(app, after: seen, withinMs: min(left, 100))
         }
-        return Judged(yes: false, usage: usage, detail: "\(target) shows \(shown ?? "no readable colour"), not \(hex)")
+        return Judged(yes: false, usage: usage, detail: "\(target) shows \(shown ?? "no readable colour"), not \(parsed.hex)")
     }
 
     /// A visual answer and what it cost.

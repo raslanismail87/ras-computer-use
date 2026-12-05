@@ -15,7 +15,7 @@ test:
 plugin:
 	swift build -c release --arch arm64 --arch x86_64
 	mkdir -p $(PLUGIN)/libexec
-	cp .build/apple/Products/Release/rcu $(PLUGIN)/libexec/rcu.new
+	cp "$$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/rcu" $(PLUGIN)/libexec/rcu.new
 	codesign --force --sign - --identifier $(SIGN_ID) $(PLUGIN)/libexec/rcu.new
 	mv -f $(PLUGIN)/libexec/rcu.new $(PLUGIN)/libexec/rcu
 	@lipo -info $(PLUGIN)/libexec/rcu

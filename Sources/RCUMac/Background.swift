@@ -192,16 +192,24 @@ enum Background {
     /// element in the main window behind it). An app that names no focused window has the keyboard in the window of
     /// its focused element (Finder names none while a file's name is being edited in a list).
     static func keyboardWindow(_ app: AXUIElement, among windows: [AXUIElement]) -> AXUIElement? {
+        let head = AX.read(app, [kAXFocusedUIElementAttribute, kAXFocusedWindowAttribute])
+        let focusedEl = head?[0].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+        let focusedWin = head?[1].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+        return keyboardWindow(among: windows, focusedElement: focusedEl, focusedWindow: focusedWin)
+    }
+
+    /// Variant that reuses already-batched `focusedElement` and `focusedWindow` from the app header.
+    static func keyboardWindow(among windows: [AXUIElement], focusedElement: AXUIElement?, focusedWindow: AXUIElement?) -> AXUIElement? {
         // An app-modal window (a save panel, an alert) takes every key while it is open, whatever the app names as
         // focused: Qt keeps reporting its document window and a control in it while a native panel runs, and keys sent
         // there would be commands to the document.
         if let modal = modalWindow(windows) { return modal }
-        if let el = AX.element(app, kAXFocusedUIElementAttribute) {
+        if let el = focusedElement {
             let listed = elementWindow(el, among: windows)
             if let listed, ["AXDialog", "AXSystemDialog"].contains(AX.string(listed, kAXSubroleAttribute) ?? "") { return listed }
-            return AX.element(app, kAXFocusedWindowAttribute) ?? listed
+            return focusedWindow ?? listed
         }
-        return AX.element(app, kAXFocusedWindowAttribute)
+        return focusedWindow
     }
 
     /// The listed window an element sits in. Qt gives its controls no window attribute: the first window among the
@@ -228,25 +236,46 @@ enum Background {
                 if let id = AX.windowId(current) { ids.append(id) }
                 return ids
             }
-            if AX.string(current, kAXRoleAttribute) == "AXSheet", let id = AX.windowId(current) { ids.append(id) }
-            node = AX.element(current, kAXParentAttribute)
+            guard let v = AX.read(current, [kAXRoleAttribute, kAXParentAttribute]) else { break }
+            if AX.stringValue(v[0]) == "AXSheet", let id = AX.windowId(current) { ids.append(id) }
+            node = v[1].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
         }
         if let w = AX.element(el, kAXWindowAttribute), let id = AX.windowId(w), !ids.contains(id) { ids.append(id) }
         return ids
     }
 
     /// The app-modal window on screen (a save panel, an alert), which takes every key while it is open.
+    /// Reads `kAXModalAttribute` with explicit messaging timeout (batched across windows when several exist).
     static func modalWindow(_ windows: [AXUIElement]) -> AXUIElement? {
-        windows.first { w in AX.boolValue(AX.attribute(w, kAXModalAttribute)) == true && AX.windowId(w).flatMap { window($0)?.onScreen } == true }
+        guard !windows.isEmpty else { return nil }
+        let answers = AX.answers(windows, [kAXModalAttribute], workers: min(4, windows.count))
+        for (w, ans) in zip(windows, answers) {
+            guard case .values(let v) = ans, AX.boolValue(v[0]) == true,
+                  AX.windowId(w).flatMap({ window($0)?.onScreen }) == true else { continue }
+            return w
+        }
+        return nil
     }
 
     /// The sheet a window shows (a dialog attached to it, which accessibility lists inside the window while the window
     /// server shows it as a window of its own): it takes the window's keyboard input and the clicks on it.
     static func sheet(of window: CGWindowID, pid: pid_t) -> (id: CGWindowID, frame: ScreenRect?)? {
         for w in AX.elements(AX.app(pid), kAXWindowsAttribute) where AX.windowId(w) == window {
-            let sheets = AX.elements(w, kAXChildrenAttribute).filter { AX.string($0, kAXRoleAttribute) == "AXSheet" }
-            if let sheet = sheets.last, let id = AX.windowId(sheet), id != window { return (id, AX.frame(sheet)) }
+            return sheet(ofWindowElement: w, id: window)
         }
+        return nil
+    }
+
+    /// Reads any attached sheet directly from an already-resolved window `AXUIElement` (saving a `kAXWindowsAttribute` IPC).
+    static func sheet(ofWindowElement w: AXUIElement, id window: CGWindowID) -> (id: CGWindowID, frame: ScreenRect?)? {
+        let children = AX.elements(w, kAXChildrenAttribute)
+        guard !children.isEmpty else { return nil }
+        let roles = AX.answers(children, [kAXRoleAttribute], workers: min(4, children.count))
+        var found: AXUIElement?
+        for (c, ans) in zip(children, roles) {
+            if case .values(let v) = ans, AX.stringValue(v[0]) == "AXSheet" { found = c }
+        }
+        if let sheet = found, let id = AX.windowId(sheet), id != window { return (id, AX.frame(sheet)) }
         return nil
     }
 

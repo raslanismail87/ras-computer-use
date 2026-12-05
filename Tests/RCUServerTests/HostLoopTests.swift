@@ -61,16 +61,29 @@ import Testing
         return r
     }
 
-    @Test func aReportSaysEachThingOnce() {
+    @Test func aReportSaysEachThingOnce() throws {
         let text = GoalPresentation.text(Self.report(.completed))
         #expect(text.components(separatedBy: "\n") == [
-            "status: completed: s",
-            "  1. press e2 → ok [accessibility] 12 ms",
-            "time: 140 ms",
+            "status: completed: ok 1/1 steps (140 ms)",
             "changes since your last observation of Fake:",
             "~ e3 AXStaticText value=\"2\" (was value=\"1\")",
         ])
-        #expect(GoalPresentation.text(Self.report(.succeeded)).hasPrefix("status: succeeded: the outcome the program names was verified\n"))
+        #expect(GoalPresentation.text(Self.report(.succeeded)).hasPrefix("status: succeeded: verified 1/1 steps (140 ms)\n"))
+
+        // Clean multi-step runs collapse text to 1 summary line while structuredContent keeps every step & timing field.
+        var multi = Self.report(.completed)
+        multi.steps = (1...12).map { StepRecord(id: $0, description: "press e\($0)", outcome: "ok", mode: .accessibility, ms: 7) }
+        multi.timing.totalMs = 84
+        #expect(GoalPresentation.text(multi).components(separatedBy: "\n").first == "status: completed: ok 12/12 steps (84 ms)")
+        let structured = try #require(GoalPresentation.structured(multi).object)
+        #expect(structured["steps"]?.array?.count == 12)
+        #expect(structured["timing"]?["plan_ms"] != nil && structured["timing"]?["total_ms"] == 84)
+
+        // Non-clean outcomes (warnings, retries, unobserved) stay expanded with step detail.
+        var warned = Self.report(.completed)
+        warned.steps = [StepRecord(id: 1, description: "press e2", outcome: "ok (no effect seen yet)", mode: .accessibility, ms: 12)]
+        #expect(GoalPresentation.text(warned).contains("  1. press e2 → ok (no effect seen yet) [accessibility] 12 ms"))
+
         // An answer read off the screen is not the outcome the program named: the run's own words say what it is.
         var shown = Self.report(.succeeded, summary: "the app shows 117; the plan had guessed another value")
         shown.verification = .answerShown
@@ -91,7 +104,7 @@ import Testing
     }
 
     @Test func aStepThatTypesSeveralLinesIsStillOneLine() {
-        var r = Self.report(.completed)
+        var r = Self.report(.needsHelp, summary: "stopped")
         r.steps = [StepRecord(id: 1, description: "type \"Agenda\nBudget\tQ3\"", outcome: "ok", mode: .accessibility, ms: 9)]
         #expect(GoalPresentation.text(r).components(separatedBy: "\n")[1] == "  1. type \"Agenda\\nBudget\\tQ3\" → ok [accessibility] 9 ms")
     }
@@ -105,8 +118,9 @@ import Testing
     }
 
     @Test func theInstructionsNameTheLoop() {
-        for phrase in ["`look`", "`act`", "what changed", "keep naming the same element", "`completed` only says the steps ran"] {
+        for phrase in ["0-look", "`look`", "`act`", "what changed", "persistent", "`done:`", "`completed` only says steps ran"] {
             #expect(MCPServer.instructions.contains(phrase), "\(phrase)")
         }
+        #expect(MCPServer.instructions.utf8.count <= 400, "instructions must stay compact (got \(MCPServer.instructions.utf8.count) B)")
     }
 }

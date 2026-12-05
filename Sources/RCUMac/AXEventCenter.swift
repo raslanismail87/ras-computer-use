@@ -1,4 +1,5 @@
-import ApplicationServices
+@preconcurrency import ApplicationServices
+import Dispatch
 import Foundation
 import RCUCore
 
@@ -16,6 +17,20 @@ final class AXEventCenter: @unchecked Sendable {
         var menuEvents = 0
         /// False when the app's notifications cannot be watched, so the counts say nothing.
         var observed = false
+    }
+
+    /// Which top-level menu bar menus opened since the last menu index check.
+    enum MenuDirty: Equatable, Sendable {
+        case none
+        case menus(Set<String>)
+        case all
+    }
+
+    /// Which non-structural elements reported value, title, or selection changes since the last refresh.
+    enum DirtyElements: @unchecked Sendable {
+        case none
+        case elements([AXUIElement])
+        case all
     }
 
     private static let notifications: [(String, UIEventKind)] = [
@@ -37,16 +52,38 @@ final class AXEventCenter: @unchecked Sendable {
         (kAXSelectedChildrenChangedNotification, .selectionChanged),
         (kAXSelectedRowsChangedNotification, .selectionChanged),
     ]
+    private static let structuralKinds: Set<UIEventKind> = [
+        .windowCreated, .windowDestroyed, .sheetCreated, .focusedWindowChanged,
+        .windowMoved, .windowResized, .elementDestroyed,
+    ]
+    private static let windowChangeKinds: Set<UIEventKind> = [
+        .windowCreated, .windowDestroyed, .windowMoved, .windowResized,
+    ]
+    private static let valueChangeKinds: Set<UIEventKind> = [
+        .valueChanged, .titleChanged, .selectionChanged,
+    ]
     /// How many opened menus are kept to be asked where they belong; beyond that one is taken for the menu bar's.
     private static let menuBacklog = 8
+    /// Maximum distinct non-structural dirty elements tracked before falling back to a full refresh.
+    private static let elementBacklog = 64
 
     private let lock = NSLock()
     private var runLoop: CFRunLoop?
     private var observers: [pid_t: AXObserver] = [:]
+    private var transientPIDs: [pid_t: Int] = [:]
+    private var exitSources: [pid_t: any DispatchSourceProcess] = [:]
     private var subscribers: [pid_t: [UUID: AsyncStream<UIEvent>.Continuation]] = [:]
     private var counts: [pid_t: Activity] = [:]
+    private var structuralCounts: [pid_t: Int] = [:]
     /// Menus that opened and were not yet asked whether they are the menu bar's (the callback reads nothing).
     private var openedMenus: [pid_t: [AXUIElement]] = [:]
+    private var dirtyMenus: [pid_t: MenuDirty] = [:]
+    private var dirtyElements: [pid_t: DirtyElements] = [:]
+    private var exitHandlers: [@Sendable (pid_t) -> Void] = []
+    private var windowChangeHandlers: [@Sendable (pid_t) -> Void] = []
+    private var distributedHandlers: [String: [@Sendable () -> Void]] = [:]
+    private var distributedRegistered: Set<String> = []
+    private let exitQueue = DispatchQueue(label: "rcu.ax-exit", qos: .utility)
     private let sorting = NSLock()
     private let ready = DispatchSemaphore(value: 0)
 
@@ -76,6 +113,125 @@ final class AXEventCenter: @unchecked Sendable {
         return stream
     }
 
+    /// Lock-only monotonic count of all AX events seen for `pid` (zero IPC, safe from synchronous queues).
+    func eventCount(pid: pid_t) -> Int {
+        lock.withLock { counts[pid]?.events ?? 0 }
+    }
+
+    /// Lock-only monotonic count of structural AX notifications (window/sheet/layout/destroy) for `pid`.
+    func structuralCount(pid: pid_t) -> Int {
+        lock.withLock { structuralCounts[pid] ?? 0 }
+    }
+
+    /// Whether an observer is actively installed for `pid`.
+    func isObserved(pid: pid_t) -> Bool {
+        lock.withLock { observers[pid] != nil }
+    }
+
+    /// Ensures an AXObserver is installed for `pid` so subsequent `fastRefresh` calls receive live dirty-element tracking.
+    func ensureObserved(pid: pid_t) {
+        guard pid > 0 else { return }
+        ensureObserver(pid)
+    }
+
+    /// Temporarily observes a transient helper process (e.g. XPC `openAndSavePanelService`) and forwards its AX
+    /// notifications to active app event streams so `WaitHub` wakes immediately on sheet/dialog transitions.
+    func observeTransient(pid: pid_t) {
+        guard pid > 0 else { return }
+        let shouldInstall = lock.withLock { () -> Bool in
+            let prev = transientPIDs[pid, default: 0]
+            transientPIDs[pid] = prev + 1
+            return prev == 0
+        }
+        if shouldInstall, kill(pid, 0) == 0 {
+            ensureObserver(pid)
+        }
+    }
+
+    /// Releases one transient observation hold on `pid`, tearing down its observer if no subscribers remain.
+    func unobserveTransient(pid: pid_t) {
+        guard pid > 0 else { return }
+        let teardown: (AXObserver?, CFRunLoop?, (any DispatchSourceProcess)?) = lock.withLock {
+            guard let prev = transientPIDs[pid] else { return (nil, nil, nil) }
+            if prev > 1 {
+                transientPIDs[pid] = prev - 1
+                return (nil, nil, nil)
+            }
+            transientPIDs.removeValue(forKey: pid)
+            guard (subscribers[pid]?.isEmpty ?? true) else { return (nil, nil, nil) }
+            let obs = observers.removeValue(forKey: pid)
+            let src = exitSources.removeValue(forKey: pid)
+            counts.removeValue(forKey: pid)
+            structuralCounts.removeValue(forKey: pid)
+            openedMenus.removeValue(forKey: pid)
+            dirtyMenus.removeValue(forKey: pid)
+            dirtyElements.removeValue(forKey: pid)
+            return (obs, runLoop, src)
+        }
+        teardown.2?.cancel()
+        if let obs = teardown.0, let loop = teardown.1 {
+            CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) {
+                CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
+            }
+            CFRunLoopWakeUp(loop)
+        }
+    }
+
+    /// Whether `pid` currently has an active transient observation hold.
+    func isTransientObserved(pid: pid_t) -> Bool {
+        lock.withLock { (transientPIDs[pid] ?? 0) > 0 }
+    }
+
+    /// Returns and clears the non-structural elements that reported value/title/selection changes for `pid`.
+    func takeDirtyElements(pid: pid_t) -> DirtyElements {
+        lock.withLock { dirtyElements.removeValue(forKey: pid) ?? .none }
+    }
+
+    /// Clears pending dirty elements after a full walk establishes a fresh baseline.
+    func clearDirtyElements(pid: pid_t) {
+        _ = lock.withLock { dirtyElements.removeValue(forKey: pid) }
+    }
+
+    func onProcessExit(_ handler: @escaping @Sendable (pid_t) -> Void) {
+        lock.withLock { exitHandlers.append(handler) }
+    }
+
+    func onWindowChange(_ handler: @escaping @Sendable (pid_t) -> Void) {
+        lock.withLock { windowChangeHandlers.append(handler) }
+    }
+
+    /// Registers a distributed CFNotification observer hosted on this center's live CFRunLoop thread.
+    /// Handlers must be non-blocking (no IPC).
+    func observeDistributed(name: String, handler: @escaping @Sendable () -> Void) {
+        let (shouldRegister, loop) = lock.withLock { () -> (Bool, CFRunLoop?) in
+            distributedHandlers[name, default: []].append(handler)
+            let inserted = distributedRegistered.insert(name).inserted
+            return (inserted, runLoop)
+        }
+        guard shouldRegister, let loop else { return }
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { [self] in
+            let ptr = Unmanaged.passUnretained(self).toOpaque()
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDistributedCenter(),
+                ptr,
+                { _, observer, cfName, _, _ in
+                    guard let observer, let cfName else { return }
+                    let center = Unmanaged<AXEventCenter>.fromOpaque(observer).takeUnretainedValue()
+                    center.handleDistributed(cfName.rawValue as String)
+                },
+                name as CFString,
+                nil,
+                .deliverImmediately
+            )
+        }
+        CFRunLoopWakeUp(loop)
+    }
+
+    private func handleDistributed(_ name: String) {
+        let handlers = lock.withLock { distributedHandlers[name] ?? [] }
+        for h in handlers { h() }
+    }
+
     /// What the app has reported so far. The app is watched from the first call on, so two readings tell whether it was
     /// used in between; `watch: false` only reads the counts.
     func activity(pid: pid_t, watch: Bool = true) -> Activity {
@@ -88,14 +244,52 @@ final class AXEventCenter: @unchecked Sendable {
         }
     }
 
+    /// Returns and clears the top-level menu bar titles that opened since the last call (`.all` when unknown).
+    func takeDirtyMenus(pid: pid_t) -> MenuDirty {
+        sortMenus(pid)
+        return lock.withLock {
+            dirtyMenus.removeValue(forKey: pid) ?? MenuDirty.none
+        }
+    }
+
     /// Asks the menus that opened since the last call where they belong, on the caller's thread, and counts the menu
     /// bar's. A menu whose app does not answer is taken for one of them, and no other is asked.
     private func sortMenus(_ pid: pid_t) {
         sorting.lock()
         defer { sorting.unlock() }
         let opened = lock.withLock { openedMenus.removeValue(forKey: pid) ?? [] }
-        guard opened.contains(where: { MenuIndexer.leadsToMenuBar($0, read: MenuIndexer.step) != false }) else { return }
-        lock.withLock { counts[pid, default: Activity()].menuEvents += 1 }
+        guard !opened.isEmpty else { return }
+        var matched = false
+        var dirtyTitles = Set<String>()
+        var dirtyAll = false
+        for menu in opened {
+            switch MenuIndexer.menuBarOrigin(menu) {
+            case .stalled:
+                matched = true
+                dirtyAll = true
+            case .menuBar(let topTitle):
+                matched = true
+                if let topTitle, !topTitle.isEmpty { dirtyTitles.insert(topTitle) } else { dirtyAll = true }
+            case .other:
+                break
+            }
+            if dirtyAll { break }
+        }
+        guard matched else { return }
+        lock.withLock {
+            counts[pid, default: Activity()].menuEvents += 1
+            if dirtyAll {
+                dirtyMenus[pid] = .all
+            } else if !dirtyTitles.isEmpty {
+                switch dirtyMenus[pid] ?? .none {
+                case .all: break
+                case .none: dirtyMenus[pid] = .menus(dirtyTitles)
+                case .menus(var existing):
+                    existing.formUnion(dirtyTitles)
+                    dirtyMenus[pid] = .menus(existing)
+                }
+            }
+        }
     }
 
     private func remove(pid: pid_t, id: UUID) {
@@ -132,9 +326,42 @@ final class AXEventCenter: @unchecked Sendable {
             AXObserverAddNotification(observer, appEl, name as CFString, refcon)
         }
         CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        var processSource: (any DispatchSourceProcess)?
+        if pid > 0, kill(pid, 0) == 0 {
+            let src = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: exitQueue)
+            src.setEventHandler { [weak self] in self?.handleProcessExit(pid) }
+            src.resume()
+            processSource = src
+        }
         lock.lock()
         observers[pid] = observer
+        if let processSource { exitSources[pid] = processSource }
         lock.unlock()
+    }
+
+    private func handleProcessExit(_ pid: pid_t) {
+        let (obs, loop, src, subs, handlers) = lock.withLock {
+            () -> (AXObserver?, CFRunLoop?, (any DispatchSourceProcess)?, [AsyncStream<UIEvent>.Continuation], [@Sendable (pid_t) -> Void]) in
+            let obs = observers.removeValue(forKey: pid)
+            transientPIDs.removeValue(forKey: pid)
+            let src = exitSources.removeValue(forKey: pid)
+            let subs = Array((subscribers.removeValue(forKey: pid) ?? [:]).values)
+            counts.removeValue(forKey: pid)
+            structuralCounts.removeValue(forKey: pid)
+            openedMenus.removeValue(forKey: pid)
+            dirtyMenus.removeValue(forKey: pid)
+            dirtyElements.removeValue(forKey: pid)
+            return (obs, runLoop, src, subs, exitHandlers)
+        }
+        src?.cancel()
+        if let obs, let loop {
+            CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) {
+                CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
+            }
+            CFRunLoopWakeUp(loop)
+        }
+        for c in subs { c.finish() }
+        for h in handlers { h(pid) }
     }
 
     /// Runs on the observer thread for every notification. It reads nothing from the app: a read would hold this
@@ -149,18 +376,48 @@ final class AXEventCenter: @unchecked Sendable {
     /// `element` to be asked later whether it is the menu bar's; without one it is counted as the menu bar's.
     func note(_ notification: String, pid: pid_t, element: AXUIElement? = nil) {
         guard let kind = Self.notifications.first(where: { $0.0 == notification })?.1 else { return }
-        lock.lock()
-        counts[pid, default: Activity()].events += 1
-        if kind == .menuOpened {
-            if let element, (openedMenus[pid]?.count ?? 0) < Self.menuBacklog {
-                if openedMenus[pid]?.contains(where: { CFEqual($0, element) }) != true { openedMenus[pid, default: []].append(element) }
-            } else {
-                counts[pid, default: Activity()].menuEvents += 1
+        let (targets, windowHandlers) = lock.withLock { () -> ([AsyncStream<UIEvent>.Continuation], [@Sendable (pid_t) -> Void]) in
+            counts[pid, default: Activity()].events += 1
+            if Self.structuralKinds.contains(kind) { structuralCounts[pid, default: 0] += 1 }
+            if Self.valueChangeKinds.contains(kind) {
+                if let element {
+                    switch dirtyElements[pid] ?? .none {
+                    case .all: break
+                    case .none: dirtyElements[pid] = .elements([element])
+                    case .elements(var list):
+                        if !list.contains(where: { CFEqual($0, element) }) {
+                            if list.count < Self.elementBacklog {
+                                list.append(element)
+                                dirtyElements[pid] = .elements(list)
+                            } else {
+                                dirtyElements[pid] = .all
+                            }
+                        }
+                    }
+                } else {
+                    dirtyElements[pid] = .all
+                }
             }
+            if kind == .menuOpened {
+                if let element, (openedMenus[pid]?.count ?? 0) < Self.menuBacklog {
+                    if openedMenus[pid]?.contains(where: { CFEqual($0, element) }) != true { openedMenus[pid, default: []].append(element) }
+                } else {
+                    counts[pid, default: Activity()].menuEvents += 1
+                    dirtyMenus[pid] = .all
+                }
+            }
+            var subs = Array((subscribers[pid] ?? [:]).values)
+            if (transientPIDs[pid] ?? 0) > 0 {
+                for (otherPid, map) in subscribers where otherPid != pid && !map.isEmpty {
+                    counts[otherPid, default: Activity()].events += 1
+                    subs.append(contentsOf: map.values)
+                }
+            }
+            let wHandlers = Self.windowChangeKinds.contains(kind) ? windowChangeHandlers : []
+            return (subs, wHandlers)
         }
-        let targets = Array((subscribers[pid] ?? [:]).values)
-        lock.unlock()
         let event = UIEvent(kind: kind)
         for c in targets { c.yield(event) }
+        for h in windowHandlers { h(pid) }
     }
 }

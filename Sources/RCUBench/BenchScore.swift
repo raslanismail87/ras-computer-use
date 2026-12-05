@@ -95,6 +95,28 @@ public struct ChaseState: Sendable {
     }
 }
 
+/// Clicks on static geometric regions, scored via point-in-polygon hit testing.
+public struct RegionsState: Sendable {
+    public let task: BenchTask.Regions
+    public private(set) var clicks = 0
+    public private(set) var misses = 0
+    public private(set) var hitIds: Set<String> = []
+
+    public init(_ task: BenchTask.Regions) { self.task = task }
+
+    public var hits: Int { hitIds.count }
+
+    public mutating func apply(_ e: BenchEvent) {
+        guard e.kind == .down, let p = e.point else { return }
+        clicks += 1
+        if let target = task.targets.first(where: { BenchScoring.pointInPolygon(p, $0.polygon) }) {
+            hitIds.insert(target.id)
+        } else {
+            misses += 1
+        }
+    }
+}
+
 public enum BenchScoring {
     /// How many calls sent some step as real input (the app brought to the front, the real pointer moved), from each
     /// call's delivery modes.
@@ -113,7 +135,35 @@ public enum BenchScoring {
         if let trace = task.trace { return score(trace, events: events) }
         if let drag = task.drag { return score(drag, events: events) }
         if let chase = task.chase { return score(chase, events: events) }
+        if let scene = task.scene { return score(scene, events: events) }
+        if let regions = task.regions { return score(regions, events: events) }
         return BenchScore(passed: false, headline: "no task", metrics: [:])
+    }
+
+    /// Ray-casting point-in-polygon test (inclusive of boundary within 1e-6 pt).
+    public static func pointInPolygon(_ p: ScreenPoint, _ polygon: [ScreenPoint]) -> Bool {
+        guard polygon.count >= 3 else { return false }
+        var inside = false
+        var j = polygon.count - 1
+        for i in 0..<polygon.count {
+            let a = polygon[i], b = polygon[j]
+            if StrokeGeometry.distance(p, toSegment: a, b) <= 1e-6 { return true }
+            let crosses = (a.y > p.y) != (b.y > p.y)
+            if crosses {
+                let xIntersect = (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
+                if p.x < xIntersect { inside.toggle() }
+            }
+            j = i
+        }
+        return inside
+    }
+
+    /// The scene's shapes flattened into polylines, grouped by shape.
+    public static func sceneOutlines(_ scene: BenchTask.Scene) -> [[[ScreenPoint]]] {
+        let options = StrokeGeometry.Options(viewBox: BenchTask.canvas, stretch: true, maxSpeed: 1e9, tolerance: 0.2, minSpacing: 0)
+        return scene.shapes.map { shape in
+            ((try? StrokeGeometry.strokes(shape.path, in: BenchTask.canvas, options: options)) ?? []).map(\.points)
+        }
     }
 
     /// The pointer paths between each press and release.
@@ -219,5 +269,49 @@ public enum BenchScoring {
         return BenchScore(passed: state.hits >= chase.hitsWanted,
                           headline: String(format: "%d/%d hits in %d click(s), median distance %.0f pt", state.hits, chase.hitsWanted, state.clicks, median),
                           metrics: metrics)
+    }
+
+    /// Scores a multi-shape geometric scene: overall F1 >= 0.85 and every individual shape >= 0.80 coverage.
+    static func score(_ scene: BenchTask.Scene, events: [BenchEvent]) -> BenchScore {
+        let perShape = sceneOutlines(scene)
+        let targetAll = perShape.flatMap { $0 }
+        let ink = strokes(events)
+        let targetSamples = resample(targetAll)
+        let inkSamples = resample(ink)
+        guard !inkSamples.isEmpty, !targetSamples.isEmpty else {
+            return BenchScore(passed: false, headline: "nothing drawn",
+                              metrics: ["coverage": 0, "precision": 0, "f1": 0, "minShapeCoverage": 0, "strokes": 0])
+        }
+        let covered = targetSamples.filter { distance($0, to: ink) <= scene.tolerance }.count
+        let errors = inkSamples.map { distance($0, to: targetAll) }
+        let coverage = Double(covered) / Double(targetSamples.count)
+        let precision = Double(errors.filter { $0 <= scene.tolerance }.count) / Double(errors.count)
+        let f1 = coverage + precision > 0 ? 2 * coverage * precision / (coverage + precision) : 0
+        let mean = errors.reduce(0, +) / Double(errors.count)
+        let shapeCovs = perShape.map { lines -> Double in
+            let s = resample(lines)
+            guard !s.isEmpty else { return 0 }
+            let hit = s.filter { distance($0, to: ink) <= scene.tolerance }.count
+            return Double(hit) / Double(s.count)
+        }
+        let minShape = shapeCovs.min() ?? 0
+        let passed = f1 >= 0.85 && minShape >= 0.80
+        return BenchScore(passed: passed,
+                          headline: String(format: "f1 %.2f, min-shape %.2f, error %.1f pt, %d stroke(s)", f1, minShape, mean, ink.count),
+                          metrics: ["coverage": coverage, "precision": precision, "f1": f1, "minShapeCoverage": minShape,
+                                    "meanError": mean, "maxError": errors.max() ?? 0, "strokes": Double(ink.count)])
+    }
+
+    /// Scores clicks inside seeded geometric regions: all targets hit within 2× clicks.
+    static func score(_ regions: BenchTask.Regions, events: [BenchEvent]) -> BenchScore {
+        var state = RegionsState(regions)
+        for e in events { state.apply(e) }
+        let total = regions.targets.count
+        let hitRate = state.clicks > 0 ? Double(state.hits) / Double(state.clicks) : 0
+        let passed = state.hits == total && state.clicks <= total * 2
+        return BenchScore(passed: passed,
+                          headline: "\(state.hits)/\(total) regions hit in \(state.clicks) click(s) (\(state.misses) miss)",
+                          metrics: ["hits": Double(state.hits), "targets": Double(total), "clicks": Double(state.clicks),
+                                    "misses": Double(state.misses), "hitRate": hitRate])
     }
 }

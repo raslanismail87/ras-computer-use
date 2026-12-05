@@ -2,7 +2,7 @@
   "mcpServers": {
     "computer": {
       "command": "${CLAUDE_PLUGIN_ROOT}/bin/rcu-mcp",
-      "args": []
+      "args": ["--no-structured"]
     }
   }
 }

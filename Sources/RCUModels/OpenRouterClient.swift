@@ -35,6 +35,8 @@ public final class OpenRouterClient: @unchecked Sendable {
     private var lastProbe: Task<Void, Never>?
     let health: RouteHealth
     public let sessionId: String
+    /// True when talking to a local or custom OpenAI-compatible chat endpoint (`/v1/chat/completions`).
+    public let isLocalOpenAI: Bool
     public var hasInceptionFallback: Bool { inceptionKey != nil }
 
     /// After a route rejects the key (invalid, revoked or out of credits) it is not asked again for this long: a
@@ -50,11 +52,13 @@ public final class OpenRouterClient: @unchecked Sendable {
     public init(key: String, base: URL = URL(string: "https://openrouter.ai")!, session: URLSession? = nil,
                 telemetry: Telemetry = .shared, sessionId: String = "rcu-" + UUID().uuidString.prefix(8).lowercased(),
                 inceptionKey: String? = nil, inceptionBase: URL = URL(string: "https://api.inceptionlabs.ai")!,
+                localOpenAI: Bool? = nil,
                 now: @escaping @Sendable () -> Date = { Date() }) {
         self.key = key
         self.now = now
         self.health = RouteHealth(file: telemetry.directory.map { URL(fileURLWithPath: $0).appendingPathComponent("routes.json") }, now: now)
         self.base = base
+        self.isLocalOpenAI = localOpenAI ?? Self.isLoopback(base)
         self.inceptionKey = inceptionKey.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         self.inceptionBase = inceptionBase
         self.telemetry = telemetry
@@ -69,22 +73,50 @@ public final class OpenRouterClient: @unchecked Sendable {
         self.hedgeSession = session ?? URLSession(configuration: config)
     }
 
-    public static func fromEnvironment() throws -> OpenRouterClient {
-        let r = Secrets.resolve()
+    /// True for loopback hosts (`127.0.0.1`, `localhost`, `::1`), where local OpenAI-compatible servers may run without an API key.
+    public static func isLoopback(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    }
+
+    /// Optional local/custom OpenAI-compatible base URL from `RCU_LOCAL_BASE_URL` or `RCU_PLANNER_BASE_URL` (env or `config.toml`).
+    public static func resolveLocalBaseURL(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                           home: String = NSHomeDirectory()) -> URL? {
+        let raw = Secrets.setting("RCU_LOCAL_BASE_URL", environment: environment, home: home)
+            ?? Secrets.setting("RCU_PLANNER_BASE_URL", environment: environment, home: home)
+        guard let raw, let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              url.host != nil else { return nil }
+        return url
+    }
+
+    public static func fromEnvironment(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                       home: String = NSHomeDirectory(),
+                                       devRoot: String? = Secrets.devCheckoutRoot) throws -> OpenRouterClient {
+        let localURL = resolveLocalBaseURL(environment: environment, home: home)
+        let r = Secrets.resolve(environment: environment, home: home, devRoot: devRoot)
         for w in r.warnings { Diagnostics.write("rcu: \(w)\n") }
-        guard let key = r.key else { throw ModelError.keyMissing(r.searched) }
-        let inception = Secrets.resolveInception()
+        let inception = Secrets.resolveInception(environment: environment, home: home, devRoot: devRoot)
         for w in inception.warnings { Diagnostics.write("rcu: \(w)\n") }
+        if let localURL {
+            if isLoopback(localURL) {
+                return OpenRouterClient(key: r.key ?? "", base: localURL, inceptionKey: inception.key, localOpenAI: true)
+            }
+            guard let key = r.key else { throw ModelError.keyMissing(r.searched) }
+            return OpenRouterClient(key: key, base: localURL, inceptionKey: inception.key, localOpenAI: true)
+        }
+        guard let key = r.key else { throw ModelError.keyMissing(r.searched) }
         return OpenRouterClient(key: key, inceptionKey: inception.key)
     }
 
     /// Opens the TLS connection to every configured route ahead of the first real call (fire and forget).
     public func warmUp() {
-        var targets = [(base.appendingPathComponent("api/v1/key"), key)]
+        let primaryPath = isLocalOpenAI ? (base.path.hasSuffix("/v1") || base.path.hasSuffix("/v1/") ? "models" : "v1/models") : "api/v1/key"
+        var targets = [(base.appendingPathComponent(primaryPath), key)]
         if let inceptionKey { targets.append((inceptionBase.appendingPathComponent("v1/models"), inceptionKey)) }
         for (url, credential) in targets {
             var req = URLRequest(url: url)
-            req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+            if !credential.isEmpty { req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization") }
             req.assumesHTTP3Capable = true
             req.timeoutInterval = 5
             session.dataTask(with: req).resume()
@@ -127,15 +159,16 @@ public final class OpenRouterClient: @unchecked Sendable {
     /// with the test.
     @discardableResult
     public func probe(_ provider: ChatProvider, model: String) -> Task<Void, Never>? {
-        let routed = Self.routedModel(model, provider)
+        let routed = (isLocalOpenAI && provider == .openRouter) ? model : Self.routedModel(model, provider)
         guard let claim = health.claimProbe(provider, model: routed) else { return nil }
         guard let body = try? Self.chatBody(model: routed, messages: [["role": "user", "content": "ping"]], maxTokens: 16, temperature: 0.5,
-                                            reasoningEffort: "none", provider: provider, sessionId: sessionId + "-probe") else {
+                                            reasoningEffort: "none", provider: provider, sessionId: sessionId + "-probe",
+                                            localOpenAI: isLocalOpenAI && provider == .openRouter) else {
             health.probeEnded(claim)
             return nil
         }
         let task = Task.detached { [self] in
-            _ = try? await post(path: Self.chatPath(provider), body: body, model: routed, purpose: "probe" + (provider == .inception ? ".inception" : ""),
+            _ = try? await post(path: chatPath(for: provider), body: body, model: routed, purpose: "probe" + (provider == .inception ? ".inception" : ""),
                                 deadline: Self.probeDeadline, provider: provider, claim: claim)
         }
         lock.withLock { lastProbe = task }
@@ -152,17 +185,18 @@ public final class OpenRouterClient: @unchecked Sendable {
         case unreachable(String)
     }
 
-    /// Asks OpenRouter whether it accepts the key (its key-info endpoint: no model call, no cost). A key file can exist
-    /// while every request is refused (revoked, expired or out of credits).
+    /// Asks OpenRouter (or the local OpenAI-compatible server) whether it accepts the configuration.
     public func keyStatus(timeout: TimeInterval = 8) async -> KeyStatus {
-        var req = URLRequest(url: base.appendingPathComponent("api/v1/key"))
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        let path = isLocalOpenAI ? (base.path.hasSuffix("/v1") || base.path.hasSuffix("/v1/") ? "models" : "v1/models") : "api/v1/key"
+        var req = URLRequest(url: base.appendingPathComponent(path))
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         req.timeoutInterval = timeout
         do {
             let (data, response) = try await Self.data(session, req, MetricsCollector(), within: timeout)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if [401, 402, 403].contains(status) { return .rejected(status: status) }
             guard status == 200 else { return .unreachable("HTTP \(status)") }
+            if isLocalOpenAI { return .accepted(remainingCredit: nil) }
             let info = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["data"] as? [String: Any]
             return .accepted(remainingCredit: info?["limit_remaining"] as? Double)
         } catch {
@@ -174,12 +208,22 @@ public final class OpenRouterClient: @unchecked Sendable {
 
     static func chatPath(_ provider: ChatProvider) -> String { provider == .inception ? "v1/chat/completions" : "api/v1/chat/completions" }
 
+    func chatPath(for provider: ChatProvider) -> String {
+        if provider == .inception { return "v1/chat/completions" }
+        if isLocalOpenAI {
+            return (base.path.hasSuffix("/v1") || base.path.hasSuffix("/v1/")) ? "chat/completions" : "v1/chat/completions"
+        }
+        return "api/v1/chat/completions"
+    }
+
     static func chatBody(model: String, messages: [[String: Any]], maxTokens: Int, temperature: Double, reasoningEffort: String?,
-                         provider: ChatProvider, sessionId: String, realtime: Bool = false) throws -> Data {
+                         provider: ChatProvider, sessionId: String, realtime: Bool = false, localOpenAI: Bool = false) throws -> Data {
         var body: [String: Any] = ["model": model, "messages": messages]
         // Reasoning models take no temperature, and a request that requires its parameters would find no provider.
-        if isMercury(model) { body["temperature"] = temperature }
-        if provider == .inception {
+        if isMercury(model) || localOpenAI { body["temperature"] = temperature }
+        if localOpenAI {
+            body["max_tokens"] = maxTokens
+        } else if provider == .inception {
             body["max_completion_tokens"] = maxTokens
             // The direct API calls "no reasoning" instant. Left out, the field means medium: hundreds of reasoning tokens.
             if let reasoningEffort { body["reasoning_effort"] = reasoningEffort == "none" ? "instant" : reasoningEffort }
@@ -201,12 +245,13 @@ public final class OpenRouterClient: @unchecked Sendable {
                      purpose: String, deadline: TimeInterval, route: Int = 0, provider: ChatProvider = .openRouter,
                      failover: Bool = false, realtime: Bool = false) async throws -> ChatResult {
         let direct = provider == .inception
-        let requestedModel = Self.routedModel(model, provider)
+        let local = isLocalOpenAI && !direct
+        let requestedModel = local ? model : Self.routedModel(model, provider)
         let body = try Self.chatBody(model: requestedModel, messages: messages, maxTokens: maxTokens, temperature: temperature,
                                      reasoningEffort: reasoningEffort, provider: provider,
-                                     sessionId: route == 0 ? sessionId : "\(sessionId)-h\(route)", realtime: realtime)
+                                     sessionId: route == 0 ? sessionId : "\(sessionId)-h\(route)", realtime: realtime, localOpenAI: local)
         let routedPurpose = (route == 0 ? purpose : purpose + ".hedge") + (direct ? ".inception" : "")
-        let (obj, usage) = try await post(path: Self.chatPath(provider), body: body, model: requestedModel,
+        let (obj, usage) = try await post(path: chatPath(for: provider), body: body, model: requestedModel,
                                           purpose: routedPurpose, deadline: deadline, session: route == 0 ? session : hedgeSession,
                                           provider: provider, validateChat: true, failover: failover)
         let json = obj.dict
@@ -369,9 +414,9 @@ public final class OpenRouterClient: @unchecked Sendable {
             req.httpBody = data
             req.timeoutInterval = remaining
             req.assumesHTTP3Capable = true
-            req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+            if !credential.isEmpty { req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization") }
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            if !direct {
+            if !direct && !isLocalOpenAI {
                 req.setValue(Self.projectURL, forHTTPHeaderField: "HTTP-Referer")
                 req.setValue("ras-computer-use", forHTTPHeaderField: "X-Title")
             }

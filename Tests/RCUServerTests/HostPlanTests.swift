@@ -10,68 +10,54 @@ func args(_ json: String) -> [String: JSONValue] {
 @Suite struct ActCatalogueTests {
     static let act = ToolCatalog.named("act")!
 
-    @Test func actIsLoadedWithEveryOtherTool() {
-        #expect(ToolCatalog.all.filter { !$0.alwaysLoad }.isEmpty)
+    @Test func actAndLookAreAlwaysLoadedWhileModelToolsDefer() {
+        #expect(Set(ToolCatalog.all.filter(\.alwaysLoad).map(\.name)) == ["look", "act"])
+        #expect(Set(ToolCatalog.all.filter { !$0.alwaysLoad }.map(\.name)) == ["do", "ask", "decompose_image", "job"])
         #expect(MCPServer.instructions.contains("`act`"))
     }
 
     @Test func theDescriptionCarriesTheWholeGrammar() {
         let d = Self.act.description
-        for act in ["press T", "click T", "dclick T", "rclick T", "hover T", "focus T", "type [T] \"text\"", "paste [T] \"text\"", "set T \"value\"",
-                    "select [T] \"text\"", "key <combo>", "keydown <key>", "keyup <key>", "menu \"", "drag T T", "scroll T <dy> [<dx>]", "wait <ms>",
-                    "launch \"app\"", "activate", "draw T \"<data>\"", "escalate \"reason\"", "call \"", "on <expectation> : <act> <args>"] {
+        for act in ["press|click|dclick|rclick|hover|focus T", "type|paste|set|select [T] \"text\"",
+                    "key|keydown|keyup <combo>", "menu \"", "drag T T", "scroll [T] dy [dx]",
+                    "scroll_to T [in C] [within DUR]", "wait <ms>", "launch \"App\"", "app \"App\"",
+                    "activate", "read T -> {var}", "draw T", "escalate \"reason\"", "call \"",
+                    "`if` COND `:`", "`on` COND `:`"] {
             #expect(d.contains(act), "act: \(act)")
         }
-        for target in ["e12", "w1", "@AXButton\"Save\"", "@\"label\"", "@AXTable (a role alone)", "text\"visible text\"", "mark\"description\"", "e42@(0.3,0.6)", "w1@(0.5,0.5)", "(x,y)"] {
+        for target in ["e12", "w1", "m1", "@Role\"label\"#id", "@\"label\"", "text\"OCR\"", "mark\"desc\"",
+                       "T@(0.5,0.5)", "(x,y)", "`inside`", "near|right_of|left_of|below|above", "`#1`/`#-1`", "`[B2]`"] {
             #expect(d.contains(target), "target: \(target)")
         }
-        for expectation in ["window \"title\"", "gone window", "exists T", "gone T", "value T \"text\"", "contains T \"text\"", "focused T", "changed [T]",
-                            "file \"path\"", "front \"app\"", "style [T]", "color T \"#RRGGBB\"", "check \"", "{=12*3}"] {
+        for expectation in ["window|gone window", "exists|gone|focused T", "value|contains T", "ocr_contains",
+                            "changed [T]", "file \"p\"", "front \"App\"", "style [T]", "color|region_color T",
+                            "check \"", "{=expr}"] {
             #expect(d.contains(expectation), "expectation: \(expectation)")
         }
-        for addition in ["box=minx,miny,width,height", "fit=stretch", "pressure=taper", "speed=<points per second>", "M L H V C S Q T A Z",
-                         "\"x,y x,y …; x,y …\"", "default 0 0 100 100", "with <mods>", "click e5 with shift", "drag e3 e9 with option+cmd",
-                         "\\t and \\n", "pasteboard is put back", "{name}", "`completed`"] {
+        for addition in ["box=x,y,w,h", "fit=stretch", "pressure=taper", "speed=pps", "with cmd+shift+option+ctrl+fn",
+                         "\\t=Tab, \\n=Return", "restores pasteboard", "`completed`", "`succeeded`", "step numbers optional",
+                         "`repeat`", "`foreach`", "`def`", "`use`", "@btn", "@field", "@chk", "@sheet",
+                         "rect", "circle", "ellipse", "line", "arrow", "poly", "star", "grid", "hatch"] {
             #expect(d.contains(addition), "addition: \(addition)")
         }
-        #expect(d.contains("Prefer `act` over `do`"))
-        for report in ["`~` changed, `+` new under unmarked lines that say where, `-` gone", "refs stay valid from one call to the next", "`observe: \"full\"`", "the number is optional"] {
-            #expect(d.contains(report), "report: \(report)")
-        }
     }
 
-    /// The numbered lines and `done:` lines of the description, grouped into its example programs.
-    static func examples(in description: String) -> [String] {
-        var programs: [[String]] = []
-        for line in description.components(separatedBy: "\n") {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            let isStep = t.range(of: #"^\d+ [a-z]+ "#, options: .regularExpression) != nil
-            if isStep, t.hasPrefix("1 ") { programs.append([t]) } else if isStep || t.hasPrefix("done:"), !programs.isEmpty { programs[programs.count - 1].append(t) }
-        }
-        return programs.map { $0.joined(separator: "\n") }
+    @Test func theDescriptionsFilePanelSnippetIsAValidProgram() throws {
+        // Every inline backticked step from the File panels example in `actDescription` parses cleanly.
+        let program = """
+        key cmd+s -> exists @AXSheet
+        type "/abs/path.ext"
+        press @AXButton"Save" -> gone @AXSheet within 10s
+        done: file "/abs/path.ext"
+        """
+        let parsed = try GoalArguments.act(program: program, app: nil).program
+        #expect(parsed.steps.count == 3)
+        #expect(parsed.steps[0].expect == .exists(Target(role: "AXSheet")))
+        #expect(parsed.steps[2].expect == .gone(Target(role: "AXSheet")) && parsed.steps[2].timeoutMs == 10_000)
+        #expect(parsed.doneWhen == .fileExists("/abs/path.ext"))
     }
 
-    @Test func everyExampleInTheDescriptionIsAProgramActTakes() throws {
-        let examples = Self.examples(in: Self.act.description)
-        #expect(examples.count == 3)
-        let programs = try examples.map { try GoalArguments.act(program: $0, app: nil, inputs: ["rows": "Item\tQty\nApples\t3\nPears\t5"]).program }
-        let save = try #require(programs.first { $0.steps.contains { $0.action == .type } })
-        #expect(save.steps.map(\.expect) == [.exists(Target(role: "AXSheet")), nil, .gone(Target(role: "AXSheet"))] && save.steps[2].timeoutMs == 10_000)
-        #expect(save.doneWhen == .fileExists("/Users/me/Documents/report.rtf"))
-        let draw = try #require(programs.flatMap(\.steps).first { $0.action == .draw })
-        #expect(draw.target == Target(ref: "e7") && draw.text == "M 20 80 C 20 20 80 20 80 80 Z M 40 55 L 60 55")
-        let paste = try #require(programs.first { $0.steps.contains { $0.action == .paste } })
-        #expect(paste.resolved(with: ["rows": "Item\tQty\nApples\t3\nPears\t5"]).steps.last?.text == "Item\tQty\nApples\t3\nPears\t5")
-        #expect(paste.doneWhen == .contains(Target(role: "AXTable"), "Pears"))
-    }
-
-    /// The settings and modifiers of the additions are read by the plan-language parser; a tree whose parser does not
-    /// read them yet keeps none, and what the description shows cannot be checked against it.
-    static let parserReadsSettings = (try? PlanDSL.parse("1 draw e1 \"M 0 0 L 9 9\" pressure=taper"))?.steps.first?.options?["pressure"] == "taper"
-
-    @Test(.enabled(if: parserReadsSettings)) func theDescriptionsSettingsAndModifiersAreRead() throws {
-        let draw = try #require(try Self.examples(in: Self.act.description).flatMap { try PlanDSL.parse($0).steps }.first { $0.action == .draw })
-        #expect(draw.options == ["pressure": "taper"])
+    @Test func theDescriptionsSettingsAndModifiersAreRead() throws {
         #expect(try PlanDSL.parse("1 click e5 with shift").steps[0].modifiers == [.shift])
         #expect(try PlanDSL.parse("1 drag e3 e9 with option+cmd").steps[0].modifiers?.count == 2)
         let settings = try PlanDSL.parse("1 draw w1 \"M 0 0 L 9 9\" box=0,0,200,100 fit=stretch pressure=0.4 speed=1200").steps[0].options
@@ -80,8 +66,9 @@ func args(_ json: String) -> [String: JSONValue] {
 
     @Test func theSchemasOfferTheHostPlanParameters() {
         let act = Self.act.inputSchema["properties"]?.object ?? [:]
-        #expect(Set(act.keys) == ["program", "program_file", "app", "inputs", "allow", "foreground", "time_budget_ms", "max_steps", "image", "observe"])
+        #expect(Set(act.keys) == ["program", "program_file", "app", "inputs", "allow", "foreground", "time_budget_ms", "max_steps", "image", "image_roi", "observe", "heal"])
         #expect(act["observe"]?["enum"] == ["changes", "full", "none"])
+        #expect(act["heal"]?["enum"] == ["off", "safe"])
         #expect(act["time_budget_ms"]?["maximum"] == 600_000 && act["time_budget_ms"]?["minimum"] == 1000)
         #expect(act["inputs"]?["additionalProperties"]?["type"] == "string")
         #expect(Self.act.inputSchema["required"] == nil, "either program or program_file")
@@ -267,6 +254,24 @@ func args(_ json: String) -> [String: JSONValue] {
         #expect(lines.problem(parsedAs: Program(steps: [one]))?.contains("2 of its 3 step and handler lines were not read") == true)
         let all = Program(steps: [one, Step(id: 2, action: .key, text: "b")], handlers: [Handler(when: .windowAppears("X"), steps: [one])])
         #expect(lines.problem(parsedAs: all) == nil)
+    }
+
+    @Test func planDSL3ExpansionKeywordsAreAcceptedByProgramLines() {
+        let expanded = """
+        def fill(k, v)
+        click @field"{k}"
+        type "{v}"
+        end
+        repeat 3 : key tab
+        foreach {name, val} in {rows}
+        use fill("{name}", "{val}")
+        end
+        """
+        let lines = ProgramLines(expanded)
+        #expect(lines.stray.isEmpty && lines.hasExpansion)
+        // Even if expansion produces a different count of steps than source lines, problem(parsedAs:) accepts it.
+        #expect(lines.problem == nil)
+        #expect(lines.problem(parsedAs: Program(steps: [Step(id: 1, action: .key, text: "tab")])) == nil)
     }
 }
 

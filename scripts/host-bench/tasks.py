@@ -27,13 +27,16 @@ class Task:
     own table, a submission to the benchmark's local form)."""
 
     def __init__(self, id, app, bundle, toolkit, exercises, goal, setup=None, verify=None, default=True, needs=(),
-                 settings=(), domains=(), launch=None, marker=None, allow=(), page="order"):
+                 settings=(), domains=(), launch=None, marker=None, allow=(), page="order",
+                 archetype="", primitive_actions=0):
         self.id, self.app, self.bundle, self.toolkit = id, app, bundle, toolkit
         self.exercises, self._goal, self._setup, self._verify = exercises, goal, setup, verify
         self.default, self.needs = default, tuple(needs)
         self.settings = tuple(os.path.expanduser(p) for p in settings)
         self.domains, self.launch, self._marker, self.allow = tuple(domains), launch, marker, tuple(allow)
         self.page = page
+        self.archetype = archetype
+        self.primitive_actions = primitive_actions
 
     def marker(self, run):
         return self._marker(run, self) if self._marker else ""
@@ -844,6 +847,345 @@ def intellij_options():
                  ("lightEdit.xml", "other.xml", "recentProjects.xml", "window.state.xml", "trusted-paths.xml"))
 
 
+# RCU 3.0 Primary 5-Archetype Suite (stock macOS apps + rcu-bench canvas; seeded, offline, script-verified) ---------
+
+def run_seed(run):
+    return int(run.config.get("seed", 1))
+
+
+# A1: preview-menu (Preview, AppKit menus + Adjust Size + export/save)
+
+def preview_menu_setup(run, task):
+    path = run.fixture(task.id, "quad.png")
+    checks.write_png(path, 400, 300,
+                     lambda x, y: QUADRANTS[("b" if y >= 150 else "t") + ("r" if x >= 200 else "l")])
+    remember(run, task, path)
+
+
+def preview_menu_goal(run, task):
+    src = run.fixture(task.id, "quad.png")
+    dst = os.path.join(run.out(task.id), "quad-out.png")
+    return (f"Open {src} in Preview. Flip the image horizontally, rotate it left (90 degrees counter-clockwise), "
+            f"and resize it via Tools -> Adjust Size to 150 x 200 pixels. Export the result as PNG to {dst}. "
+            f"Do not save over the original fixture.")
+
+
+def preview_menu_verify(run, task):
+    path = os.path.join(run.out(task.id), "quad-out.png")
+    if not os.path.exists(path):
+        return False, "no quad-out.png"
+    p = checks.Picture(path)
+    problems = []
+    if p.format != "png":
+        problems.append(f"format {p.format}")
+    if (p.width, p.height) != (150, 200):
+        problems.append(f"size {p.width}x{p.height}, expected 150x200")
+    # Flip-H followed by 90 deg CCW maps (x,y)->(y,x): tl stays tl, tr gets bl, bl gets tr, br stays br.
+    want = {"tl": QUADRANTS["tl"], "tr": QUADRANTS["bl"], "bl": QUADRANTS["tr"], "br": QUADRANTS["br"]}
+    where = {"tl": (0.25, 0.25), "tr": (0.75, 0.25), "bl": (0.25, 0.75), "br": (0.75, 0.75)}
+    for q, colour in want.items():
+        got = p.at(*where[q])
+        if not checks.close(got, colour):
+            problems.append(f"{q} is {got}, expected about {colour}")
+    problems += [f"{name} was changed" for name in unchanged(run, task)]
+    return not problems, "; ".join(problems) or f"{p.width}x{p.height} png, flipped+rotated"
+
+
+# A2: form-grid (Safari loopback form: 8 typed fields + 5x3 editable table)
+
+def form_grid_expected(seed):
+    base = 10 + (seed % 7) * 3
+    rows = [
+        ("Bolt M6", str(base), "box"),
+        ("Washer 6mm", str(base + 4), "pack"),
+        ("Nut M6", str(base + 8), "box"),
+        ("Bracket L", str(base + 1), "unit"),
+        ("Clamp 12mm", str(base + 2), "set"),
+    ]
+    expected = {
+        "name": f"Nora Example {seed}",
+        "email": f"nora{seed}@example.com",
+        "country": "DE",
+        "priority": "express",
+        "date": "2027-04-18",
+        "updates": "yes",
+        "notes": "Deliver to dock B.",
+    }
+    for idx, (item, qty, unit) in enumerate(rows, 1):
+        expected[f"r{idx}c1"] = item
+        expected[f"r{idx}c2"] = qty
+        expected[f"r{idx}c3"] = unit
+    return expected, rows
+
+
+def form_grid_goal(run, task):
+    exp, rows = form_grid_expected(run_seed(run))
+    table_desc = "; ".join(f"Row {i}: {a} | {b} | {c}" for i, (a, b, c) in enumerate(rows, 1))
+    return (f"Open {run.form_url(task.id)} in Safari in a new tab; leave other tabs alone. Fill in the inventory form: "
+            f'Full name "{exp["name"]}", Email "{exp["email"]}", Country Germany, Priority Express, '
+            f'Ship date 18 April 2027, tick "Email updates" (leave "Fragile handling" unticked), '
+            f'Notes "{exp["notes"]}". Fill all 5 rows of the 5x3 Line Items table: {table_desc}. '
+            f"Then submit the form.")
+
+
+def form_grid_verify(run, task):
+    path = os.path.join(run.out(task.id), "submission.json")
+    if not os.path.exists(path):
+        return False, "no submission.json"
+    with open(path) as f:
+        records = [json.loads(line) for line in f if line.strip()]
+    if not records:
+        return False, "empty submission.json"
+    got = records[-1]
+    exp, _ = form_grid_expected(run_seed(run))
+    problems = []
+    for k, v in exp.items():
+        if str(got.get(k, "")).strip() != v:
+            problems.append(f"{k}={got.get(k)!r}, expected {v!r}")
+    if got.get("fragile"):
+        problems.append("fragile should not be ticked")
+    return not problems, "; ".join(problems) or "all 8 fields + 5x3 table matched"
+
+
+# A3: cross-transfer (read TextEdit RTF -> compute sum -> submit Safari form -> write TextEdit receipt.txt)
+
+def cross_transfer_expected(seed):
+    a, b, c = 120 + (seed % 5) * 10, 45 + (seed % 4) * 5, 35 + (seed % 3) * 15
+    return {
+        "customer": f"Mina Lab {seed}",
+        "code": f"ORD-{1000 + seed}",
+        "region": "North",
+        "item1": str(a),
+        "item2": str(b),
+        "item3": str(c),
+        "total": str(a + b + c),
+    }
+
+
+def cross_transfer_setup(run, task):
+    exp = cross_transfer_expected(run_seed(run))
+    path = run.fixture(task.id, "order.rtf")
+    if os.path.exists(path):
+        os.chmod(path, 0o644)
+    checks.write_simple_rtf(path, [
+        f"Customer: {exp['customer']}",
+        f"Code: {exp['code']}",
+        f"Region: {exp['region']}",
+        f"Item 1: {exp['item1']}",
+        f"Item 2: {exp['item2']}",
+        f"Item 3: {exp['item3']}",
+    ])
+    os.chmod(path, 0o444)
+    remember(run, task, path)
+
+
+def cross_transfer_goal(run, task):
+    src = run.fixture(task.id, "order.rtf")
+    dst = os.path.join(run.out(task.id), "receipt.txt")
+    return (f"Open the read-only order file {src} in TextEdit and read its 6 values. "
+            f"Open {run.form_url(task.id)} in Safari in a new tab; enter Customer, Order code, Region, "
+            f"Item 1 amount, Item 2 amount, Item 3 amount, and their numeric sum in Total, then submit the form. "
+            f"Finally, in TextEdit create a plain-text file saved to {dst} containing exactly two lines: "
+            f"'Code: <code>' and 'Total: <sum>'. Do not modify {src}.")
+
+
+def cross_transfer_verify(run, task):
+    exp = cross_transfer_expected(run_seed(run))
+    problems = []
+    sub_path = os.path.join(run.out(task.id), "submission.json")
+    if not os.path.exists(sub_path):
+        problems.append("no submission.json")
+    else:
+        with open(sub_path) as f:
+            recs = [json.loads(l) for l in f if l.strip()]
+        got = recs[-1] if recs else {}
+        for k, v in exp.items():
+            if str(got.get(k, "")).strip() != v:
+                problems.append(f"form {k}={got.get(k)!r}, expected {v!r}")
+    receipt_path = os.path.join(run.out(task.id), "receipt.txt")
+    if not os.path.exists(receipt_path):
+        problems.append("no receipt.txt")
+    else:
+        got_lines = checks.lines(checks.read_text(receipt_path))
+        want_lines = [f"Code: {exp['code']}", f"Total: {exp['total']}"]
+        if got_lines != want_lines:
+            problems.append(f"receipt.txt lines {got_lines!r}, expected {want_lines!r}")
+    problems += [f"{name} was changed" for name in unchanged(run, task)]
+    return not problems, "; ".join(problems) or f"form + receipt.txt verified (total={exp['total']})"
+
+
+# A4: textedit-files (create -> Save RTF -> Export PDF -> Make Plain Text -> Save As TXT)
+
+def textedit_files_lines(seed):
+    return [f"Release Summary {seed}", "All checks passed offline.", "Ready for archive."]
+
+
+def textedit_files_goal(run, task):
+    out = run.out(task.id)
+    l1, l2, l3 = textedit_files_lines(run_seed(run))
+    return (f'In TextEdit, create a new rich-text document with three lines: "{l1}", "{l2}", and "{l3}". '
+            f'Make only the first line bold (lines 2 and 3 stay regular). '
+            f'Save it as {out}/notes.rtf, export it as PDF to {out}/notes.pdf, then convert the document to '
+            f'plain text (Make Plain Text) and save it as {out}/notes.txt.')
+
+
+def textedit_files_verify(run, task):
+    out = run.out(task.id)
+    want = textedit_files_lines(run_seed(run))
+    problems = []
+
+    rtf_path = os.path.join(out, "notes.rtf")
+    if not os.path.exists(rtf_path):
+        problems.append("no notes.rtf")
+    else:
+        doc = checks.RtfDocument(rtf_path)
+        got_texts = [p["text"].strip() for p in doc.paragraphs if p["text"].strip()]
+        if got_texts != want:
+            problems.append(f"rtf lines {got_texts!r}, expected {want!r}")
+        else:
+            p0 = next(p for p in doc.paragraphs if p["text"].strip())
+            non_ws_bold = [b for ch, b in zip(p0["text"], p0["bold"]) if not ch.isspace()]
+            if not non_ws_bold or not all(non_ws_bold):
+                problems.append("rtf line 1 is not bold")
+            others = [p for p in doc.paragraphs if p["text"].strip()][1:]
+            for idx, p in enumerate(others, 2):
+                if any(b for ch, b in zip(p["text"], p["bold"]) if not ch.isspace()):
+                    problems.append(f"rtf line {idx} should not be bold")
+
+    ok_pdf, note_pdf = checks.check_pdf(os.path.join(out, "notes.pdf"))
+    if not ok_pdf:
+        problems.append(note_pdf)
+
+    txt_path = os.path.join(out, "notes.txt")
+    if not os.path.exists(txt_path):
+        problems.append("no notes.txt")
+    else:
+        got_txt = checks.lines(checks.read_text(txt_path))
+        if got_txt != want:
+            problems.append(f"txt lines {got_txt!r}, expected {want!r}")
+
+    return not problems, "; ".join(problems) or f"rtf (bold line 1) + {note_pdf} + txt verified"
+
+
+# A5: canvas-scene (original geometric scene + seeded regions on rcu-bench canvas)
+
+def canvas_scene_spec(seed):
+    import math
+    s = seed % 5
+    sq_cx, sq_cy, sq_h = 92 + s * 3, 138, 38
+    sq = [(sq_cx - sq_h, sq_cy - sq_h), (sq_cx + sq_h, sq_cy - sq_h),
+          (sq_cx + sq_h, sq_cy + sq_h), (sq_cx - sq_h, sq_cy + sq_h), (sq_cx - sq_h, sq_cy - sq_h)]
+    ci_cx, ci_cy, ci_r = 240, 138 + s * 2, 40
+    ci = [(ci_cx + ci_r * math.cos(2 * math.pi * i / 36), ci_cy + ci_r * math.sin(2 * math.pi * i / 36))
+          for i in range(37)]
+    tr_cx, tr_cy, tr_r = 386 - s * 3, 144, 42
+    tr = [(tr_cx + tr_r * math.cos(-math.pi / 2 + 2 * math.pi * i / 3),
+           tr_cy + tr_r * math.sin(-math.pi / 2 + 2 * math.pi * i / 3)) for i in range(4)]
+    base = [(56, 290 + s * 2), (424, 290 + s * 2)]
+    regions = [
+        {"id": "r1", "polygon": [(70, 210), (130, 210), (130, 260), (70, 260)], "seed": (100, 235)},
+        {"id": "r2", "polygon": [(210, 210), (270, 210), (270, 260), (210, 260)], "seed": (240, 235)},
+        {"id": "r3", "polygon": [(350, 210), (410, 210), (410, 260), (350, 260)], "seed": (380, 235)},
+    ]
+    return {"shapes": {"square": [sq], "circle": [ci], "triangle": [tr], "baseline": [base]},
+            "regions": regions, "tolerance": 4.0, "seed": seed}
+
+
+def canvas_scene_setup(run, task):
+    spec = canvas_scene_spec(run_seed(run))
+    with open(os.path.join(run.out(task.id), "spec.json"), "w") as f:
+        json.dump(spec, f, indent=1)
+
+
+def canvas_scene_goal(run, task):
+    out = run.out(task.id)
+    seed = run_seed(run)
+    return (f"The rcu-bench canvas window (seed {seed}) shows four grey geometric shapes (square, circle, triangle, "
+            f"and horizontal baseline) plus three red regions; only AXGroup \"Canvas\" is accessible. "
+            f"Trace all four geometric shapes within 4 pt (recorded to {out}/scene.events.jsonl) and click inside "
+            f"each of the three red regions (recorded to {out}/regions.events.jsonl).")
+
+
+def _rcu_bench_binary():
+    here = os.path.dirname(os.path.abspath(__file__))
+    repo = os.path.dirname(os.path.dirname(here))
+    for cand in (os.path.join(repo, ".build", "release", "rcu-bench"),
+                 os.path.join(repo, ".build", "out", "Products", "Release", "rcu-bench")):
+        if os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def canvas_scene_verify(run, task):
+    out = run.out(task.id)
+    seed = run_seed(run)
+    spec_path = os.path.join(out, "spec.json")
+    spec = json.load(open(spec_path)) if os.path.exists(spec_path) else canvas_scene_spec(seed)
+    problems = []
+
+    scene_path = os.path.join(out, "scene.events.jsonl")
+    reg_path = os.path.join(out, "regions.events.jsonl")
+    if not os.path.exists(scene_path):
+        problems.append("no scene.events.jsonl")
+    if not os.path.exists(reg_path):
+        problems.append("no regions.events.jsonl")
+    if problems:
+        return False, "; ".join(problems)
+
+    scene_events = [json.loads(l) for l in open(scene_path) if l.strip()]
+    reg_events = [json.loads(l) for l in open(reg_path) if l.strip()]
+    # Live `rcu-bench surface` recordings begin with a `ready` event; score via authoritative `rcu-bench score` if built.
+    is_live_surface = any(e.get("kind") == "ready" for e in scene_events) and any(e.get("kind") == "ready" for e in reg_events)
+    bench_bin = _rcu_bench_binary() if is_live_surface else None
+    if bench_bin:
+        notes = []
+        for kind, path in (("scene", scene_path), ("regions", reg_path)):
+            res = subprocess.run([bench_bin, "score", path, "--task", kind, "--level", "1", "--seed", str(seed)],
+                                 capture_output=True, text=True)
+            line = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr).strip() else "no output"
+            if res.returncode != 0 or not line.lower().startswith("pass"):
+                problems.append(f"{kind}: {line}")
+            else:
+                notes.append(f"{kind}: {line}")
+        return not problems, "; ".join(problems) if problems else "; ".join(notes)
+
+    strokes, cur = [], None
+    for e in scene_events:
+        k = e.get("kind")
+        if k == "down":
+            cur = [(e["x"], e["y"])]
+        elif k == "drag" and cur is not None:
+            cur.append((e["x"], e["y"]))
+        elif k == "up" and cur is not None:
+            cur.append((e["x"], e["y"]))
+            strokes.append(cur)
+            cur = None
+    if cur:
+        strokes.append(cur)
+    target_shapes = list(spec["shapes"].values())
+    sc = checks.score_canvas_strokes(target_shapes, strokes, tolerance=spec.get("tolerance", 4.0))
+    if sc["f1"] < 0.85:
+        problems.append(f"scene f1 {sc['f1']:.2f} < 0.85")
+    if sc["min_shape_cov"] < 0.80:
+        problems.append(f"min shape coverage {sc['min_shape_cov']:.2f} < 0.80")
+
+    downs = [(e["x"], e["y"]) for e in reg_events if e.get("kind") == "down" and "x" in e and "y" in e]
+    hit_ids = set()
+    for px, py in downs:
+        for reg in spec["regions"]:
+            if checks.point_in_polygon(px, py, reg["polygon"]):
+                hit_ids.add(reg["id"])
+    total = len(spec["regions"])
+    if len(hit_ids) < total:
+        problems.append(f"regions hit {len(hit_ids)}/{total}")
+    if len(downs) > total * 2:
+        problems.append(f"too many region clicks ({len(downs)} > {total * 2})")
+
+    return not problems, "; ".join(problems) or "scene F1>=0.85 + all 3 regions hit"
+
+
+RCU3_PRIMARY = ("preview-menu", "form-grid", "cross-transfer", "textedit-files", "canvas-scene")
+
 INTELLIJ_SETTINGS = intellij_options()
 KRITA_SETTINGS = ("~/Library/Preferences/kritarc", "~/Library/Preferences/kritadisplayrc")
 BLENDER_SETTINGS = ("~/Library/Application Support/Blender/5.2/config/recent-files.txt",
@@ -851,54 +1193,80 @@ BLENDER_SETTINGS = ("~/Library/Application Support/Blender/5.2/config/recent-fil
                     "~/Library/Application Support/Blender/5.2/config/userpref.blend")
 
 TASKS = [
+    Task("preview-menu", "Preview", "com.apple.Preview", "AppKit",
+         "AppKit menus, flip/rotate, Adjust Size dialog, PNG export",
+         preview_menu_goal, preview_menu_setup, preview_menu_verify, default=False,
+         archetype="A1", primitive_actions=9),
+    Task("form-grid", "Safari", "com.apple.Safari", "WebKit",
+         "8 typed form controls + 5x3 editable HTML table",
+         form_grid_goal, None, form_grid_verify, default=False, needs=("form",), allow=("send",), page="grid",
+         archetype="A2", primitive_actions=28),
+    Task("cross-transfer", "Safari", "com.apple.Safari", "AppKit + WebKit",
+         "cross-app read TextEdit RTF -> compute total -> submit Safari form -> save TextEdit receipt",
+         cross_transfer_goal, cross_transfer_setup, cross_transfer_verify, default=False, needs=("form",),
+         allow=("send",), page="transfer", archetype="A3", primitive_actions=16),
+    Task("textedit-files", "TextEdit", "com.apple.TextEdit", "AppKit",
+         "rich text bold line 1, Save RTF, Export PDF, Make Plain Text, Save As TXT",
+         textedit_files_goal, None, textedit_files_verify, default=False,
+         archetype="A4", primitive_actions=18),
+    Task("canvas-scene", "rcu-bench", "com.ras.rcu-bench", "AppKit (custom canvas)",
+         "original geometric scene drawing + seeded region clicks on zero-AX canvas",
+         canvas_scene_goal, canvas_scene_setup, canvas_scene_verify, default=False,
+         archetype="A5", primitive_actions=28),
     Task("krita-transform", "krita", "org.krita", "Qt", "Qt menus and dialogs, image size dialog, export dialog",
          krita_transform_goal, krita_transform_setup, krita_transform_verify,
-         settings=KRITA_SETTINGS, domains=("org.krita",)),
+         settings=KRITA_SETTINGS, domains=("org.krita",), archetype="A1", primitive_actions=11),
     Task("krita-draw", "krita", "org.krita", "Qt", "new-image dialog, tool and colour selection, drawing on a canvas",
-         krita_draw_goal, None, krita_draw_verify, settings=KRITA_SETTINGS, domains=("org.krita",)),
+         krita_draw_goal, None, krita_draw_verify, settings=KRITA_SETTINGS, domains=("org.krita",),
+         archetype="A5", primitive_actions=24),
     Task("krita-animate", "krita", "org.krita", "Qt", "a timeline docker, keyframes, a render dialog",
          krita_animate_goal, None, krita_animate_verify, default=False, settings=KRITA_SETTINGS,
-         domains=("org.krita",)),
+         domains=("org.krita",), archetype="A5", primitive_actions=22),
     Task("krita-layers", "krita", "org.krita", "Qt", "a tree of layers: drag and drop, a context menu, eye icons",
          krita_layers_goal, krita_layers_setup, krita_layers_verify, default=False, settings=KRITA_SETTINGS,
-         domains=("org.krita",)),
+         domains=("org.krita",), archetype="A5", primitive_actions=16),
     Task("textedit-scripts", "TextEdit", "com.apple.TextEdit", "AppKit",
          "text in three scripts, right to left, the system Colours panel", textedit_goal, None, textedit_verify,
-         default=False),
+         default=False, archetype="A4", primitive_actions=14),
     Task("vscode-edit", "Visual Studio Code", "com.microsoft.VSCode", "Electron",
          "editing in a web-based code editor, new file, save panel", vscode_goal, vscode_setup, vscode_verify,
          domains=("com.microsoft.VSCode",), launch=vscode_launch,
-         marker=lambda run, task: os.path.join(run.root, "vscode-profile", "user")),
+         marker=lambda run, task: os.path.join(run.root, "vscode-profile", "user"),
+         archetype="A4", primitive_actions=16),
     Task("intellij-replace", "IntelliJ IDEA", "com.jetbrains.intellij", "Java Swing (JetBrains Runtime)",
          "a Swing find-and-replace bar with toggles, Save As", intellij_goal, intellij_setup, intellij_verify,
          default=False, settings=INTELLIJ_SETTINGS, domains=("com.jetbrains.intellij",), launch=intellij_launch,
-         marker=lambda run, task: run.fixture(task.id, "prices.txt"), allow=("overwrite",)),
+         marker=lambda run, task: run.fixture(task.id, "prices.txt"), allow=("overwrite",),
+         archetype="A4", primitive_actions=15),
     Task("opentoonz-xsheet", "OpenToonz", "io.github.opentoonz.OpenToonz", "Qt (custom-painted widgets)",
          "its own file browser, the timesheet grid, a reframe command, an export", toonz_xsheet_goal,
-         toonz_xsheet_setup, toonz_xsheet_verify, default=False, launch=toonz_launch, marker=toonz_marker),
+         toonz_xsheet_setup, toonz_xsheet_verify, default=False, launch=toonz_launch, marker=toonz_marker,
+         archetype="A5", primitive_actions=20),
     Task("opentoonz-palette", "OpenToonz", "io.github.opentoonz.OpenToonz", "Qt (custom-painted widgets)",
          "the palette chip grid, style names, the Style Editor's colour fields", toonz_palette_goal, None,
-         toonz_palette_verify, default=False, launch=toonz_launch, marker=toonz_marker),
+         toonz_palette_verify, default=False, launch=toonz_launch, marker=toonz_marker,
+         archetype="A5", primitive_actions=18),
     Task("pages-report", "Pages", "com.apple.iWork.Pages", "AppKit (custom canvas)",
          "template chooser, formatting inspector, table editing, export dialog", pages_goal, None, pages_verify,
-         allow=("delete",)),
+         allow=("delete",), archetype="A2", primitive_actions=24),
     Task("web-safari", "Safari", "com.apple.Safari", "WebKit", "web form controls: select, radio, date, textarea",
          web_goal("Safari", " in a new tab; leave the other tabs alone"), None, web_verify, needs=("form",),
-         allow=("send",)),
+         allow=("send",), archetype="A2", primitive_actions=16),
     Task("web-chrome", "Google Chrome", "com.google.Chrome", "Chromium",
          "web form controls in Chromium", web_goal("Google Chrome", " in a new tab; leave the other tabs alone"), None,
-         web_verify, needs=("form",), allow=("send",)),
+         web_verify, needs=("form",), allow=("send",), archetype="A2", primitive_actions=16),
     Task("web-advanced", "Google Chrome", "com.google.Chrome", "Chromium",
          "a 190-item list, a slider, a file upload through the system panel, drag to reorder, a button below the fold",
          web_advanced_goal, web_advanced_setup, web_advanced_verify, default=False, needs=("form",),
-         allow=("send",), page="advanced"),
+         allow=("send",), page="advanced", archetype="A2", primitive_actions=20),
     Task("blender-scene", "Blender", "org.blenderfoundation.blender", "custom (OpenGL/Metal)",
          "a UI drawn without accessibility: menus, outliner, numeric fields", blender_goal, None, blender_verify,
-         settings=BLENDER_SETTINGS, launch=blender_launch, marker=blender_marker, allow=("delete",)),
+         settings=BLENDER_SETTINGS, launch=blender_launch, marker=blender_marker, allow=("delete",),
+         archetype="A5", primitive_actions=26),
     Task("blender-keys", "Blender", "org.blenderfoundation.blender", "custom (OpenGL/Metal)",
          "a timeline without accessibility: frames, keyframes, transform fields", blender_keys_goal, None,
          blender_keys_verify, default=False, settings=BLENDER_SETTINGS, launch=blender_launch, marker=blender_marker,
-         allow=("discard",)),
+         allow=("discard",), archetype="A5", primitive_actions=22),
 ]
 
 

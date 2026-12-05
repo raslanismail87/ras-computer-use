@@ -59,13 +59,56 @@ public enum MarkOverlay {
                 }
             }
         }
-        var edge = [Bool](repeating: false, count: w * h)
+        var grad = [Float](repeating: 0, count: w * h)
         for y in 1..<(h - 1) {
             for x in 1..<(w - 1) {
                 let gx = luma[y * w + x + 1] - luma[y * w + x - 1]
                 let gy = luma[(y + 1) * w + x] - luma[(y - 1) * w + x]
-                edge[y * w + x] = abs(gx) + abs(gy) > 60
+                grad[y * w + x] = abs(gx) + abs(gy)
             }
+        }
+        // Tile-adaptive threshold per 64×64 tile: `max(16, p90(grad) * 1.4)` on textured regions, flooring at 16
+        // on flat UI surfaces (`p50 <= 2`) so dark-mode `#303030` on `#1d1d1d` controls (Δluma ≈ 19) are detected.
+        var edge = [Bool](repeating: false, count: w * h)
+        let tile = 64
+        var hist = [Int](repeating: 0, count: 512)
+        var ty = 1
+        while ty < h - 1 {
+            let yEnd = min(h - 1, ty + tile)
+            var tx = 1
+            while tx < w - 1 {
+                let xEnd = min(w - 1, tx + tile)
+                for k in 0..<hist.count { hist[k] = 0 }
+                var total = 0
+                for y in ty..<yEnd {
+                    let row = y * w
+                    for x in tx..<xEnd {
+                        let bin = min(511, max(0, Int(grad[row + x].rounded())))
+                        hist[bin] += 1
+                        total += 1
+                    }
+                }
+                var acc = 0
+                var p50: Float = 0
+                var p90: Float = 0
+                let target50 = max(1, (total * 50 + 99) / 100)
+                let target90 = max(1, (total * 90 + 99) / 100)
+                var got50 = false
+                for b in 0..<hist.count {
+                    acc += hist[b]
+                    if !got50 && acc >= target50 { p50 = Float(b); got50 = true }
+                    if acc >= target90 { p90 = Float(b); break }
+                }
+                let threshold: Float = p50 <= 2 ? 16.0 : max(16.0, p90 * 1.4)
+                for y in ty..<yEnd {
+                    let row = y * w
+                    for x in tx..<xEnd {
+                        edge[row + x] = grad[row + x] > threshold
+                    }
+                }
+                tx = xEnd
+            }
+            ty = yEnd
         }
         var label = [Int32](repeating: 0, count: w * h)
         var next: Int32 = 0

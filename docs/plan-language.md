@@ -24,8 +24,9 @@ done: exists @AXGroup"{name}"
 | `template: <goal with {name} placeholders>` | The goal as a reusable template (for skills). |
 | `param <name> = <value>` | A value for a placeholder. With or without quotes, `\n` and `\t` in it are a line break and a tab. It may build on another parameter or input: `param path = {folder}/report.pdf`. |
 | `<n> <act> <args> [-> <expect>] [within <ms>ms]` | Step `n`. The executor waits for the expectation instead of sleeping, for at most the given time (`within 2500ms`, `within 2500 ms` or `within 2s`; at most 600000 ms). |
+| `<n> if [!] <cond> [and\|or <cond> …] : <substep> [; <substep> …]` | Single-pass conditional step (at most 6 sub-steps, no nesting; spaces are required around `:` and `;`). Evaluates deterministic conditions once against the live snapshot and runs the branch only when true. Each sub-step may carry its own `-> <expect> [within <ms>ms]`. `!` is rejected on `check` and `changed`, and `keydown`/`keyup` are rejected inside `if` bodies. |
 | `on <expect> : <act> <args> [; <act> <args> …]` | A handler: runs when the expectation becomes true during the run (for example, a dialog appears). |
-| `done: <expect> [and <expect> …]` | What proves the goal is achieved. |
+| `done: <expect> [and\|or <expect> …]` | What proves the goal is achieved. |
 | `next: <the work that remains>` | Ends a program that stops at a screen the planner has not seen yet. Instead of `done:`. |
 
 Every step has its own number, from 1 to 9999; order and gaps do not matter, and a repeated number rejects the
@@ -73,10 +74,13 @@ names, colours) are checked when the run completes, so a partial program does no
 | `select` | `[T] "text"` | Selects that text inside a text element. |
 | `key` | `<combo>` | For example `cmd+s`, `shift+cmd+right`, `return`, `tab`. See [Keys](#keys). |
 | `keydown`, `keyup` | `<key>` | Hold a key or modifier across steps, for example `keydown shift` … `keyup shift`, or `keydown space`. See [Held keys](#held-keys). |
-| `menu` | `"A › B › C"` | Menu path, with labels as shown in the app's language. In a path without `›`, ` > ` (with spaces) divides the items; any other `>` belongs to an item's title. A path that names no command fails with the commands that share words with it, or with what the named menu holds. |
+| `menu` | `"A › B › C" [\| "A › D"]` | Menu path, with labels as shown in the app's language; `\|` outside quotes gives fallback menu paths tried in order when a path is absent. In a path without `›`, ` > ` (with spaces) divides the items; any other `>` belongs to an item's title. A path that names no command fails with the commands that share words with it, or with what the named menu holds. |
 | `drag` | `T T [with <mods>]` | From one target to another (for example, move a file into a folder). |
 | `draw` | `T "<data>" [key=value …] [with <mods>]` | Strokes inside target `T` (an element, or a window ref such as `w1`). One input batch, however many strokes. See [Drawing](#drawing). |
 | `scroll` | `T <dy> [<dx>] [with <mods>]` | `<dx>` is an optional horizontal amount. |
+| `scroll_to` | `T [in C] [within D]` | Reveals an off-screen target via accessibility `AXScrollToVisible` or bounded scrolling inside `C` (defaulting to the enclosing scroll area), with sticky-header occlusion protection. Pointer actions on an `out of view` element inside a scroll area also scroll it into view automatically. |
+| `app` | `"Name"` | Switches the active target app inside one program (accepts app name, bundle id, or pid). Settles the previous app first, refuses denied apps, and rejects held keys across an app switch. |
+| `read` | `T -> {var}` | Reads the target's live value/label into a tainted variable `{var}`. Refuses secure fields. `{var}` is substituted single-pass without re-expansion only into `type`, `paste`, `set` text and `value`/`contains` expectations — never into `key`, `menu`, `launch`, `app`, `call`, `{=…}` expressions, or file paths, and rejects `/` or `..` in save panels. |
 | `wait` | `<ms>` | Discouraged: prefer an expectation. Steps pace themselves (a key waits for the app's reaction to input that may move the keyboard; a command follows an edit or another command no sooner than 250 ms). `500`, `500ms`, `500 ms` and `2s` are read; at most 600000 ms. |
 | `launch` | `"app"` | |
 | `activate` | | Brings the app to the front, and the person to the Space of its windows when none of them is on the one they see. |
@@ -86,8 +90,8 @@ names, colours) are checked when the run completes, so a partial program does no
 `with <mods>` holds modifier keys during the act: `click e5 with shift`, `drag e3 e9 with option+cmd`. The modifiers
 are `cmd`, `shift`, `option`, `ctrl` and `fn`, joined by `+`. An unknown modifier rejects the program.
 
-Aliases are accepted, for example `doubleclick`, `write`, `shortcut`, `sleep`, `open`, `stroke` and `sketch` (draw),
-`hold` (keydown) and `release` (keyup).
+Aliases are accepted, for example `doubleclick`, `write`, `shortcut`, `sleep`, `open`, `reveal` (`scroll_to`),
+`stroke` and `sketch` (draw), `hold` (keydown) and `release` (keyup).
 
 ### Keys
 
@@ -117,24 +121,30 @@ filled in: one from a parameter when the program is parsed, one from an input wh
 
 Three rules keep a held key from changing what another step sends. A program that breaks one is rejected:
 
-- Every `keydown` has its `keyup` in the same program, also in one that ends with `next:`.
-- No `key`, `type`, `paste` or `call` step runs while a modifier is held. A shortcut is one step: `key cmd+backspace`,
-  not `keydown cmd`, `key backspace`. A held key that is no modifier (`space`) does not restrict the steps under it.
-- The handlers of a program that holds a modifier take no `key`, `type`, `paste` or `call` step.
+- Every `keydown` has its `keyup` in the same program, also in one that ends with `next:`, and `keydown`/`keyup` may not appear inside an `if` branch.
+- No `key`, `type`, `paste`, `set`, `menu`, `call`, `app`, or `launch` step runs while a modifier is held (and no held key crosses an `app` or `launch` step). A shortcut is one step: `key cmd+backspace`,
+  not `keydown cmd`, `key backspace`. A held key that is no modifier (`space`) does not restrict steps other than `app` and `launch` under it.
+- The handlers of a program that holds a modifier take no `key`, `type`, `paste`, `set`, `menu` or `call` step.
 
 ## Targets
 
 | Form | Meaning |
 |---|---|
-| `e12` | An element ref from the latest observation. Refs are numbered afresh in every snapshot; a plan anchors them to the element's fingerprint when it is accepted. |
+| `e12` | An element ref from the latest observation. Refs stay stable for the life of the server; a plan anchors them to the element's fingerprint when it is accepted. |
+| `m1` | A local Apple Vision perceptual mark from `look` (for example with `overlay: "marks"` or `"grid+marks"` on custom/GPU canvases). Anchored by window id, window size (±2 pt) and a 16×16 luminance patch check (NCC ≥ 0.85); its OCR text is screened by the safety gate. Needs no API key. |
 | `w1` | A window ref: the window itself. `draw w1 …` draws inside the window, `click w1` clicks its centre. |
 | `@AXButton"Save\|Sichern"` | Role plus label regex. Labels from the standard UI vocabulary (Save, Cancel, Untitled…) also match their translations. |
 | `@"label"` | Any role with that label. |
 | `@AXTextField"Name"#saveAsNameTextField` | Role, label and AppKit identifier. |
 | `@AXTable` | A role alone (the only element of that role, or the one showing the text a step names). |
 | `@AXButton"OK" in "Dialog"` | The element in the window whose title matches the regex. |
+| `T inside C` | Restricts `T` to descendants inside container `C`. |
+| `T near\|right_of\|left_of\|below\|above C` | Spatial scope relative to anchor `C` (nearest candidate wins only when its distance beats the runner-up by at least 1.5×; closer ties stay `ambiguous`). |
+| `T #N`, `T #-1` | 1-based ordinal (`#1` first, `#-1` last) in reading order (top-to-bottom, left-to-right). |
+| `T [B2]`, `T [row="North",col="Sales"]` | Spreadsheet/table cell scope by A1 coordinate or row/column headers. |
+| `T1 \| T2` | Target fallback chain (pipe outside quotes, up to 4 alternatives; `\|` inside `"…"` remains a regex alternation). Advances only when a target is `notFound`; `ambiguous` and `blocked` stop immediately. |
 | `text"visible text"` | Text drawn on screen (OCR), read in the window it is drawn in (a dialog's own window). An underscore may be read as a space and matches either way. |
-| `mark"description"` | An unlabeled control, found visually. |
+| `mark"description"` | An unlabeled control, found visually through the remote visual judge. |
 | `e42@(0.3,0.6)`, `w1@(0.5,0.5)` | A point inside an element or window, as fractions of its width and height. Coordinates follow the live container. |
 | `@AXImage"Canvas"@(0.3,0.6)`, `text"Layer 1"@(0.9,0.5)`, `mark"knob"@(0.2,0.5)` | The same inside what a role and label, a drawn text or a mark finds. With a window: `@AXImage"Canvas"@(0.3,0.6) in "Doc"`. |
 | `(x,y)` | A screen point in points. |
@@ -159,7 +169,7 @@ drawn text for a plain target, never for a point (`text"…"@(x,y)` names a poin
 |---|---|
 | `window "title regex"` / `gone window "…"` | A window with that title exists / is gone. `"^$"` names a window without a title (an alert). |
 | `exists T` / `gone T` | The target (an element, or a window by its ref: `gone w2`) resolves / no longer resolves. A kind of window names windows: `@AXWindow"Resize"` a window by its title, `@AXDialog` the dialog in front (also one a toolkit shows without the dialog subrole, as long as it blocks the window behind it), `@AXSheet` a sheet, also where the app lists it as a window too (a save panel), `@AXWindow/Dialog` by its subrole. `exists @AXWindow` and `gone @AXWindow` without a title are refused: every open window matches. A target by role or label is looked for in the window in use, the main window, dialogs and panels; one named by its ref is found in any window. |
-| `value T "text"` | The element's value equals the text. A number must equal the shown number, not appear inside a longer one. A spreadsheet cell's value is what it shows. |
+| `value T "text"` | The element's value equals the text. A number must equal the shown number, not appear inside a longer one; trailing unit suffixes (`"120 px"`, `"35%"`, `"24 pt"`) are accepted while multi-number strings (`"120 x 80"`) are not. A spreadsheet cell's value is what it shows. |
 | `contains T "text"` | The target or anything inside it (a table's cells, a list's rows; for a window ref, anything in the window or its title) shows the text. Text still in an editor open in a cell is not yet the table's. |
 | `focused T` | The target has keyboard focus (a window ref: it is the focused window). |
 | `changed [T]` | Something changed (a reaction, never proof of an outcome): the pixels of T; without a target the pixels of the window in use, or what the app itself reports as changed (content, a window or sheet that came or went, a window that was resized). |
@@ -168,11 +178,18 @@ drawn text for a plain target, never for a point (`text"…"@(x,y)` names a poin
 | `front "app"` | The app is frontmost. |
 | `style [T] "text" <traits>` | The text has the traits, comma-separated without spaces, for example `bold,!italic,centered,24pt`. Traits: `bold`, `italic`, `underline`, `strikethrough`, `regular`; the alignment `left`, `centered`, `right`, `justified`; a font size `<N>pt`; a font `font=<name>`; `!` for not. A size, an alignment or a font holds when the whole text has it and the app reports it. An alignment the app does not report is read from where it draws the paragraph's lines in their column, when that settles it; otherwise the check can be neither met nor missed, and the run ends unverified. A word that names no trait rejects the program. |
 | `color T "#RRGGBB"` | The target shows the colour (sRGB capture, ±10 per channel). On a colour well, it compares the well's stated colour. |
+| `ocr_contains [T] "text"` | Local Apple Vision OCR inside target `T` (or the focused window) contains the text (zero API key). |
+| `region_color T "#RRGGBB"` | Local sRGB pixel colour check inside target `T` (zero API key). |
 | `check "question"` | The visual model answers yes (only for visual facts nothing else can read). |
+
+Conditions combine with `and`, `or` (lower precedence than `and`), and prefix `!` (`!exists`, `!ocr_contains`, `!value`, …).
+`!` is rejected on `check` and `changed`, and negated existence (`!exists`) requires a complete, uncut snapshot before
+reporting absence.
 
 A window keeps its ref for as long as it is open, so `exists`, `gone`, `contains` and `focused` take a window ref as
 they take an element (`press e9 -> gone w2`). A value or a style is read from an element: `value w1 …` and
-`style w1 …` reject the program. A point in a window (`w1@(0.5,0.5)`) is a target of `changed` and `color` only.
+`style w1 …` reject the program. A point in a window (`w1@(0.5,0.5)`) is a target of `changed`, `color`, `region_color`,
+and `ocr_contains` only.
 
 ## Drawing
 

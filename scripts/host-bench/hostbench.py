@@ -201,8 +201,14 @@ def cmd_tasks(args):
 
 
 def cmd_prepare(args):
-    chosen = [t.id for t in T.TASKS] if args.all else (args.tasks.split(",") if args.tasks else
-                                                         [t.id for t in T.TASKS if t.default])
+    if args.all:
+        chosen = [t.id for t in T.TASKS]
+    elif args.suite == "rcu3":
+        chosen = list(T.RCU3_PRIMARY)
+    elif args.tasks:
+        chosen = args.tasks.split(",")
+    else:
+        chosen = [t.id for t in T.TASKS if t.default]
     T.by_id(chosen)
     root = os.path.abspath(args.run or os.path.join(RUNS, datetime.datetime.now().strftime("%Y-%m-%d-%H%M%S")))
     if os.path.exists(os.path.join(root, "run.json")):
@@ -217,7 +223,7 @@ def cmd_prepare(args):
     if len(sock.encode()) > 100:  # a unix socket path must fit in sockaddr_un
         sock = os.path.join("/tmp", f"rcu-host-bench-{os.getpid()}.sock")
     config = {"tasks": chosen, "form_port": free_port(), "socket": sock, "language": ui_language(),
-              "created": datetime.datetime.now().isoformat(timespec="seconds")}
+              "seed": args.seed, "created": datetime.datetime.now().isoformat(timespec="seconds")}
     with open(os.path.join(root, "run.json"), "w") as f:
         json.dump(config, f, indent=1)
     run = Run(root)
@@ -411,6 +417,161 @@ def cmd_report(args):
         print(f"| {t.id} | {t.app} ({t.toolkit}) | {stats} | {verdict} | {said} |")
 
 
+def _subst_oracle(obj, mapping):
+    if isinstance(obj, str):
+        for k, v in mapping.items():
+            obj = obj.replace("{" + k + "}", str(v))
+        return obj
+    if isinstance(obj, list):
+        return [_subst_oracle(x, mapping) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _subst_oracle(v, mapping) for k, v in obj.items()}
+    return obj
+
+
+def oracle_mapping(run, task):
+    seed = int(run.config.get("seed", 1))
+    m = {"out": run.out(task.id), "form_url": run.form_url(task.id), "seed": seed,
+         "fixture_dir": os.path.join(run.root, "fixtures", task.id)}
+    if task.id == "preview-menu":
+        m["fixture"] = run.fixture(task.id, "quad.png")
+    elif task.id == "cross-transfer":
+        m["fixture"] = run.fixture(task.id, "order.rtf")
+        m.update(T.cross_transfer_expected(seed))
+    elif task.id == "form-grid":
+        exp, _ = T.form_grid_expected(seed)
+        m.update(exp)
+    elif task.id == "textedit-files":
+        l1, l2, l3 = T.textedit_files_lines(seed)
+        m.update({"line1": l1, "line2": l2, "line3": l3})
+    return m
+
+
+def _start_canvas_surface(bench_bin, kind, seed, record_path):
+    """Starts `rcu-bench surface` and waits up to 8 s for its `ready` JSON line; returns (proc, pid)."""
+    import select
+    import time
+    proc = subprocess.Popen(
+        [bench_bin, "surface", "--task", kind, "--level", "1", "--seed", str(seed), "--record", record_path],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([proc.stdout], [], [], 0.2)
+        if not r:
+            continue
+        line = proc.stdout.readline()
+        if not line:
+            break
+        try:
+            ev = json.loads(line)
+            if ev.get("kind") == "ready" and ev.get("pid"):
+                time.sleep(0.25)  # allow first NSWindow display cycle before trial starts
+                return proc, str(ev["pid"])
+        except ValueError:
+            continue
+    proc.terminate()
+    raise RuntimeError(f"rcu-bench surface ({kind}) did not emit ready within 8s")
+
+
+def _dump_canvas_mapping(bench_bin, seed):
+    """Dumps exact seeded paths/clicks for L1 canvas-scene replay without overlapping surface windows."""
+    scene_dump = json.loads(subprocess.check_output(
+        [bench_bin, "dump", "--task", "scene", "--level", "1", "--seed", str(seed)], text=True))
+    reg_dump = json.loads(subprocess.check_output(
+        [bench_bin, "dump", "--task", "regions", "--level", "1", "--seed", str(seed)], text=True))
+    scene_svg = " ".join(s["path"] for s in scene_dump["scene"]["shapes"])
+    w, h = 480.0, 360.0
+    clicks_v2, clicks_v3 = [], []
+    for idx, tgt in enumerate(reg_dump["regions"]["targets"], 1):
+        pt = tgt["seedPoint"]
+        fx = min(max(pt["x"] / w, 0.0), 1.0)
+        fy = min(max(pt["y"] / h, 0.0), 1.0)
+        clicks_v2.append(f'{idx} click @AXGroup"Canvas"@({fx:.6f},{fy:.6f})')
+        clicks_v3.append(f'{idx} click @grp"Canvas"@({fx:.6f},{fy:.6f})')
+    return {
+        "scene_svg_path": scene_svg,
+        "regions_clicks_v2": "\n".join(clicks_v2),
+        "regions_clicks_v3": "\n".join(clicks_v3),
+    }
+
+
+def _stop_proc(proc):
+    if proc is None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def cmd_oracle(args):
+    """Replays deterministic L1 oracle sequences through the running bridge (no host LLM), then verifies on disk."""
+    import time
+    run = Run(args.run or latest())
+    if not bridge_up(run):
+        raise SystemExit("the bridge is not running: start `hostbench.py serve` first")
+    oracle_path = os.path.join(HERE, "oracle", "oracles.json")
+    with open(oracle_path) as f:
+        catalog = json.load(f)
+    chosen = T.by_id(args.task) if args.task else run.tasks
+    ver = args.version
+    verify_path = os.path.join(run.root, "verify.json")
+    verify_results = json.load(open(verify_path)) if os.path.exists(verify_path) else {}
+    for t in chosen:
+        spec = catalog.get(t.id, {}).get(ver)
+        if not spec:
+            print(f"{t.id:16s} SKIP  no {ver} oracle defined")
+            continue
+        mapping = oracle_mapping(run, t)
+        bench_bin = None
+        if t.id == "canvas-scene":
+            bench_bin = T._rcu_bench_binary()
+            if not bench_bin:
+                print(f"{t.id:16s} SKIP  no rcu-bench binary built")
+                continue
+            mapping.update(_dump_canvas_mapping(bench_bin, int(run.config.get("seed", 1))))
+        watcher = None
+        arena_out = os.path.join(run.out(t.id), "arena-watch.json")
+        if args.arena_watch:
+            watcher = subprocess.Popen(
+                [sys.executable, "-I", os.path.join(HERE, "arena_watch.py"), "--duration", "120", "--out", arena_out],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        total_ms = 0
+        active_surface = None
+        active_kind = None
+        try:
+            seed = int(run.config.get("seed", 1))
+            for step in spec["calls"]:
+                if t.id == "canvas-scene":
+                    app_tpl = str(step["args"].get("app", ""))
+                    want_kind = "regions" if "regions_app" in app_tpl else "scene"
+                    if want_kind != active_kind:
+                        if active_surface is not None:
+                            time.sleep(0.3)
+                            _stop_proc(active_surface)
+                        rec_path = os.path.join(run.out(t.id), f"{want_kind}.events.jsonl")
+                        active_surface, pid = _start_canvas_surface(bench_bin, want_kind, seed, rec_path)
+                        active_kind = want_kind
+                        mapping[f"{want_kind}_app"] = pid
+                rendered_args = _subst_oracle(step["args"], mapping)
+                reply = call(run, step["tool"], rendered_args, tag=t.id, timeout=120)
+                total_ms += reply.get("ms", 0)
+            if active_surface is not None:
+                time.sleep(0.35)
+        finally:
+            _stop_proc(active_surface)
+            _stop_proc(watcher)
+        ok, note = t.verify(run)
+        verify_results[t.id] = {"pass": ok, "note": note, "at": datetime.datetime.now().isoformat(timespec="seconds")}
+        print(f"{t.id:16s} {ver} calls={len(spec['calls']):2d} (floor={spec['api_turn_floor']}) "
+              f"engine={total_ms / 1000:.2f}s {'PASS' if ok else 'FAIL'}  {note}")
+    with open(verify_path, "w") as f:
+        json.dump(verify_results, f, indent=1)
+
+
 def cmd_restore_settings(args):
     run = Run(args.run or latest())
     path = os.path.join(run.root, "settings-backup", "manifest.json")
@@ -461,6 +622,9 @@ def main():
     sp = sub.add_parser("prepare")
     sp.add_argument("--run")
     sp.add_argument("--tasks", help="comma-separated task ids (default: the default tasks)")
+    sp.add_argument("--suite", choices=("default", "rcu3"), default="default",
+                    help="named task suite: rcu3 selects the 5 primary speed archetypes")
+    sp.add_argument("--seed", type=int, default=1, help="deterministic seed for task values")
     sp.add_argument("--all", action="store_true", help="every task, the optional ones too")
     sp.add_argument("--keep-earlier", action="store_true",
                     help="prepare although an earlier run's settings were not put back")
@@ -492,6 +656,12 @@ def main():
     sp.add_argument("--run")
     sp.add_argument("task", nargs="*")
     sp.set_defaults(fn=cmd_verify)
+    sp = sub.add_parser("oracle")
+    sp.add_argument("--run")
+    sp.add_argument("--version", choices=("v2", "v3"), default="v3")
+    sp.add_argument("--arena-watch", action="store_true", help="run arena_watch.py alongside each oracle trial")
+    sp.add_argument("task", nargs="*")
+    sp.set_defaults(fn=cmd_oracle)
     args = p.parse_args()
     args.fn(args)
 

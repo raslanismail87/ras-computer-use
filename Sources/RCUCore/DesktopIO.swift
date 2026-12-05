@@ -195,10 +195,48 @@ public struct Stroke: Sendable, Hashable, Codable {
     public var points: [ScreenPoint]
     /// Pen pressure at each point (0–1). Nil draws with the plain pointer.
     public var pressures: [Double]?
+    /// Optional stylus tilt X at each point (`-1...1`). Nil means unspecified / vertical.
+    public var tiltX: [Double]?
+    /// Optional stylus tilt Y at each point (`-1...1`). Nil means unspecified / vertical.
+    public var tiltY: [Double]?
+    /// Optional stylus barrel rotation in degrees (`0..<360`) at each point. Nil means unspecified.
+    public var rotation: [Double]?
+    /// Extra display-refresh ticks to hold the pen at the final point before pen-up (lets brush stabilizers settle).
+    public var dwellEndTicks: Int
 
-    public init(points: [ScreenPoint], pressures: [Double]? = nil) {
+    public init(points: [ScreenPoint], pressures: [Double]? = nil,
+                tiltX: [Double]? = nil, tiltY: [Double]? = nil,
+                rotation: [Double]? = nil, dwellEndTicks: Int = 0) {
         self.points = points
         self.pressures = pressures
+        self.tiltX = tiltX
+        self.tiltY = tiltY
+        self.rotation = rotation
+        self.dwellEndTicks = max(0, dwellEndTicks)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case points, pressures, tiltX, tiltY, rotation, dwellEndTicks
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.points = try c.decode([ScreenPoint].self, forKey: .points)
+        self.pressures = try c.decodeIfPresent([Double].self, forKey: .pressures)
+        self.tiltX = try c.decodeIfPresent([Double].self, forKey: .tiltX)
+        self.tiltY = try c.decodeIfPresent([Double].self, forKey: .tiltY)
+        self.rotation = try c.decodeIfPresent([Double].self, forKey: .rotation)
+        self.dwellEndTicks = max(0, try c.decodeIfPresent(Int.self, forKey: .dwellEndTicks) ?? 0)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(points, forKey: .points)
+        try c.encodeIfPresent(pressures, forKey: .pressures)
+        try c.encodeIfPresent(tiltX, forKey: .tiltX)
+        try c.encodeIfPresent(tiltY, forKey: .tiltY)
+        try c.encodeIfPresent(rotation, forKey: .rotation)
+        if dwellEndTicks > 0 { try c.encode(dwellEndTicks, forKey: .dwellEndTicks) }
     }
 }
 
@@ -225,6 +263,8 @@ public enum PrimitiveAction: Sendable, Hashable {
     case paste(String)
     /// Selects the first occurrence of the text in a text element (nil = the focused element) through accessibility.
     case selectText(ElementHandle?, String)
+    /// Scrolls an off-viewport accessibility element into view (`AXScrollToVisible`).
+    case scrollToVisible(ElementHandle)
 }
 
 /// A kind of event input whose background delivery an app may drop, as opposed to accessibility actions.
@@ -254,7 +294,7 @@ extension PrimitiveAction {
         case .draw: return .draw
         case .scroll: return .scroll
         case .key, .keyDown, .type, .paste: return .keys
-        case .hover, .keyUp, .press, .setValue, .focus, .raise, .menu, .selectText: return nil
+        case .hover, .keyUp, .press, .setValue, .focus, .raise, .menu, .selectText, .scrollToVisible: return nil
         }
     }
 }
@@ -312,6 +352,8 @@ public enum CaptureTarget: Sendable, Hashable {
     case display
     case rect(ScreenRect)
     case window(AppRef, windowId: UInt32?)
+    /// Captures a sub-region of the app's window at native backing scale (`normalizedRect` is `0..1` inside the window).
+    case windowRegion(AppRef, windowId: UInt32?, normalizedRect: ScreenRect)
 }
 
 /// Captured pixels, RGBA8 straight alpha, with the mapping back to screen points.
@@ -383,8 +425,14 @@ public protocol DesktopIO: Sendable {
     func activate(_ app: AppRef) async throws
 
     func snapshot(_ app: AppRef, options: SnapshotOptions) async throws -> Snapshot
+    /// Lightweight ~1–2 ms live window header + dialog/sheet fence (nil if unavailable; caller falls back to snapshot).
+    func windowHeaderCheck(_ app: AppRef) async -> WindowHeaderCheck?
     func menuIndex(_ app: AppRef) async throws -> [MenuCommand]
+    /// Returns the app's ordered top-level menu bar titles without walking submenus.
+    func menuTopLevelTitles(_ app: AppRef) async throws -> [String]
     func capture(_ target: CaptureTarget) async throws -> CapturedImage
+    /// Captures `target`, optionally GPU-downscaled so its longest pixel edge is at most `maxSide`.
+    func capture(_ target: CaptureTarget, maxSide: Int?) async throws -> CapturedImage
     func encodeJPEG(_ image: CapturedImage, maxSide: Int, quality: Double) throws -> Data
     /// Recognizes text in `region`; with `app`, the app's own window is captured (works when it is covered or in the background).
     func ocr(_ region: ScreenRect, in app: AppRef?) async throws -> [TextBox]
@@ -419,10 +467,94 @@ public protocol DesktopIO: Sendable {
     /// The run on this app is over: whatever state the desktop put the app in to deliver input (a background app told
     /// it is active) is taken back. Like a key release, this is cleanup that follows a cancelled run too.
     func settle(_ app: AppRef) async
+    /// Runs local visual perception (OCR + dark-mode-safe control marks) on an app window or normalized sub-region.
+    func visualScene(_ app: AppRef, windowId: UInt32?, normalizedRect: ScreenRect?) async throws -> VisualScene
+    /// Native canvas geometry analysis (viewport, background/ink bounds, open spaces, closed regions with interior seeds).
+    func canvasScene(_ app: AppRef, windowId: UInt32?, normalizedRect: ScreenRect?) async throws -> CanvasScene?
+    /// Composites an optional coordinate grid and/or numbered visual marks onto a captured image.
+    func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?) -> CapturedImage
+    /// Composites an optional coordinate grid, numbered visual marks, and/or calibrated `CanvasFrame` grid onto a captured image.
+    func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame?) -> CapturedImage
+    /// Fast check whether a continuously watched window region has had zero pixel diffs since `sinceHostTime`.
+    func isRegionUnchanged(app: AppRef, windowId: UInt32, normalizedRect: ScreenRect, sinceHostTime: UInt64, epoch: UInt64?) async -> Bool
+    /// Settles all apps currently held in background-active state (used on shutdown/teardown).
+    func settleAll() async
+    /// Opens a file directly in the target app without driving an interactive file panel.
+    func openFile(path: String, inApp app: AppRef) async throws
+    /// Fast WindowServer existence check for a window ID (nil if unavailable on this desktop).
+    func windowExists(id: UInt32) async -> Bool?
+    /// Checks whether a panel's Go-to-folder `PathTextField` has closed for `pid` (nil if unavailable).
+    func pathFieldClosed(pid: Int32) async -> Bool?
+    /// Starts forwarding accessibility notifications from a transient XPC helper PID (such as Powerbox).
+    func observeTransientPID(_ pid: Int32) async
+    /// Stops forwarding accessibility notifications from a transient XPC helper PID.
+    func unobserveTransientPID(_ pid: Int32) async
+    /// GPU-cropped color probe for a normalized `0..1` rectangle inside `windowId` (nil if unsupported).
+    func sampleColor(windowId: UInt32, normalizedRect: ScreenRect) async throws -> ColorProbeResult?
+    /// Two-stage paper/artboard/viewport detector for `windowId` (`axFrames` are window-normalized or screen interactive frames; `explicitRect` is window-normalized `0..1`).
+    func detectCanvasFrame(windowId: UInt32, axFrames: [ScreenRect], explicitRect: ScreenRect?) async throws -> CanvasFrame?
+    /// Live border fingerprint guard for an active `CanvasFrame` (returns `false` if panned/zoomed/resized).
+    func verifyCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> Bool
+    /// Read-only canvas topology analysis: distance-transform region seeds, lineart gap leaks, and optional flood-fill preview (`previewFill` in canvas-normalized `0..1`).
+    func analyzeCanvasTopology(windowId: UInt32, frame: CanvasFrame, gapPx: Int, previewFill: ScreenPoint?) async throws -> CanvasTopologyResult?
 }
 
 extension DesktopIO {
+    public func windowHeaderCheck(_ app: AppRef) async -> WindowHeaderCheck? { nil }
+
+    public func canvasScene(_ app: AppRef, windowId: UInt32?, normalizedRect: ScreenRect?) async throws -> CanvasScene? { nil }
+
+    public func menuTopLevelTitles(_ app: AppRef) async throws -> [String] {
+        var titles: [String] = []
+        for command in try await menuIndex(app) {
+            if let first = command.path.first, !titles.contains(first) { titles.append(first) }
+        }
+        return titles
+    }
+
+    public func capture(_ target: CaptureTarget, maxSide: Int?) async throws -> CapturedImage {
+        try await capture(target)
+    }
+
     public func settle(_ app: AppRef) async {}
+
+    public func visualScene(_ app: AppRef, windowId: UInt32?, normalizedRect: ScreenRect?) async throws -> VisualScene {
+        VisualScene()
+    }
+
+    public func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?) -> CapturedImage {
+        image
+    }
+
+    public func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame?) -> CapturedImage {
+        renderOverlay(image, overlay: overlay, marks: marks, normalizedRegion: normalizedRegion)
+    }
+
+    public func isRegionUnchanged(app: AppRef, windowId: UInt32, normalizedRect: ScreenRect, sinceHostTime: UInt64, epoch: UInt64?) async -> Bool {
+        false
+    }
+
+    public func settleAll() async {}
+
+    public func openFile(path: String, inApp app: AppRef) async throws {
+        throw DesktopError.unsupported("opening files directly is not available on this desktop")
+    }
+
+    public func windowExists(id: UInt32) async -> Bool? { nil }
+
+    public func pathFieldClosed(pid: Int32) async -> Bool? { nil }
+
+    public func observeTransientPID(_ pid: Int32) async {}
+
+    public func unobserveTransientPID(_ pid: Int32) async {}
+
+    public func sampleColor(windowId: UInt32, normalizedRect: ScreenRect) async throws -> ColorProbeResult? { nil }
+
+    public func detectCanvasFrame(windowId: UInt32, axFrames: [ScreenRect], explicitRect: ScreenRect?) async throws -> CanvasFrame? { nil }
+
+    public func verifyCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> Bool { true }
+
+    public func analyzeCanvasTopology(windowId: UInt32, frame: CanvasFrame, gapPx: Int, previewFill: ScreenPoint?) async throws -> CanvasTopologyResult? { nil }
 
     public func textStyle(_ app: AppRef, element: ElementHandle?, text: String) async throws -> TextStyle {
         throw DesktopError.unsupported("text styles are not available on this desktop")

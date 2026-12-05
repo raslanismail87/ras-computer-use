@@ -61,6 +61,25 @@ enum Pasteboard {
         restore(loan.items, to: board)
     }
 
+    /// Minimum character length for transparently upgrading `.type(text)` to atomic `PasteLoan` paste.
+    /// Short ASCII strings (< 120 chars, e.g. 32-char inputs) stay on synthetic key events so they never bump
+    /// `NSPasteboard.changeCount`.
+    static let autoPasteMinLength = 120
+
+    /// Whether `.type(text)` should use atomic `PasteLoan` paste instead of Unicode key bursts:
+    /// triggers ONLY when `text` contains non-ASCII / emoji characters OR `text.count >= 120`, never when
+    /// `navigates` is true (tab/newline navigation keys) and never when `RCU_NO_AUTO_PASTE=1` is set.
+    static func shouldAutoPaste(
+        _ text: String,
+        navigates: Bool = false,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard environment["RCU_NO_AUTO_PASTE"] != "1" else { return false }
+        guard !text.isEmpty, !navigates, !text.contains("\t") else { return false }
+        if text.count >= autoPasteMinLength { return true }
+        return text.unicodeScalars.contains { !$0.isASCII }
+    }
+
     private static func restore(_ saved: [[(NSPasteboard.PasteboardType, Data)]], to board: NSPasteboard) {
         board.clearContents()
         let items: [NSPasteboardItem] = saved.compactMap { entries in
@@ -73,26 +92,30 @@ enum Pasteboard {
     }
 }
 
-/// The focused element of an app with the caret, selection and length of its text, as accessibility reports them.
+/// The focused element of an app with the caret, selection, length, and bounded value (<= 256 chars) of its text,
+/// as accessibility reports them.
 struct PasteFocus: @unchecked Sendable {
     var location: Int?
     var length: Int?
     var characters: Int?
+    var value: String?
     var element: AXUIElement?
 
-    init(location: Int?, length: Int?, characters: Int?, element: AXUIElement? = nil) {
+    init(location: Int?, length: Int?, characters: Int?, value: String? = nil, element: AXUIElement? = nil) {
         self.location = location
         self.length = length
         self.characters = characters
+        self.value = value
         self.element = element
     }
 
-    /// Whether this reading, taken after a paste key, shows `inserted` UTF-16 units pasted into the text read as `before`.
-    /// Only the paste's own effect counts: a caret or selection moved by other input (a click still being handled) does not,
-    /// nor does a reading of another element. The length changes with any insertion except one that replaces a selection
-    /// of the same length, which leaves the caret right after the text.
+    /// Whether this reading, taken after a paste or type key, shows `inserted` UTF-16 units entered into the text read
+    /// as `before`. Only the input's own effect counts: a caret or selection moved by other input (a click still being
+    /// handled) does not, nor does a reading of another element. A changed bounded `AXValue` proves the edit directly
+    /// (covering spinboxes and custom Qt fields that update `AXValue` without `AXSelectedTextRange` or length changes).
     func showsPaste(after before: PasteFocus, inserted: Int) -> Bool {
         if let was = before.element, let now = element, !CFEqual(was, now) { return false }
+        if let wasValue = before.value, let nowValue = value, nowValue != wasValue { return true }
         let caretAfterText = before.location.map { $0 + inserted }.map { $0 == location && length == 0 } ?? false
         if let was = before.characters, let now = characters {
             return now != was || ((before.length ?? 0) > 0 && caretAfterText)

@@ -261,6 +261,7 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
         case .keyUp: return "keyUp"
         case .type: return "type"
         case .selectText: return "selectText"
+        case .scrollToVisible: return "scrollToVisible"
         }
     }
 }
