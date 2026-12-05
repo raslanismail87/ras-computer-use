@@ -235,7 +235,7 @@ public enum ReferenceDecomposer {
 
         if smooth, min(workW, workH) >= 32 {
             let median = CIFilter.median()
-            median.inputImage = workCI
+            median.inputImage = workCI.clampedToExtent()
             if let smoothed = median.outputImage?.cropped(to: workCI.extent) {
                 workCI = smoothed
             }
@@ -256,6 +256,9 @@ public enum ReferenceDecomposer {
             return ([], encodePreviewJPEG(from: cgImage, maxSide: 320))
         }
 
+        // Render working image once so non-dark color masks can tuck 1 px under dark ink pixels.
+        let workCG = ciContext.createCGImage(workCI, from: workCI.extent, format: .RGBA8, colorSpace: sRGB) ?? cgImage
+
         // Palettize working image perceptually on GPU.
         let palettizedCG: CGImage
         if let paletteCI = makePaletteCIImage(palette, colorSpace: sRGB) {
@@ -267,10 +270,10 @@ public enum ReferenceDecomposer {
                let cg = ciContext.createCGImage(outCI, from: workCI.extent, format: .RGBA8, colorSpace: sRGB) {
                 palettizedCG = cg
             } else {
-                palettizedCG = ciContext.createCGImage(workCI, from: workCI.extent, format: .RGBA8, colorSpace: sRGB) ?? cgImage
+                palettizedCG = workCG
             }
         } else {
-            palettizedCG = ciContext.createCGImage(workCI, from: workCI.extent, format: .RGBA8, colorSpace: sRGB) ?? cgImage
+            palettizedCG = workCG
         }
 
         let previewJPEG = encodePreviewJPEG(from: palettizedCG, maxSide: 320)
@@ -278,8 +281,21 @@ public enum ReferenceDecomposer {
         guard let rgba = renderRGBA8TopLeft(palettizedCG, width: workW, height: workH) else {
             return ([], previewJPEG)
         }
+        let workRGBA = renderRGBA8TopLeft(workCG, width: workW, height: workH)
 
         let totalPixels = workW * workH
+        var workLuma = [Float](repeating: 255.0, count: totalPixels)
+        if let workRGBA {
+            for p in 0..<totalPixels {
+                let i = p * 4
+                let a = workRGBA[i + 3]
+                guard a >= 128 else { continue }
+                let luma = 0.299 * Float(workRGBA[i])
+                    + 0.587 * Float(workRGBA[i + 1])
+                    + 0.114 * Float(workRGBA[i + 2])
+                workLuma[p] = a == 255 ? luma : luma * (255.0 / Float(a))
+            }
+        }
         var labels = [Int](repeating: 0, count: totalPixels)
         var counts = [Int](repeating: 0, count: palette.count)
 
@@ -331,12 +347,12 @@ public enum ReferenceDecomposer {
             }
 
             let dtSq = VisionPerception.euclideanDistanceTransform2D(barrier: barrier, width: workW, height: workH)
-            let comps = findColorComponents(
-                barrier: barrier,
+            let comps = filterFringeComponents(
+                barrier: &barrier,
                 dtSq: dtSq,
                 width: workW,
                 height: workH,
-                minPixels: max(4, Int(Double(totalPixels) * minArea * 0.25))
+                minSeedPixels: max(4, Int(Double(totalPixels) * minArea * 0.25))
             )
 
             let seeds = comps.prefix(6).map { comp in
@@ -346,6 +362,19 @@ public enum ReferenceDecomposer {
                 )
             }
             let maxClearance = comps.first?.clearancePx ?? 0.0
+
+            // Tuck non-dark color layers 1 px under bordering dark ink lines before contour tracing
+            // so painted fills do not leave 1 px background slivers against ink without bleeding into light neighbors.
+            let c = palette[colorIdx]
+            let paletteLuma = 0.299 * Double(c.r) + 0.587 * Double(c.g) + 0.114 * Double(c.b)
+            if paletteLuma >= 75.0 {
+                dilateMaskIntoDarkInk(
+                    barrier: &barrier,
+                    workLuma: workLuma,
+                    width: workW,
+                    height: workH
+                )
+            }
 
             let boundaryStrokes = traceMaskBoundaryStrokes(
                 barrier: barrier,
@@ -552,30 +581,37 @@ public enum ReferenceDecomposer {
         )
     }
 
-    private struct ColorComponent {
+    struct ColorComponent: Sendable {
         let area: Int
         let seedX: Int
         let seedY: Int
         let clearancePx: Double
     }
 
-    /// 4-connected component labeling on open pixels (`barrier[p] == 0`), picking the deepest DT seed per component.
-    private static func findColorComponents(
-        barrier: [UInt8],
+    /// 4-connected component analysis on open pixels (`barrier[p] == 0`):
+    /// strips tiny low-clearance anti-aliased ink-fringe speckles (`barrier[p] = 255`) when a layer's
+    /// largest component has `>= 80` pixels, while keeping genuine compact round features (`clearancePx >= 1.85`)
+    /// and standalone minority-color layers. Returns surviving components meeting `minSeedPixels`, sorted by area descending.
+    static func filterFringeComponents(
+        barrier: inout [UInt8],
         dtSq: [Float],
         width w: Int,
         height h: Int,
-        minPixels: Int
+        minSeedPixels: Int
     ) -> [ColorComponent] {
         let n = w * h
-        var visited = [UInt8](repeating: 0, count: n)
+        guard n > 0, barrier.count == n, dtSq.count == n else { return [] }
+
+        var compIds = [Int](repeating: -1, count: n)
         var queue = [Int]()
         queue.reserveCapacity(1024)
-        var components: [ColorComponent] = []
+        var allComponents: [ColorComponent] = []
+        var largestCompPixels = 0
 
         for start in 0..<n {
-            if barrier[start] != 0 || visited[start] != 0 { continue }
-            visited[start] = 1
+            if barrier[start] != 0 || compIds[start] != -1 { continue }
+            let cid = allComponents.count
+            compIds[start] = cid
             queue.removeAll(keepingCapacity: true)
             queue.append(start)
 
@@ -596,35 +632,93 @@ public enum ReferenceDecomposer {
                 let y = p / w
                 if x > 0 {
                     let nb = p - 1
-                    if barrier[nb] == 0 && visited[nb] == 0 { visited[nb] = 1; queue.append(nb) }
+                    if barrier[nb] == 0 && compIds[nb] == -1 { compIds[nb] = cid; queue.append(nb) }
                 }
                 if x + 1 < w {
                     let nb = p + 1
-                    if barrier[nb] == 0 && visited[nb] == 0 { visited[nb] = 1; queue.append(nb) }
+                    if barrier[nb] == 0 && compIds[nb] == -1 { compIds[nb] = cid; queue.append(nb) }
                 }
                 if y > 0 {
                     let nb = p - w
-                    if barrier[nb] == 0 && visited[nb] == 0 { visited[nb] = 1; queue.append(nb) }
+                    if barrier[nb] == 0 && compIds[nb] == -1 { compIds[nb] = cid; queue.append(nb) }
                 }
                 if y + 1 < h {
                     let nb = p + w
-                    if barrier[nb] == 0 && visited[nb] == 0 { visited[nb] = 1; queue.append(nb) }
+                    if barrier[nb] == 0 && compIds[nb] == -1 { compIds[nb] = cid; queue.append(nb) }
                 }
             }
 
-            if queue.count >= minPixels {
-                let clearance = bestDt >= 1e11 ? Double(min(w, h)) * 0.5 : Double(bestDt).squareRoot()
-                components.append(ColorComponent(
-                    area: queue.count,
-                    seedX: bestIdx % w,
-                    seedY: bestIdx / w,
-                    clearancePx: clearance
-                ))
+            let area = queue.count
+            if area > largestCompPixels {
+                largestCompPixels = area
+            }
+            let clearance = bestDt >= 1e11 ? Double(min(w, h)) * 0.5 : Double(bestDt).squareRoot()
+            allComponents.append(ColorComponent(
+                area: area,
+                seedX: bestIdx % w,
+                seedY: bestIdx / w,
+                clearancePx: clearance
+            ))
+        }
+
+        var stripped = [Bool](repeating: false, count: allComponents.count)
+        if largestCompPixels >= 80 {
+            let fringeMaxPixels = max(14, Int(0.00025 * Double(n)))
+            var anyStripped = false
+            for (cid, comp) in allComponents.enumerated() {
+                if comp.area < fringeMaxPixels
+                    && comp.area * 12 < largestCompPixels
+                    && comp.clearancePx < 1.85 {
+                    stripped[cid] = true
+                    anyStripped = true
+                }
+            }
+            if anyStripped {
+                for p in 0..<n {
+                    let cid = compIds[p]
+                    if cid >= 0 && stripped[cid] {
+                        barrier[p] = 255
+                    }
+                }
             }
         }
 
+        var components: [ColorComponent] = []
+        components.reserveCapacity(allComponents.count)
+        for (cid, comp) in allComponents.enumerated() where !stripped[cid] && comp.area >= minSeedPixels {
+            components.append(comp)
+        }
         components.sort { $0.area > $1.area }
         return components
+    }
+
+    /// Dilates a cleaned foreground mask (`barrier == 0`) by 1 px (4-connected) strictly into
+    /// dark-ink pixels (`workLuma < inkLumaThreshold`), preventing bleed across adjacent non-ink colors.
+    static func dilateMaskIntoDarkInk(
+        barrier: inout [UInt8],
+        workLuma: [Float],
+        width w: Int,
+        height h: Int,
+        inkLumaThreshold: Float = 60.0
+    ) {
+        let n = w * h
+        guard n > 0, barrier.count == n, workLuma.count == n else { return }
+        let source = barrier
+        for y in 0..<h {
+            let row = y * w
+            for x in 0..<w {
+                let p = row + x
+                guard source[p] != 0, workLuma[p] < inkLumaThreshold else { continue }
+                let touchesForeground =
+                    (x > 0 && source[p - 1] == 0)
+                    || (x + 1 < w && source[p + 1] == 0)
+                    || (y > 0 && source[p - w] == 0)
+                    || (y + 1 < h && source[p + w] == 0)
+                if touchesForeground {
+                    barrier[p] = 0
+                }
+            }
+        }
     }
 
     /// Traces closed boundary loops around `barrier[p] == 0` regions on the pixel-edge grid.
