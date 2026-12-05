@@ -624,6 +624,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
 
         var blocks: [ContentBlock] = []
         var usedFindPath = false
+        var shownRefs: Set<String> = []
         if let query = a["query"]?.string, !query.isEmpty {
             do {
                 let client = try Models.client()
@@ -642,6 +643,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                     snap, menu: menu, language: TaskEngine.language, visual: visualScene, canvas: canvasScene, under: under,
                     procedures: engine.procedures(for: target), canvasFrame: canvasForRender, topology: topologyResult, atlasHint: atlasHint)
                 blocks.append(.text(seen.text + "\n(no model key configured for `query`: \"\(query)\" — answer directly from the observation above)"))
+                shownRefs = seen.refs
                 engine.noteShown(snap, refs: seen.refs, marks: seen.visualMarks, options: options, canvas: canvasToPersist)
             }
         } else if let needle = a["find"]?.string, !needle.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -651,6 +653,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
             let menu = (try? await desktop.menuIndex(target)) ?? []
             let found = ObservationRenderer.compact().rendered(snap, finding: needle, menu: menu, language: TaskEngine.language)
             blocks.append(.text(found.text))
+            shownRefs = found.refs
             engine.noteShown(snap, refs: found.refs, options: options, canvas: canvasToPersist)
         } else {
             let menu = a["menu"]?.bool == true ? try await desktop.menuIndex(target) : []
@@ -658,6 +661,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                 snap, menu: menu, language: TaskEngine.language, visual: visualScene, canvas: canvasScene, under: under,
                 procedures: engine.procedures(for: target), canvasFrame: canvasForRender, topology: topologyResult, atlasHint: atlasHint)
             blocks.append(.text(seen.text))
+            shownRefs = seen.refs
             // What the caller sees here is what its refs name and what the next `act` reports changes against.
             engine.noteShown(snap, refs: seen.refs, marks: seen.visualMarks, options: options, canvas: canvasToPersist)
         }
@@ -698,8 +702,21 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                     }
                 }
                 if effectiveOverlay != .none {
+                    let unlabeledForOverlay: [UIElement]
+                    if effectiveOverlay == .marks || effectiveOverlay == .gridAndMarks {
+                        let capturedWindowRef = focusedWindow?.ref
+                        unlabeledForOverlay = snap.elements.filter { el in
+                            guard shownRefs.contains(el.ref),
+                                  MacDesktop.isCompactUnlabeledControl(el) else { return false }
+                            if let capturedWindowRef, let wRef = el.windowRef, wRef != capturedWindowRef { return false }
+                            return true
+                        }
+                    } else {
+                        unlabeledForOverlay = []
+                    }
                     cap = desktop.renderOverlay(cap, overlay: effectiveOverlay, marks: visualScene?.marks ?? [],
-                                                normalizedRegion: appliedRegion, canvasFrame: activeCanvas)
+                                                normalizedRegion: appliedRegion, canvasFrame: activeCanvas,
+                                                unlabeledElements: unlabeledForOverlay)
                 }
                 attachedJPEG = try encodeWindowJPEG(cap)
             } catch let DesktopError.permissionMissing(detail) {

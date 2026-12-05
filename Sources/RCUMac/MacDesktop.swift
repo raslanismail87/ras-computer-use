@@ -781,12 +781,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             guard let snap = latestSnapshots[app.pid] ?? fastBaselines[app.pid]?.snapshot else { return [] }
             let targetWRef: String? = windowId.flatMap { wid in snap.windows.first { $0.windowId == wid }?.ref }
                 ?? (snap.windows.first(where: \.isFocused) ?? snap.windows.first)?.ref
-            let passiveContainers: Set<String> = ["AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXWebArea", "AXUnknown"]
-            return snap.elements.compactMap { el in
-                if let targetWRef, el.windowRef != targetWRef { return nil }
-                if passiveContainers.contains(el.role) && el.actions.isEmpty { return nil }
-                return el.frame
-            }
+            return Self.interactiveAXFrames(in: snap, windowRef: targetWRef)
         }
         return try await bounded(ms: 4000, "visual perception") {
             try await VisionPerception.perceive(pid: app.pid, windowId: windowId, normalizedRect: normalizedRect, axFrames: axFrames)
@@ -812,12 +807,19 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     public func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?) -> CapturedImage {
-        VisionPerception.renderOverlay(image, overlay: overlay, marks: marks, normalizedRegion: normalizedRegion, canvasFrame: nil)
+        VisionPerception.renderOverlay(image, overlay: overlay, marks: marks, normalizedRegion: normalizedRegion, canvasFrame: nil, unlabeledElements: [])
     }
 
     public func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark],
                               normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame?) -> CapturedImage {
-        VisionPerception.renderOverlay(image, overlay: overlay, marks: marks, normalizedRegion: normalizedRegion, canvasFrame: canvasFrame)
+        VisionPerception.renderOverlay(image, overlay: overlay, marks: marks, normalizedRegion: normalizedRegion, canvasFrame: canvasFrame, unlabeledElements: [])
+    }
+
+    public func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark],
+                              normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame?,
+                              unlabeledElements: [UIElement]) -> CapturedImage {
+        VisionPerception.renderOverlay(image, overlay: overlay, marks: marks, normalizedRegion: normalizedRegion,
+                                       canvasFrame: canvasFrame, unlabeledElements: unlabeledElements)
     }
 
     public func sampleColor(windowId: UInt32, normalizedRect: ScreenRect) async throws -> ColorProbeResult? {
@@ -986,25 +988,45 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         }
     }
 
+    /// Whether `el` is a compact interactive unlabeled AX control eligible for an amber `[e#]` overlay badge.
+    public static func isCompactUnlabeledControl(_ el: UIElement) -> Bool {
+        guard !el.ref.isEmpty, el.isInteractive, let f = el.frame,
+              f.width >= 6, f.width <= 260, f.height >= 6, f.height <= 68 else { return false }
+        let hasLabel = !(el.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasText = !(el.visibleText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return !hasLabel && !hasText
+    }
+
+    /// AX element frames on `windowRef` that suppress overlapping `m#` marks: only elements carrying a
+    /// non-empty `label`/`visibleText`, or compact interactive unlabeled controls eligible for an `[e#]` badge.
+    /// Oversized unlabeled containers/toolbars are excluded so borderless controls inside them still receive `m#`.
+    static func interactiveAXFrames(in snap: Snapshot, windowRef: String?) -> [ScreenRect] {
+        let passiveContainers: Set<String> = [
+            "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXWebArea", "AXUnknown", "AXToolbar"
+        ]
+        return snap.elements.compactMap { el in
+            if let windowRef, el.windowRef != windowRef { return nil }
+            if passiveContainers.contains(el.role) && !el.isInteractive { return nil }
+            guard let frame = el.frame, frame.width > 0, frame.height > 0 else { return nil }
+            let hasLabel = !(el.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let hasVisibleText = !(el.visibleText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if hasLabel || hasVisibleText {
+                return frame
+            }
+            return isCompactUnlabeledControl(el) ? frame : nil
+        }
+    }
+
     private func interactiveAXFrames(forWindowId windowId: UInt32) -> [ScreenRect] {
         lock.withLock {
-            let passiveContainers: Set<String> = ["AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXWebArea", "AXUnknown"]
             for snap in latestSnapshots.values {
                 guard let win = snap.windows.first(where: { $0.windowId == windowId }) else { continue }
-                return snap.elements.compactMap { el in
-                    if el.windowRef != win.ref { return nil }
-                    if passiveContainers.contains(el.role) && el.actions.isEmpty { return nil }
-                    return el.frame
-                }
+                return Self.interactiveAXFrames(in: snap, windowRef: win.ref)
             }
             for base in fastBaselines.values {
                 let snap = base.snapshot
                 guard let win = snap.windows.first(where: { $0.windowId == windowId }) else { continue }
-                return snap.elements.compactMap { el in
-                    if el.windowRef != win.ref { return nil }
-                    if passiveContainers.contains(el.role) && el.actions.isEmpty { return nil }
-                    return el.frame
-                }
+                return Self.interactiveAXFrames(in: snap, windowRef: win.ref)
             }
             return []
         }

@@ -475,6 +475,8 @@ public protocol DesktopIO: Sendable {
     func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?) -> CapturedImage
     /// Composites an optional coordinate grid, numbered visual marks, and/or calibrated `CanvasFrame` grid onto a captured image.
     func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame?) -> CapturedImage
+    /// Composites an optional coordinate grid, numbered visual marks, unlabeled AX `[e#]` badges, and/or calibrated `CanvasFrame` grid onto a captured image.
+    func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame?, unlabeledElements: [UIElement]) -> CapturedImage
     /// Fast check whether a continuously watched window region has had zero pixel diffs since `sinceHostTime`.
     func isRegionUnchanged(app: AppRef, windowId: UInt32, normalizedRect: ScreenRect, sinceHostTime: UInt64, epoch: UInt64?) async -> Bool
     /// Settles all apps currently held in background-active state (used on shutdown/teardown).
@@ -534,6 +536,14 @@ extension DesktopIO {
 
     public func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame?) -> CapturedImage {
         renderOverlay(image, overlay: overlay, marks: marks, normalizedRegion: normalizedRegion)
+    }
+
+    public func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame?, unlabeledElements: [UIElement]) -> CapturedImage {
+        renderOverlay(image, overlay: overlay, marks: marks, normalizedRegion: normalizedRegion, canvasFrame: canvasFrame)
+    }
+
+    public func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?, unlabeledElements: [UIElement]) -> CapturedImage {
+        renderOverlay(image, overlay: overlay, marks: marks, normalizedRegion: normalizedRegion, canvasFrame: nil, unlabeledElements: unlabeledElements)
     }
 
     public func isRegionUnchanged(app: AppRef, windowId: UInt32, normalizedRect: ScreenRect, sinceHostTime: UInt64, epoch: UInt64?) async -> Bool {

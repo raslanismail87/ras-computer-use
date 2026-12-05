@@ -143,8 +143,8 @@ enum VisionPerception {
 
     /// Runs a concurrent zero-copy `VNImageRequestHandler` batch on a native-scale window (or GPU `sourceRect`
     /// sub-region): Vision Rev 3 OCR (`.fast` for full window, `.accurate` for cropped sub-regions), rectangle
-    /// panel/button detection, and luma-guided polarity contour detection (`dim=384` full window / `512` cropped)
-    /// to eliminate Vision's O(N²) autotrace blowup on light-background UIs while preserving dark-mode coverage.
+    /// panel/button detection, luma-guided polarity contour detection (`dim=384` full window / `512` cropped),
+    /// and a fast (< 2 ms) RGB-chrominance + local color-step detector for flat colored swatches and borderless icons.
     static func perceive(pid: pid_t, windowId: UInt32?, normalizedRect: ScreenRect?,
                          axFrames: [ScreenRect] = [], limit: Int = 60) async throws -> VisualScene {
         let isCropped = normalizedRect != nil
@@ -160,14 +160,35 @@ enum VisionPerception {
         } else {
             epoch = nil
         }
-
-        let captureFrame = native.frame
         let winRect = ScreenRect(
             x: Double(native.windowFrame.minX), y: Double(native.windowFrame.minY),
             width: Double(native.windowFrame.width), height: Double(native.windowFrame.height)
         )
+        return try await perceive(
+            cgImage: native.cgImage,
+            origin: native.origin,
+            scale: native.scale,
+            windowId: native.windowId,
+            windowFrame: winRect,
+            isCropped: isCropped,
+            axFrames: axFrames,
+            limit: limit,
+            capturedHostTime: capturedHostTime,
+            epoch: epoch
+        )
+    }
 
-        let cg = native.cgImage
+    /// Pure perception core operating directly on a `CGImage` (shared by live SCK captures and synthetic unit tests).
+    static func perceive(cgImage cg: CGImage, origin: ScreenPoint, scale: Double,
+                         windowId: UInt32? = nil, windowFrame winRect: ScreenRect,
+                         isCropped: Bool = false, axFrames: [ScreenRect] = [], limit: Int = 60,
+                         capturedHostTime: UInt64 = 0, epoch: UInt64? = nil) async throws -> VisualScene {
+        let safeScale = max(1e-6, scale)
+        let captureFrame = ScreenRect(
+            x: origin.x, y: origin.y,
+            width: Double(cg.width) / safeScale,
+            height: Double(cg.height) / safeScale
+        )
         let accurateOCR = isCropped
         let contourDim = isCropped ? 512 : 384
         let primaryDarkOnLight = estimateMedianLuma(cg) >= 128
@@ -268,8 +289,10 @@ enum VisionPerception {
         }
         candidates.append(contentsOf: contourCandidates)
 
-        // Build lightweight 1× RGBA8 proxy for patch16x16 sampling (and adaptive gradient fallback if sparse).
-        let rgbaImage = patchProxyImage(from: cg, origin: native.origin, scale: native.scale)
+        // Build lightweight 1× RGBA8 proxy for patch16x16 sampling, fast RGB-chrominance swatch/icon detection,
+        // and adaptive luma-gradient fallback when contour candidates are sparse.
+        let rgbaImage = patchProxyImage(from: cg, origin: origin, scale: safeScale)
+        candidates.append(contentsOf: chromaticControlBoxes(rgbaImage, area: captureFrame))
         if candidates.count < 4 {
             candidates.append(contentsOf: adaptiveGradientBlobs(rgbaImage, area: captureFrame, minSide: 8, maxSide: 90))
         }
@@ -304,17 +327,24 @@ enum VisionPerception {
             }
         }
 
-        // Rank compact icon/control boxes ahead of noisy strips, cap at `limit`, then sort in reading order.
+        // Rank compact icon/control boxes ahead of noisy strips, cap at `limit`, then sort in reading order
+        // using a strict weak ordering (quantized 8 pt row buckets) so staggered toolbars never cycle.
         let ranked = uncovered.sorted { a, b in
             let ra = controlRank(a, textBoxes: textBoxes)
             let rb = controlRank(b, textBoxes: textBoxes)
             if ra != rb { return ra < rb }
-            if abs(a.minY - b.minY) > 6 { return a.minY < b.minY }
-            return a.minX < b.minX
+            let rowA = Int((a.minY / 8.0).rounded(.down))
+            let rowB = Int((b.minY / 8.0).rounded(.down))
+            if rowA != rowB { return rowA < rowB }
+            if a.minX != b.minX { return a.minX < b.minX }
+            return a.minY < b.minY
         }
         let chosen = Array(ranked.prefix(limit)).sorted { a, b in
-            if abs(a.minY - b.minY) > 6 { return a.minY < b.minY }
-            return a.minX < b.minX
+            let rowA = Int((a.minY / 8.0).rounded(.down))
+            let rowB = Int((b.minY / 8.0).rounded(.down))
+            if rowA != rowB { return rowA < rowB }
+            if a.minX != b.minX { return a.minX < b.minX }
+            return a.minY < b.minY
         }
 
         // Precompute panel OCR text for enclosing dialog/panel context (`SafetyGate`).
@@ -352,7 +382,7 @@ enum VisionPerception {
 
             marks.append(VisualMark(
                 ref: MarkCounter.shared.next(),
-                windowId: native.windowId,
+                windowId: windowId,
                 windowFrame: winRect,
                 normalizedRect: normRect,
                 patchHash: patch,
@@ -364,7 +394,7 @@ enum VisionPerception {
         }
 
         return VisualScene(
-            windowId: native.windowId,
+            windowId: windowId,
             windowFrame: winRect,
             textBoxes: textBoxes,
             marks: marks,
@@ -397,7 +427,7 @@ enum VisionPerception {
             guard let hit = tb.frame.intersection(r) else { return false }
             return hit.area > 0.35 * min(tb.frame.area, r.area)
         }
-        let compact = r.width <= 48 && r.height <= 48
+        let compact = r.width <= 56 && r.height <= 56
         if hasText { return 0 }
         if compact { return 1 }
         return 2
@@ -417,6 +447,354 @@ enum VisionPerception {
             if best == nil || iou > best!.score { best = (text, iou) }
         }
         return best?.text
+    }
+
+    /// Fast (< 2 ms) RGB-chrominance + local color-step detector for compact 12..56 pt controls on the
+    /// downscaled RGBA proxy. Catches flat colored swatches (including mid-luma swatches on neutral toolbars
+    /// whose grayscale Δluma is near zero) and borderless colored icons without AX nodes.
+    static func chromaticControlBoxes(_ image: CapturedImage, area: ScreenRect,
+                                      minSide: Double = 12, maxSide: Double = 56) -> [ScreenRect] {
+        guard image.width > 4, image.height > 4, image.scale > 0,
+              image.pixels.count >= image.width * image.height * 4,
+              let a = area.intersection(image.frame), !a.isEmpty else { return [] }
+
+        let x0 = max(0, Int(((a.minX - image.origin.x) * image.scale).rounded(.down)))
+        let y0 = max(0, Int(((a.minY - image.origin.y) * image.scale).rounded(.down)))
+        let spanW = min(image.width - x0, Int((a.width * image.scale).rounded(.up)))
+        let spanH = min(image.height - y0, Int((a.height * image.scale).rounded(.up)))
+        guard spanW > 4, spanH > 4 else { return [] }
+
+        // Sample at 1–2 pt/cell (keeping max grid side <= 720) so 12..56 pt controls stay >= 6x6 cells
+        // while full-window scans run in < 2 ms.
+        let maxGrid = 720.0
+        let pxStep = max(1, Int(max(image.scale.rounded(), (Double(max(spanW, spanH)) / maxGrid).rounded(.up))))
+        let gw = spanW / pxStep
+        let gh = spanH / pxStep
+        guard gw > 4, gh > 4 else { return [] }
+        let ptPerCell = Double(pxStep) / image.scale
+        let total = gw * gh
+
+        var rGrid = [UInt8](repeating: 0, count: total)
+        var gGrid = [UInt8](repeating: 0, count: total)
+        var bGrid = [UInt8](repeating: 0, count: total)
+        var cGrid = [UInt8](repeating: 0, count: total)
+
+        let imgW = image.width
+        image.pixels.withUnsafeBufferPointer { px in
+            rGrid.withUnsafeMutableBufferPointer { rBuf in
+                gGrid.withUnsafeMutableBufferPointer { gBuf in
+                    bGrid.withUnsafeMutableBufferPointer { bBuf in
+                        cGrid.withUnsafeMutableBufferPointer { cBuf in
+                            for gy in 0..<gh {
+                                let srcRow = (y0 + gy * pxStep) * imgW
+                                let dstRow = gy * gw
+                                for gx in 0..<gw {
+                                    let si = (srcRow + x0 + gx * pxStep) * 4
+                                    let r = px[si]
+                                    let g = px[si + 1]
+                                    let b = px[si + 2]
+                                    let di = dstRow + gx
+                                    rBuf[di] = r
+                                    gBuf[di] = g
+                                    bBuf[di] = b
+                                    let mx = max(r, max(g, b))
+                                    let mn = min(r, min(g, b))
+                                    cBuf[di] = mx &- mn
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Estimate local background RGB per ~128 pt tile (a max 56x56 pt swatch occupies < 20% of a tile).
+        // Prefer low-chroma neutral toolbar pixels when present (>= 20% of tile); else dominant 4-bit RGB mode.
+        let tileCells = max(32, Int((128.0 / ptPerCell).rounded()))
+        let tilesX = (gw + tileCells - 1) / tileCells
+        let tilesY = (gh + tileCells - 1) / tileCells
+        var tileBgR = [Int](repeating: 128, count: tilesX * tilesY)
+        var tileBgG = [Int](repeating: 128, count: tilesX * tilesY)
+        var tileBgB = [Int](repeating: 128, count: tilesX * tilesY)
+        var tileBgC = [Int](repeating: 0, count: tilesX * tilesY)
+
+        var modeCounts = [Int](repeating: 0, count: 4096)
+        var touchedBuckets: [Int] = []
+        touchedBuckets.reserveCapacity(128)
+
+        for ty in 0..<tilesY {
+            let cy0 = ty * tileCells
+            let cy1 = min(gh, cy0 + tileCells)
+            for tx in 0..<tilesX {
+                let cx0 = tx * tileCells
+                let cx1 = min(gw, cx0 + tileCells)
+                var neuCount = 0
+                var neuR = 0, neuG = 0, neuB = 0
+                var sampled = 0
+                var y = cy0
+                while y < cy1 {
+                    let row = y * gw
+                    var x = cx0
+                    while x < cx1 {
+                        let i = row + x
+                        sampled += 1
+                        let r = Int(rGrid[i]), g = Int(gGrid[i]), b = Int(bGrid[i])
+                        if cGrid[i] < 24 {
+                            neuCount += 1
+                            neuR += r; neuG += g; neuB += b
+                        }
+                        let key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+                        if modeCounts[key] == 0 { touchedBuckets.append(key) }
+                        modeCounts[key] += 1
+                        x += 2
+                    }
+                    y += 2
+                }
+                let ti = ty * tilesX + tx
+                if sampled > 0, neuCount * 5 >= sampled {
+                    let br = neuR / neuCount
+                    let bg = neuG / neuCount
+                    let bb = neuB / neuCount
+                    tileBgR[ti] = br; tileBgG[ti] = bg; tileBgB[ti] = bb
+                    tileBgC[ti] = max(br, max(bg, bb)) - min(br, min(bg, bb))
+                } else if !touchedBuckets.isEmpty {
+                    var bestKey = touchedBuckets[0]
+                    var bestCount = 0
+                    for key in touchedBuckets {
+                        let cnt = modeCounts[key]
+                        if cnt > bestCount { bestCount = cnt; bestKey = key }
+                    }
+                    let br = ((bestKey >> 8) & 0xF) * 17
+                    let bg = ((bestKey >> 4) & 0xF) * 17
+                    let bb = (bestKey & 0xF) * 17
+                    tileBgR[ti] = br; tileBgG[ti] = bg; tileBgB[ti] = bb
+                    tileBgC[ti] = max(br, max(bg, bb)) - min(br, min(bg, bb))
+                }
+                for key in touchedBuckets { modeCounts[key] = 0 }
+                touchedBuckets.removeAll(keepingCapacity: true)
+            }
+        }
+
+        // Chromatic foreground mask: elevated chroma on neutral chrome, or clear RGB color step against
+        // a tinted tile background (so mixed dark-toolbar/white-canvas tiles never hide mid-tone swatches).
+        var mask = [UInt8](repeating: 0, count: total)
+        var activeCount = 0
+        rGrid.withUnsafeBufferPointer { rBuf in
+            gGrid.withUnsafeBufferPointer { gBuf in
+                bGrid.withUnsafeBufferPointer { bBuf in
+                    cGrid.withUnsafeBufferPointer { cBuf in
+                        mask.withUnsafeMutableBufferPointer { mBuf in
+                            for gy in 0..<gh {
+                                let tileRow = (gy / tileCells) * tilesX
+                                let row = gy * gw
+                                for gx in 0..<gw {
+                                    let i = row + gx
+                                    let c = Int(cBuf[i])
+                                    let ti = tileRow + (gx / tileCells)
+                                    let bgC = tileBgC[ti]
+                                    if c < 26 && bgC < 26 { continue }
+                                    let l1 = abs(Int(rBuf[i]) - tileBgR[ti])
+                                           + abs(Int(gBuf[i]) - tileBgG[ti])
+                                           + abs(Int(bBuf[i]) - tileBgB[ti])
+                                    if (bgC < 20 && c >= 32) || (l1 >= 36 && (c >= 26 || (bgC >= 26 && l1 >= 54))) {
+                                        mBuf[i] = 1
+                                        activeCount += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard activeCount >= 8 else { return [] }
+
+        let ringOffset = max(2, Int((2.0 / ptPerCell).rounded()))
+        var out: [ScreenRect] = []
+        var stack: [Int] = []
+        stack.reserveCapacity(1024)
+
+        // Pass 1: Color-coherent flat swatches (4-connected within RGB L1 <= 30 of component seed).
+        // Cleanly separates adjacent/touching different-colored swatches (e.g. FG/BG wells or palette strips).
+        var visited1 = [UInt8](repeating: 0, count: total)
+        for start in 0..<total where mask[start] == 1 && visited1[start] == 0 {
+            visited1[start] = 1
+            stack.removeAll(keepingCapacity: true)
+            stack.append(start)
+            let sr = Int(rGrid[start]), sg = Int(gGrid[start]), sb = Int(bGrid[start])
+            var minX = start % gw, maxX = minX, minY = start / gw, maxY = minY
+            var count = 0
+            var sumR = 0, sumG = 0, sumB = 0
+            while let p = stack.popLast() {
+                let px = p % gw, py = p / gw
+                count += 1
+                sumR += Int(rGrid[p]); sumG += Int(gGrid[p]); sumB += Int(bGrid[p])
+                if px < minX { minX = px }; if px > maxX { maxX = px }
+                if py < minY { minY = py }; if py > maxY { maxY = py }
+                if px > 0 {
+                    let q = p - 1
+                    if mask[q] == 1 && visited1[q] == 0 &&
+                        (abs(Int(rGrid[q]) - sr) + abs(Int(gGrid[q]) - sg) + abs(Int(bGrid[q]) - sb) <= 30) {
+                        visited1[q] = 1; stack.append(q)
+                    }
+                }
+                if px + 1 < gw {
+                    let q = p + 1
+                    if mask[q] == 1 && visited1[q] == 0 &&
+                        (abs(Int(rGrid[q]) - sr) + abs(Int(gGrid[q]) - sg) + abs(Int(bGrid[q]) - sb) <= 30) {
+                        visited1[q] = 1; stack.append(q)
+                    }
+                }
+                if py > 0 {
+                    let q = p - gw
+                    if mask[q] == 1 && visited1[q] == 0 &&
+                        (abs(Int(rGrid[q]) - sr) + abs(Int(gGrid[q]) - sg) + abs(Int(bGrid[q]) - sb) <= 30) {
+                        visited1[q] = 1; stack.append(q)
+                    }
+                }
+                if py + 1 < gh {
+                    let q = p + gw
+                    if mask[q] == 1 && visited1[q] == 0 &&
+                        (abs(Int(rGrid[q]) - sr) + abs(Int(gGrid[q]) - sg) + abs(Int(bGrid[q]) - sb) <= 30) {
+                        visited1[q] = 1; stack.append(q)
+                    }
+                }
+            }
+
+            let bwCells = maxX - minX + 1
+            let bhCells = maxY - minY + 1
+            let rw = Double(bwCells) * ptPerCell
+            let rh = Double(bhCells) * ptPerCell
+            guard rw >= minSide - 0.5 && rh >= minSide - 0.5 && rw <= maxSide + 1.0 && rh <= maxSide + 1.0 else { continue }
+            let aspect = max(rw, rh) / max(1.0, min(rw, rh))
+            guard aspect <= 4.0 else { continue }
+            let fill = Double(count) / Double(max(1, bwCells * bhCells))
+            guard fill >= 0.40 else { continue }
+
+            // Require a sharp RGB color step around the outer perimeter to reject slices of smooth gradients.
+            let meanR = sumR / count, meanG = sumG / count, meanB = sumB / count
+            var ringTotal = 0, ringStep = 0
+            let topRow = minY >= ringOffset ? (minY - ringOffset) : -1
+            let botRow = maxY + ringOffset < gh ? (maxY + ringOffset) : -1
+            let leftCol = minX >= ringOffset ? (minX - ringOffset) : -1
+            let rightCol = maxX + ringOffset < gw ? (maxX + ringOffset) : -1
+
+            if topRow >= 0 {
+                let base = topRow * gw
+                for x in minX...maxX {
+                    let i = base + x
+                    ringTotal += 1
+                    if abs(Int(rGrid[i]) - meanR) + abs(Int(gGrid[i]) - meanG) + abs(Int(bGrid[i]) - meanB) >= 38 {
+                        ringStep += 1
+                    }
+                }
+            }
+            if botRow >= 0 {
+                let base = botRow * gw
+                for x in minX...maxX {
+                    let i = base + x
+                    ringTotal += 1
+                    if abs(Int(rGrid[i]) - meanR) + abs(Int(gGrid[i]) - meanG) + abs(Int(bGrid[i]) - meanB) >= 38 {
+                        ringStep += 1
+                    }
+                }
+            }
+            if leftCol >= 0 {
+                for y in minY...maxY {
+                    let i = y * gw + leftCol
+                    ringTotal += 1
+                    if abs(Int(rGrid[i]) - meanR) + abs(Int(gGrid[i]) - meanG) + abs(Int(bGrid[i]) - meanB) >= 38 {
+                        ringStep += 1
+                    }
+                }
+            }
+            if rightCol >= 0 {
+                for y in minY...maxY {
+                    let i = y * gw + rightCol
+                    ringTotal += 1
+                    if abs(Int(rGrid[i]) - meanR) + abs(Int(gGrid[i]) - meanG) + abs(Int(bGrid[i]) - meanB) >= 38 {
+                        ringStep += 1
+                    }
+                }
+            }
+            guard ringTotal > 0 && Double(ringStep) / Double(ringTotal) >= 0.55 else { continue }
+
+            out.append(ScreenRect(
+                x: image.origin.x + Double(x0 + minX * pxStep) / image.scale,
+                y: image.origin.y + Double(y0 + minY * pxStep) / image.scale,
+                width: rw,
+                height: rh
+            ))
+        }
+
+        // Pass 2: Multi-color borderless compact icons (8-connected chromatic foreground isolated on background).
+        var visited2 = [UInt8](repeating: 0, count: total)
+        for start in 0..<total where mask[start] == 1 && visited2[start] == 0 {
+            visited2[start] = 1
+            stack.removeAll(keepingCapacity: true)
+            stack.append(start)
+            var minX = start % gw, maxX = minX, minY = start / gw, maxY = minY
+            var count = 0
+            while let p = stack.popLast() {
+                let px = p % gw, py = p / gw
+                count += 1
+                if px < minX { minX = px }; if px > maxX { maxX = px }
+                if py < minY { minY = py }; if py > maxY { maxY = py }
+                let ny0 = max(0, py - 1), ny1 = min(gh - 1, py + 1)
+                let nx0 = max(0, px - 1), nx1 = min(gw - 1, px + 1)
+                for ny in ny0...ny1 {
+                    let row = ny * gw
+                    for nx in nx0...nx1 {
+                        let q = row + nx
+                        if mask[q] == 1 && visited2[q] == 0 {
+                            visited2[q] = 1
+                            stack.append(q)
+                        }
+                    }
+                }
+            }
+
+            let bwCells = maxX - minX + 1
+            let bhCells = maxY - minY + 1
+            let rw = Double(bwCells) * ptPerCell
+            let rh = Double(bhCells) * ptPerCell
+            guard rw >= minSide - 0.5 && rh >= minSide - 0.5 && rw <= maxSide + 1.0 && rh <= maxSide + 1.0 else { continue }
+            let aspect = max(rw, rh) / max(1.0, min(rw, rh))
+            guard aspect <= 4.0 else { continue }
+            let fill = Double(count) / Double(max(1, bwCells * bhCells))
+            guard fill >= 0.18 else { continue }
+
+            // Require an isolated background perimeter so noisy canvas artwork does not spam control marks.
+            var ringTotal = 0, ringBg = 0
+            let topRow = minY >= ringOffset ? (minY - ringOffset) : -1
+            let botRow = maxY + ringOffset < gh ? (maxY + ringOffset) : -1
+            let leftCol = minX >= ringOffset ? (minX - ringOffset) : -1
+            let rightCol = maxX + ringOffset < gw ? (maxX + ringOffset) : -1
+            if topRow >= 0 {
+                let base = topRow * gw
+                for x in minX...maxX { ringTotal += 1; if mask[base + x] == 0 { ringBg += 1 } }
+            }
+            if botRow >= 0 {
+                let base = botRow * gw
+                for x in minX...maxX { ringTotal += 1; if mask[base + x] == 0 { ringBg += 1 } }
+            }
+            if leftCol >= 0 {
+                for y in minY...maxY { ringTotal += 1; if mask[y * gw + leftCol] == 0 { ringBg += 1 } }
+            }
+            if rightCol >= 0 {
+                for y in minY...maxY { ringTotal += 1; if mask[y * gw + rightCol] == 0 { ringBg += 1 } }
+            }
+            guard ringTotal > 0 && Double(ringBg) / Double(ringTotal) >= 0.60 else { continue }
+
+            out.append(ScreenRect(
+                x: image.origin.x + Double(x0 + minX * pxStep) / image.scale,
+                y: image.origin.y + Double(y0 + minY * pxStep) / image.scale,
+                width: rw,
+                height: rh
+            ))
+        }
+
+        return out
     }
 
     /// Tile-adaptive local gradient fallback for low-contrast dark-mode UIs when Vision contours are sparse.
@@ -511,12 +889,13 @@ enum VisionPerception {
         }
     }
 
-    /// Composites optional parent-window fractional coordinate grid (10% major / 5% minor ticks), numbered
-    /// `m1..mK` boxes, and/or a magenta `CanvasFrame`-calibrated sheet border + `0..1000 × 0..H` ruler grid
-    /// directly in CoreGraphics without any remote API calls.
+    /// Composites optional parent-window fractional coordinate grid (10% major / 5% minor ticks), hybrid
+    /// Set-of-Marks (`[m#]` red visual marks + `[e#]` amber unlabeled AX controls with anti-overlap badge nudging),
+    /// and/or a magenta `CanvasFrame`-calibrated sheet border + `0..1000 × 0..H` ruler grid directly in CoreGraphics.
     static func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark],
-                              normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame? = nil) -> CapturedImage {
-        guard overlay != .none, image.width > 0, image.height > 0,
+                              normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame? = nil,
+                              unlabeledElements: [UIElement] = []) -> CapturedImage {
+        guard overlay != .none, image.width > 0, image.height > 0, image.scale > 0,
               let baseCG = Capture.cgImage(image, opaque: true) else { return image }
 
         let w = image.width, h = image.height
@@ -698,11 +1077,57 @@ enum VisionPerception {
                 }
             }
 
-            if drawMarks && !marks.isEmpty {
-                let markFont = CTFontCreateWithName("Helvetica-Bold" as CFString, max(11, 8.5 * s), nil)
-                let boxColor = CGColor(red: 1.0, green: 0.18, blue: 0.22, alpha: 0.95)
+            if drawMarks && (!marks.isEmpty || !unlabeledElements.isEmpty) {
+                struct OverlayBadgeItem {
+                    var text: String
+                    var boxCG: CGRect
+                    var anchorCG: CGRect
+                    var outlineColor: CGColor
+                    var badgeBg: CGColor
+                    var badgeFg: CGColor
+                    var badgeBorder: CGColor?
+                    var sortY: Double
+                    var sortX: Double
+                }
+
+                let badgeScale = min(2.5, s)
+                let markFont = CTFontCreateWithName("Helvetica-Bold" as CFString, max(11, 8.5 * badgeScale), nil)
+                let redColor = CGColor(red: 1.0, green: 0.18, blue: 0.22, alpha: 0.95)
                 let white = CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+                let amberOutline = CGColor(red: 0.98, green: 0.70, blue: 0.06, alpha: 0.96)
+                let amberBg = CGColor(red: 0.99, green: 0.75, blue: 0.08, alpha: 0.96)
+                let amberFg = CGColor(red: 0.08, green: 0.05, blue: 0.01, alpha: 1.0)
+                let amberBorder = CGColor(red: 0.36, green: 0.22, blue: 0.0, alpha: 0.92)
+
                 let imgFrame = image.frame
+                let bounds = CGSize(width: w, height: h)
+                let boundsRect = CGRect(origin: .zero, size: bounds)
+                var items: [OverlayBadgeItem] = []
+                items.reserveCapacity(marks.count + unlabeledElements.count)
+
+                for el in unlabeledElements {
+                    guard !el.ref.isEmpty, let screenR = el.frame, screenR.width > 0, screenR.height > 0 else { continue }
+                    guard let hit = screenR.intersection(imgFrame), hit.width > 0, hit.height > 0 else { continue }
+                    let rx = (screenR.minX - image.origin.x) * image.scale
+                    let ryCG = Double(h) - (screenR.maxY - image.origin.y) * image.scale
+                    let rw = screenR.width * image.scale
+                    let rh = screenR.height * image.scale
+                    let cgRect = CGRect(x: rx, y: ryCG, width: rw, height: rh)
+                    let visibleCG = cgRect.intersection(boundsRect)
+                    guard !visibleCG.isNull, visibleCG.width >= 1, visibleCG.height >= 1 else { continue }
+                    items.append(OverlayBadgeItem(
+                        text: el.ref,
+                        boxCG: cgRect,
+                        anchorCG: visibleCG,
+                        outlineColor: amberOutline,
+                        badgeBg: amberBg,
+                        badgeFg: amberFg,
+                        badgeBorder: amberBorder,
+                        sortY: hit.minY,
+                        sortX: hit.minX
+                    ))
+                }
+
                 for m in marks {
                     let screenR = ScreenRect(
                         x: m.windowFrame.x + m.normalizedRect.x * m.windowFrame.width,
@@ -710,17 +1135,53 @@ enum VisionPerception {
                         width: m.normalizedRect.width * m.windowFrame.width,
                         height: m.normalizedRect.height * m.windowFrame.height
                     )
-                    guard screenR.intersection(imgFrame) != nil else { continue }
+                    guard let hit = screenR.intersection(imgFrame), hit.width > 0, hit.height > 0 else { continue }
                     let rx = (screenR.minX - image.origin.x) * image.scale
                     let ryCG = Double(h) - (screenR.maxY - image.origin.y) * image.scale
                     let rw = screenR.width * image.scale
                     let rh = screenR.height * image.scale
                     let cgRect = CGRect(x: rx, y: ryCG, width: rw, height: rh)
-                    ctx.setStrokeColor(boxColor)
-                    ctx.setLineWidth(max(1.5, 0.9 * s))
-                    ctx.stroke(cgRect)
-                    drawBadge(m.ref, at: CGPoint(x: cgRect.minX, y: cgRect.maxY), font: markFont,
-                              bg: boxColor, fg: white, in: ctx, bounds: CGSize(width: w, height: h))
+                    let visibleCG = cgRect.intersection(boundsRect)
+                    guard !visibleCG.isNull, visibleCG.width >= 1, visibleCG.height >= 1 else { continue }
+                    items.append(OverlayBadgeItem(
+                        text: m.ref,
+                        boxCG: cgRect,
+                        anchorCG: visibleCG,
+                        outlineColor: redColor,
+                        badgeBg: redColor,
+                        badgeFg: white,
+                        badgeBorder: nil,
+                        sortY: hit.minY,
+                        sortX: hit.minX
+                    ))
+                }
+
+                items.sort { a, b in
+                    let ra = Int((a.sortY / 8.0).rounded(.down))
+                    let rb = Int((b.sortY / 8.0).rounded(.down))
+                    if ra != rb { return ra < rb }
+                    if a.sortX != b.sortX { return a.sortX < b.sortX }
+                    if a.sortY != b.sortY { return a.sortY < b.sortY }
+                    return a.text < b.text
+                }
+
+                // Draw all box outlines first so pill badges placed on top remain unobstructed.
+                let lineW = max(1.5, 0.9 * badgeScale)
+                for item in items {
+                    ctx.setStrokeColor(item.outlineColor)
+                    ctx.setLineWidth(lineW)
+                    ctx.stroke(item.boxCG)
+                }
+
+                var placedBadges: [CGRect] = []
+                placedBadges.reserveCapacity(items.count)
+                for item in items {
+                    let rect = drawPillBadge(
+                        item.text, anchor: item.anchorCG, font: markFont,
+                        bg: item.badgeBg, fg: item.badgeFg, border: item.badgeBorder,
+                        leaderColor: item.outlineColor, in: ctx, bounds: bounds, placed: placedBadges
+                    )
+                    placedBadges.append(rect)
                 }
             }
 
@@ -730,6 +1191,112 @@ enum VisionPerception {
         }
         guard drew else { return image }
         return CapturedImage(width: w, height: h, pixels: out, origin: image.origin, scale: image.scale)
+    }
+
+    /// Selects a clamped, non-overlapping (or minimum-overlap) badge rect around `anchor` within `bounds`.
+    static func placeBadgeRect(size: CGSize, anchor: CGRect, bounds: CGSize, placed: [CGRect]) -> CGRect {
+        let bw = min(size.width, bounds.width)
+        let bh = min(size.height, bounds.height)
+        let maxX = max(0, bounds.width - bw)
+        let maxY = max(0, bounds.height - bh)
+        func clamped(_ x: CGFloat, _ y: CGFloat) -> CGRect {
+            CGRect(x: max(0, min(maxX, x)), y: max(0, min(maxY, y)), width: bw, height: bh)
+        }
+
+        let gap: CGFloat = 1.5
+        let stepY = bh + 2.0
+        let stepX = max(8.0, bw * 0.55)
+
+        let candidates: [CGPoint] = [
+            CGPoint(x: anchor.minX, y: anchor.maxY + gap),
+            CGPoint(x: anchor.minX, y: anchor.minY - bh - gap),
+            CGPoint(x: anchor.maxX - bw, y: anchor.maxY + gap),
+            CGPoint(x: anchor.maxX - bw, y: anchor.minY - bh - gap),
+            CGPoint(x: anchor.midX - bw * 0.5, y: anchor.maxY + gap),
+            CGPoint(x: anchor.midX - bw * 0.5, y: anchor.minY - bh - gap),
+            CGPoint(x: anchor.minX, y: anchor.maxY + gap + stepY),
+            CGPoint(x: anchor.minX, y: anchor.minY - bh - gap - stepY),
+            CGPoint(x: anchor.maxX + gap, y: anchor.midY - bh * 0.5),
+            CGPoint(x: anchor.minX - bw - gap, y: anchor.midY - bh * 0.5),
+            CGPoint(x: anchor.minX + stepX, y: anchor.maxY + gap + stepY),
+            CGPoint(x: anchor.minX - stepX, y: anchor.maxY + gap + stepY),
+            CGPoint(x: anchor.minX + stepX, y: anchor.minY - bh - gap - stepY),
+            CGPoint(x: anchor.minX - stepX, y: anchor.minY - bh - gap - stepY),
+            CGPoint(x: anchor.minX, y: anchor.maxY + gap + stepY * 2),
+            CGPoint(x: anchor.minX, y: anchor.minY - bh - gap - stepY * 2),
+            CGPoint(x: anchor.minX, y: anchor.maxY - bh),
+            CGPoint(x: anchor.minX, y: anchor.minY),
+        ]
+
+        var bestRect = clamped(anchor.minX, anchor.maxY + gap)
+        var bestOverlap = CGFloat.greatestFiniteMagnitude
+        for pt in candidates {
+            let rect = clamped(pt.x, pt.y)
+            let padded = rect.insetBy(dx: -1.0, dy: -1.0)
+            var overlap: CGFloat = 0
+            for other in placed {
+                let inter = padded.intersection(other)
+                if !inter.isNull && !inter.isEmpty {
+                    overlap += inter.width * inter.height
+                }
+            }
+            if overlap == 0 {
+                return rect
+            }
+            if overlap < bestOverlap {
+                bestOverlap = overlap
+                bestRect = rect
+            }
+        }
+        return bestRect
+    }
+
+    private static func drawPillBadge(_ text: String, anchor: CGRect, font: CTFont,
+                                      bg: CGColor, fg: CGColor, border: CGColor?, leaderColor: CGColor,
+                                      in ctx: CGContext, bounds: CGSize, placed: [CGRect]) -> CGRect {
+        let attr = NSAttributedString(
+            string: text,
+            attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): fg,
+            ]
+        )
+        let line = CTLineCreateWithAttributedString(attr as CFAttributedString)
+        let tb = CTLineGetBoundsWithOptions(line, [])
+        let padX: CGFloat = 3.5
+        let padY: CGFloat = 1.5
+        let size = CGSize(width: tb.width + padX * 2, height: tb.height + padY * 2)
+        let tag = placeBadgeRect(size: size, anchor: anchor, bounds: bounds, placed: placed)
+
+        // Draw a crisp 1 px leader line if collision avoidance nudged the pill away from its box.
+        let vGap = max(0, max(tag.minY - anchor.maxY, anchor.minY - tag.maxY))
+        let hGap = max(0, max(tag.minX - anchor.maxX, anchor.minX - tag.maxX))
+        if vGap > 4.0 || hGap > 4.0 {
+            let startX = max(tag.minX, min(tag.maxX, anchor.midX))
+            let startY = max(tag.minY, min(tag.maxY, anchor.midY))
+            let endX = max(anchor.minX, min(anchor.maxX, startX))
+            let endY = max(anchor.minY, min(anchor.maxY, startY))
+            ctx.setStrokeColor(leaderColor)
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: startX, y: startY))
+            ctx.addLine(to: CGPoint(x: endX, y: endY))
+            ctx.strokePath()
+        }
+
+        let radius = min(3.5, min(tag.width, tag.height) * 0.35)
+        let pill = CGPath(roundedRect: tag, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        ctx.addPath(pill)
+        ctx.setFillColor(bg)
+        ctx.fillPath()
+        if let border {
+            ctx.addPath(pill)
+            ctx.setStrokeColor(border)
+            ctx.setLineWidth(0.9)
+            ctx.strokePath()
+        }
+        ctx.textPosition = CGPoint(x: tag.minX + padX - tb.minX, y: tag.minY + padY - tb.minY)
+        CTLineDraw(line, ctx)
+        return tag
     }
 
     private static func drawBadge(_ text: String, at origin: CGPoint, font: CTFont,
@@ -745,10 +1312,10 @@ enum VisionPerception {
         let tb = CTLineGetBoundsWithOptions(line, [])
         let padX: CGFloat = 3.0
         let padY: CGFloat = 1.5
-        let bw = tb.width + padX * 2
-        let bh = tb.height + padY * 2
-        let clampedX = max(0, min(bounds.width - bw, origin.x))
-        let clampedY = max(0, min(bounds.height - bh, origin.y))
+        let bw = min(tb.width + padX * 2, bounds.width)
+        let bh = min(tb.height + padY * 2, bounds.height)
+        let clampedX = max(0, min(max(0, bounds.width - bw), origin.x))
+        let clampedY = max(0, min(max(0, bounds.height - bh), origin.y))
         let tag = CGRect(x: clampedX, y: clampedY, width: bw, height: bh)
         ctx.setFillColor(bg)
         ctx.fill(tag)
