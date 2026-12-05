@@ -427,6 +427,7 @@ final class EventPoster: @unchecked Sendable {
             let arriveFrames = fb.frameSequence()
             var reactedAtTick: Int?
             let settleAfterReactTicks = max(2, Int((100.0 / tickMs).rounded(.up)))
+            let tickUs = max(1_000, Int(pacing))
             let minHoverTicks: Int
             let maxHoverTicks: Int
             if fb.isBackground {
@@ -436,8 +437,25 @@ final class EventPoster: @unchecked Sendable {
                 minHoverTicks = min(hoverTicks, max(4, Int((120.0 / tickMs).rounded(.up))))
                 maxHoverTicks = min(hoverTicks, max(minHoverTicks, Int((500.0 / tickMs).rounded(.up))))
             } else {
+                // In-app foreground drags (Qt/Electron/WebKit/AppKit list/layer/node reorders) need a 1 px arrival
+                // micro-move and ~160 ms hover ceiling so drop indicators open cleanly before mouseUp.
+                var dx = endPt.x - last.x, dy = endPt.y - last.y
+                var len = hypot(dx, dy)
+                if len < 1e-6 {
+                    dx = endPt.x - first.x
+                    dy = endPt.y - first.y
+                    len = hypot(dx, dy)
+                }
+                let ux = len >= 1e-6 ? dx / len : 1.0
+                let uy = len >= 1e-6 ? dy / len : 0.0
+                let approachPt = ScreenPoint(x: endPt.x - ux, y: endPt.y - uy)
+                paceTick()
+                try checkUser()
+                try mouse(t.drag, approachPt, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+                previous = last
+                last = approachPt
                 minHoverTicks = min(hoverTicks, max(2, Int((35.0 / tickMs).rounded(.up))))
-                maxHoverTicks = minHoverTicks
+                maxHoverTicks = max(minHoverTicks, Int((0.16 / Double(tickUs) * 1_000_000).rounded()))
             }
             for step in 1...maxHoverTicks {
                 paceTick()
@@ -746,24 +764,55 @@ final class EventPoster: @unchecked Sendable {
         Int32(max(-maxWheelPixels, min(maxWheelPixels, pixels.rounded())))
     }
 
+    /// Splits clamped pixel scroll deltas `(totalX, totalY)` into bounded integer-summing ticks whose sum equals
+    /// `(totalX, totalY)` exactly. Small scrolls (`max(|totalX|, |totalY|) <= 60`) stay one event; larger scrolls
+    /// split into `2...6` smooth ticks.
+    static func scrollTicks(totalX: Int32, totalY: Int32) -> [(dx: Int32, dy: Int32)] {
+        let maxAbs = max(abs(Int(totalX)), abs(Int(totalY)))
+        guard maxAbs > 60 else { return [(totalX, totalY)] }
+        let count = min(6, max(2, (maxAbs + 119) / 120))
+        let baseX = Int(totalX) / count, remX = Int(totalX) % count
+        let baseY = Int(totalY) / count, remY = Int(totalY) % count
+        let signX = remX >= 0 ? 1 : -1, absRemX = abs(remX)
+        let signY = remY >= 0 ? 1 : -1, absRemY = abs(remY)
+        return (0..<count).map { i in
+            (dx: Int32(baseX + (i < absRemX ? signX : 0)),
+             dy: Int32(baseY + (i < absRemY ? signY : 0)))
+        }
+    }
+
     /// A wheel turn with modifiers held is another gesture in many apps (zoom with Command, sideways with Shift).
     /// Addressed to `windowId` when targeting a background process so scroll events reach covered/multi-window apps.
     func scroll(_ p: ScreenPoint, dx: Double, dy: Double, modifiers: Set<Modifier> = [], target: Target, windowId: CGWindowID? = nil) throws {
         guard dx.isFinite, dy.isFinite else { throw DesktopError.failed("the scroll distance is not a finite number") }
+        let totalY = Self.wheelDelta(-dy)
+        let totalX = Self.wheelDelta(-dx)
+        let isSyntheticTarget: Bool = {
+            switch target {
+            case .process(let pid), .window(let pid, _): return pid <= 0
+            case .hid: return false
+            }
+        }()
         awaitFreeModifiers(target, upToMicros: 600_000)
         let flags = try modifierEvents(modifiers, down: true, target: target)
         try mouse(.mouseMoved, p, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
-        try checkpoint()
-        let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: Self.wheelDelta(-dy), wheel2: Self.wheelDelta(-dx), wheel3: 0)
-        e?.location = CGPoint(x: p.x, y: p.y)
-        e?.flags = flags.union(KeyMap.flags(heldModifiers))
-        if let e, let windowId {
-            e.setIntegerValueField(CGEventField(rawValue: 91)!, value: Int64(windowId))
-            e.setIntegerValueField(CGEventField(rawValue: 92)!, value: Int64(windowId))
-        }
-        if let e {
+        if !isSyntheticTarget { usleep(2_000) }
+        let ticks = isSyntheticTarget ? [(dx: totalX, dy: totalY)] : Self.scrollTicks(totalX: totalX, totalY: totalY)
+        let combinedFlags = flags.union(KeyMap.flags(heldModifiers))
+        let dest = Self.destination(target, windowId)
+        for (idx, tick) in ticks.enumerated() {
+            if idx > 0 { usleep(4_000) }
+            try checkpoint()
+            guard let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: tick.dy, wheel2: tick.dx, wheel3: 0) else { continue }
+            e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            e.location = CGPoint(x: p.x, y: p.y)
+            e.flags = combinedFlags
+            if let windowId {
+                e.setIntegerValueField(CGEventField(rawValue: 91)!, value: Int64(windowId))
+                e.setIntegerValueField(CGEventField(rawValue: 92)!, value: Int64(windowId))
+            }
             Self.stamp(e)
-            sink(e, Self.destination(target, windowId))
+            sink(e, dest)
         }
         _ = try modifierEvents(modifiers, down: false, target: target)
     }

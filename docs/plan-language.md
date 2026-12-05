@@ -67,7 +67,8 @@ names, colours) are checked when the run completes, so a partial program does no
 |---|---|---|
 | `press` | `T` | Accessibility press, with a click as fallback. A checkable button of a Qt app (a toolbox tool, a check box) is clicked instead: Qt's accessibility press only toggles it. |
 | `click`, `dclick`, `rclick` | `T [with <mods>]` | Mouse click, double-click, right-click. In the background a click on a button may go as its accessibility press (never on a Qt checkable button); with `foreground` it is a real click. |
-| `focus`, `hover` | `T` | |
+| `focus` | `T` | Gives `T` keyboard focus. |
+| `hover` | `T [<ms>]` | Moves the real cursor onto `T` and dwells for `<ms>` ms (default 300 ms, 0–10000 ms; e.g. `hover e5 600` for tooltips or flyouts). |
 | `type` | `[T] "text"` | Without a target, the keys go to the focused element. `\t` and `\n` inside the text are the real Tab and Return keys (next cell / commit and next row), so one `type` step can fill several cells. |
 | `paste` | `[T] "text"` | One paste for any amount of text; tab-separated columns and line-separated rows fill a table from the selected cell. The pasteboard is put back afterwards. |
 | `set` | `T "value"` | Writes the accessibility value. On a colour well, `set` works the Colors panel to the exact colour. |
@@ -77,7 +78,7 @@ names, colours) are checked when the run completes, so a partial program does no
 | `menu` | `"A › B › C" [\| "A › D"]` | Menu path, with labels as shown in the app's language; `\|` outside quotes gives fallback menu paths tried in order when a path is absent. In a path without `›`, ` > ` (with spaces) divides the items; any other `>` belongs to an item's title. A path that names no command fails with the commands that share words with it, or with what the named menu holds. |
 | `drag` | `T T [with <mods>]` | From one target to another (for example, move a file into a folder). |
 | `draw` | `T "<data>" [key=value …] [with <mods>]` | Strokes inside target `T` (an element, or a window ref such as `w1`). One input batch, however many strokes. See [Drawing](#drawing). |
-| `scroll` | `T <dy> [<dx>] [with <mods>]` | `<dx>` is an optional horizontal amount. |
+| `scroll` | `T <dy> [<dx>] [with <mods>]` | Continuous pixel scroll (`<dx>` is an optional horizontal amount; `with cmd` zooms around the cursor). |
 | `scroll_to` | `T [in C] [within D]` | Reveals an off-screen target via accessibility `AXScrollToVisible` or bounded scrolling inside `C` (defaulting to the enclosing scroll area), with sticky-header occlusion protection. Pointer actions on an `out of view` element inside a scroll area also scroll it into view automatically. |
 | `app` | `"Name"` | Switches the active target app inside one program (accepts app name, bundle id, or pid). Settles the previous app first, refuses denied apps, and rejects held keys across an app switch. |
 | `read` | `T -> {var}` | Reads the target's live value/label into a tainted variable `{var}`. Refuses secure fields. `{var}` is substituted single-pass without re-expansion only into `type`, `paste`, `set` text and `value`/`contains` expectations — never into `key`, `menu`, `launch`, `app`, `call`, `{=…}` expressions, or file paths, and rejects `/` or `..` in save panels. |

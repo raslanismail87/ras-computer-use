@@ -305,7 +305,7 @@ public enum ToolCatalog {
     DECL:=`template:` t | `param` k `=` v | `on` COND `:` SUB(`;` SUB)* | `done:` COND
     LOOP:=`repeat` N|a..b [`step` s] [`as` {i}] (`:` S;S|end) | `foreach` {k,..} `in` {rows}|[...] (`:` S;S|end) | [`export`] `def` f(a,..) ... `end` · `use` f(v,..)
     Acts (T=target; `|` <=4 fallbacks):
-    press|click|dclick|rclick|hover|focus T (`with cmd+shift+option+ctrl+fn`)
+    press|click|dclick|rclick|hover|focus T (`hover T [ms]`; `with cmd+shift+option+ctrl+fn`)
     type|paste|set|select [T] "text" (\\t=Tab, \\n=Return; paste restores pasteboard)
     key|keydown|keyup <combo> · menu "A › B" [| "C › D"] · drag T T · scroll [T] dy [dx] · scroll_to T [in C] [within DUR]
     wait <ms> · launch "App" · app "App" · activate · read T -> {var} · read color T -> {v} · call "skill" · escalate "reason"

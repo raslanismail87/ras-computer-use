@@ -617,8 +617,13 @@ public enum PlanDSL {
         var tokens = try tokenizer.tokens()
         var step = Step(id: id, action: action, expect: expect, timeoutMs: timeout)
         switch action {
-        case .press, .focus, .hover:
+        case .press, .focus:
             step.target = try target(&tokens, required: true)
+        case .hover:
+            step.target = try target(&tokens, required: true)
+            if let ms = try milliseconds(&tokens, of: "hover", maxMs: maxHoverMs) {
+                step.amount = ms
+            }
         case .click, .dclick, .rclick:
             step.target = try target(&tokens, required: true)
             step.modifiers = try modifiers(&tokens)
@@ -856,6 +861,12 @@ public enum PlanDSL {
     /// The longest wait or timeout a plan may ask for: the longest run a caller can budget.
     static let maxWaitMs = 600_000.0
 
+    /// Default dwell duration (in milliseconds) for `hover T` when no explicit dwell is given.
+    public static let defaultHoverMs = 300
+
+    /// The longest dwell duration a `hover T <ms>` step may ask for.
+    public static let maxHoverMs = 10_000.0
+
     /// The largest scroll a step may ask for, in lines either way: the executor converts it to a whole number of pixels.
     static let maxScrollAmount = 1000.0
 
@@ -868,6 +879,11 @@ public enum PlanDSL {
         return "scroll takes an amount from -\(limit) to \(limit) lines, not \(number(amount)): scroll several times or use a smaller amount"
     }
 
+    static func hoverIssue(_ amount: Double) -> String? {
+        guard !amount.isFinite || amount < 0 || amount > maxHoverMs else { return nil }
+        return "hover takes a time from 0 to \(Int(maxHoverMs)) ms, not \(number(amount))"
+    }
+
     static func pointIssue(_ p: ScreenPoint) -> String? {
         guard !p.x.isFinite || !p.y.isFinite || abs(p.x) > maxCoordinate || abs(p.y) > maxCoordinate else { return nil }
         let limit = Int(maxCoordinate)
@@ -877,6 +893,7 @@ public enum PlanDSL {
     /// What is wrong with the amounts and points of a step, wherever it comes from (a stored procedure is not parsed).
     static func boundIssue(_ step: Step) -> String? {
         if step.action == .scroll, let issue = [step.amount, step.amountX].compactMap({ $0 }).lazy.compactMap(scrollIssue).first { return issue }
+        if step.action == .hover, let amount = step.amount, let issue = hoverIssue(amount) { return issue }
         func points(_ t: Target?) -> [ScreenPoint] {
             guard let t else { return [] }
             var out = t.point.map { [$0] } ?? []
@@ -889,8 +906,8 @@ public enum PlanDSL {
     }
 
     /// A time in milliseconds: `500`, `500ms`, `500 ms`, `2s` or `2 s`. Nil when no number comes next. A time that
-    /// is no number from 0 to `maxWaitMs` is an error: the executor counts it in whole nanoseconds.
-    static func milliseconds(_ tokens: inout [Token], of what: String) throws -> Double? {
+    /// is no number from 0 to `maxMs` is an error: the executor counts it in whole nanoseconds.
+    static func milliseconds(_ tokens: inout [Token], of what: String, maxMs: Double = maxWaitMs) throws -> Double? {
         guard case .word(let w)? = tokens.first else { return nil }
         var text = w.lowercased()
         var scale = 1.0
@@ -906,7 +923,7 @@ public enum PlanDSL {
         }
         guard let value = Double(text) else { return nil }
         let ms = value * scale
-        guard ms >= 0, ms <= maxWaitMs else { throw LineError("\(what) takes a time from 0 to \(Int(maxWaitMs)) ms, not \(w)") }
+        guard ms.isFinite, ms >= 0, ms <= maxMs else { throw LineError("\(what) takes a time from 0 to \(Int(maxMs)) ms, not \(w)") }
         tokens.removeFirst(used)
         return ms
     }
@@ -1865,8 +1882,11 @@ public enum PlanDSL {
         case .click, .dclick, .rclick:
             if let t = s.target { parts.append(t.description) }
             takesModifiers = true
-        case .press, .focus, .hover:
+        case .press, .focus:
             if let t = s.target { parts.append(t.description) }
+        case .hover:
+            if let t = s.target { parts.append(t.description) }
+            if let ms = s.amount { parts.append(number(ms)) }
         case .scrollTo:
             if let t = s.target { parts.append(t.description) }
             if let c = s.to { parts.append("in " + c.description) }

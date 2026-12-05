@@ -1892,7 +1892,12 @@ extension TaskEngine {
         case .rclick:
             return try await perform(.click(try point(), button: .right, modifiers: step.modifiers ?? [])).mode
         case .hover:
-            return try await perform(.hover(try point(), dwellMs: 300), .foreground).mode
+            let dwellMs = Self.hoverDwellMs(step)
+            let mode = try await perform(.hover(try point(), dwellMs: 0), .foreground).mode
+            if dwellMs > 0 {
+                try await Self.sleepCancellable(ms: dwellMs)
+            }
+            return mode
         case .focus:
             if !run.explicit, let reason = Self.misnamedSearchField(step, resolved, goal: run.request.goal) { throw DesktopError.refused(reason + ", so it was not focused") }
             if let h = resolved?.handle {
@@ -2365,5 +2370,55 @@ extension TaskEngine {
         case .escalate, .call, .app, .conditional:
             return nil
         }
+    }
+
+    /// Resolves a `hover` step's dwell duration in milliseconds (default `300` ms, clamped to `0...10_000` ms).
+    static func hoverDwellMs(_ step: Step) -> Int {
+        guard let raw = step.amount, raw.isFinite else { return PlanDSL.defaultHoverMs }
+        return min(Int(PlanDSL.maxHoverMs), max(0, Int(raw.rounded())))
+    }
+
+    /// Sleeps up to `ms` milliseconds, waking immediately on `OperationContext` revocation or Swift `Task` cancellation.
+    static func sleepCancellable(ms: Int) async throws {
+        try OperationContext.checkLive()
+        let clamped = min(Int(PlanDSL.maxHoverMs), max(0, ms))
+        guard clamped > 0 else { return }
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            private var continuation: CheckedContinuation<Void, Never>?
+            func wait(_ c: CheckedContinuation<Void, Never>) {
+                let already: Bool = lock.withLock {
+                    if done { return true }
+                    continuation = c
+                    return false
+                }
+                if already { c.resume() }
+            }
+            func wake() {
+                let c: CheckedContinuation<Void, Never>? = lock.withLock {
+                    guard !done else { return nil }
+                    done = true
+                    defer { continuation = nil }
+                    return continuation
+                }
+                c?.resume()
+            }
+        }
+        let gate = Gate()
+        let signal = OperationContext.current?.signal
+        let token = signal?.addRevocationWaiter { gate.wake() }
+        let timer = Task {
+            do { try await Task.sleep(nanoseconds: UInt64(clamped) * 1_000_000) } catch {}
+            gate.wake()
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { gate.wait($0) }
+        } onCancel: {
+            gate.wake()
+        }
+        timer.cancel()
+        signal?.removeRevocationWaiter(token)
+        try OperationContext.checkLive()
     }
 }
