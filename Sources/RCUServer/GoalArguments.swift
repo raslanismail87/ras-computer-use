@@ -514,13 +514,13 @@ public enum GoalArguments {
         var blockDepth = 0
 
         func splitHeader(_ rest: String) -> (String, String)? {
-            splitFirstOutsideQuotes(rest, separator: " : ") ?? splitFirstOutsideQuotes(rest, separator: ": ")
+            PlanDSL.splitOutsideQuotes(rest, separator: " : ") ?? PlanDSL.splitOutsideQuotes(rest, separator: ": ")
         }
 
         func scanInlineBody(_ bodyRaw: String) {
             let trimmed = bodyRaw.trimmingCharacters(in: .whitespaces)
             if trimmed.lowercased().hasPrefix("if ") { return }
-            for segment in splitAllOutsideQuotes(trimmed, separator: " ; ") {
+            for segment in PlanDSL.splitAllOutsideQuotes(trimmed, separator: " ; ") {
                 scanLine(segment, trackBlocks: false)
             }
         }
@@ -658,42 +658,6 @@ public enum GoalArguments {
         return line
     }
 
-    private static func splitFirstOutsideQuotes(_ s: String, separator: String) -> (String, String)? {
-        guard !separator.isEmpty else { return nil }
-        var inQuotes = false
-        var escaped = false
-        var idx = s.startIndex
-        while idx < s.endIndex {
-            let ch = s[idx]
-            if inQuotes {
-                if escaped { escaped = false }
-                else if ch == "\\" { escaped = true }
-                else if ch == "\"" { inQuotes = false }
-            } else {
-                if ch == "\"" {
-                    inQuotes = true
-                } else if s[idx...].hasPrefix(separator) {
-                    let after = s.index(idx, offsetBy: separator.count)
-                    return (String(s[..<idx]), String(s[after...]))
-                }
-            }
-            idx = s.index(after: idx)
-        }
-        return nil
-    }
-
-    private static func splitAllOutsideQuotes(_ s: String, separator: String) -> [String] {
-        guard !separator.isEmpty else { return [s] }
-        var out: [String] = []
-        var rest = s
-        while let (head, tail) = splitFirstOutsideQuotes(rest, separator: separator) {
-            out.append(head)
-            rest = tail
-        }
-        out.append(rest)
-        return out
-    }
-
     private static func leadingQuotedString(_ s: String) -> String? {
         guard s.first == "\"" else { return nil }
         var out = ""
@@ -792,34 +756,35 @@ public enum ProgramFile {
     /// named like an environment file, and any file that is one of `keyFiles` under whatever name (another spelling
     /// on a volume that ignores case, a hard link).
     public static func read(_ path: String, keyFiles: [String]) throws -> String {
-        let expanded = (path as NSString).expandingTildeInPath
-        let name = (expanded as NSString).lastPathComponent.lowercased()
-        guard !expanded.isEmpty else { throw GoalArguments.Problem("the file path is empty") }
-        if name == ".env" || name.hasPrefix(".env.") { throw GoalArguments.Problem("\(path) is an environment file; it is not read") }
-        // The checks run on the opened file, so what is checked is what is read.
-        let fd = open(expanded, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else {
-            let code = errno
-            if code == ELOOP { throw GoalArguments.Problem("\(path) is a symbolic link; give the path of the file itself") }
-            if code == ENOENT { throw GoalArguments.Problem("\(path) does not exist") }
-            throw GoalArguments.Problem("\(path) cannot be opened: \(String(cString: strerror(code)))")
+        do {
+            return try SafeFile.readUTF8(at: path, maxBytes: maxBytes, keyFiles: keyFiles)
+        } catch let err as SafeFileError {
+            switch err {
+            case .emptyPath:
+                throw GoalArguments.Problem("the file path is empty")
+            case .environmentFile:
+                throw GoalArguments.Problem("\(path) is an environment file; it is not read")
+            case .symlink:
+                throw GoalArguments.Problem("\(path) is a symbolic link; give the path of the file itself")
+            case .notFound:
+                throw GoalArguments.Problem("\(path) does not exist")
+            case .openFailed(_, let reason):
+                throw GoalArguments.Problem("\(path) cannot be opened: \(reason)")
+            case .statFailed:
+                throw GoalArguments.Problem("\(path) cannot be inspected")
+            case .notRegularFile:
+                throw GoalArguments.Problem("\(path) is not a regular file")
+            case .wrongOwner:
+                throw GoalArguments.Problem("\(path) is not owned by you")
+            case .insecurePermissions:
+                throw GoalArguments.Problem("\(path) has unsafe permissions")
+            case .holdsKeys:
+                throw GoalArguments.Problem("\(path) holds model keys; it is not read")
+            case .tooLarge:
+                throw GoalArguments.Problem("\(path) is larger than \(maxBytes >> 20) MB")
+            case .invalidUTF8:
+                throw GoalArguments.Problem("\(path) is not UTF-8 text")
+            }
         }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var info = stat()
-        guard fstat(fd, &info) == 0 else { throw GoalArguments.Problem("\(path) cannot be inspected") }
-        guard info.st_mode & S_IFMT == S_IFREG else { throw GoalArguments.Problem("\(path) is not a regular file") }
-        guard info.st_uid == getuid() else { throw GoalArguments.Problem("\(path) is not owned by you") }
-        let holdsKeys = keyFiles.contains { keyFile in
-            var key = stat()
-            return stat((keyFile as NSString).expandingTildeInPath, &key) == 0 && key.st_dev == info.st_dev && key.st_ino == info.st_ino
-        }
-        guard !holdsKeys else { throw GoalArguments.Problem("\(path) holds model keys; it is not read") }
-        let tooLarge = GoalArguments.Problem("\(path) is larger than \(maxBytes >> 20) MB")
-        guard info.st_size <= maxBytes else { throw tooLarge }
-        let data = (try? handle.read(upToCount: maxBytes + 1)) ?? Data()
-        guard data.count <= maxBytes else { throw tooLarge }
-        guard let text = String(data: data, encoding: .utf8) else { throw GoalArguments.Problem("\(path) is not UTF-8 text") }
-        // A byte-order mark is no part of the text; left in, it would keep the first line from being a statement.
-        return text.unicodeScalars.first == "\u{FEFF}" ? String(String.UnicodeScalarView(text.unicodeScalars.dropFirst())) : text
     }
 }

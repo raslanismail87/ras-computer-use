@@ -118,7 +118,7 @@ final class AXEventCenter: @unchecked Sendable {
         lock.withLock { counts[pid]?.events ?? 0 }
     }
 
-    /// Lock-only monotonic count of structural AX notifications (window/sheet/layout/destroy) for `pid`.
+    /// Lock-only monotonic count of structural AX notifications (window/sheet/destroy; excludes layout changes) for `pid`.
     func structuralCount(pid: pid_t) -> Int {
         lock.withLock { structuralCounts[pid] ?? 0 }
     }

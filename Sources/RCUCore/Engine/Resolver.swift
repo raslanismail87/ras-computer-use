@@ -112,12 +112,29 @@ public enum ResolveError: Error, CustomStringConvertible, Sendable {
 /// Accepted visual targets, relative to the window they were found in. An entry belongs to that window's identity and
 /// size: another window, or the same one resized, is a different view and grounds afresh.
 final class MarkCache: @unchecked Sendable {
+    static let maxEntries = 256
     private let lock = NSLock()
     private var rects: [String: ScreenRect] = [:]
+    private var order: [String] = []
     static func key(_ pid: Int32, _ mark: String, view: String) -> String { "\(pid)|\(view)|\(mark)" }
     func get(pid: Int32, _ mark: String, view: String) -> ScreenRect? { lock.withLock { rects[Self.key(pid, mark, view: view)] } }
-    func set(pid: Int32, _ mark: String, view: String, _ r: ScreenRect) { lock.withLock { rects[Self.key(pid, mark, view: view)] = r } }
-    func clear(pid: Int32) { lock.withLock { rects = rects.filter { !$0.key.hasPrefix("\(pid)|") } } }
+    func set(pid: Int32, _ mark: String, view: String, _ r: ScreenRect) {
+        let k = Self.key(pid, mark, view: view)
+        lock.withLock {
+            if rects[k] == nil { order.append(k) }
+            rects[k] = r
+            while rects.count > Self.maxEntries, !order.isEmpty {
+                let oldest = order.removeFirst()
+                rects.removeValue(forKey: oldest)
+            }
+        }
+    }
+    func clear(pid: Int32) {
+        lock.withLock {
+            rects = rects.filter { !$0.key.hasPrefix("\(pid)|") }
+            order.removeAll { $0.hasPrefix("\(pid)|") }
+        }
+    }
 }
 
 /// A label pattern compiled once: scoring every element of a snapshot against it compiles nothing more.

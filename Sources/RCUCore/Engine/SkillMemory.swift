@@ -24,21 +24,10 @@ public struct Skill: Codable, Sendable {
 
 /// Stores skills per app as JSON. Matching is a deterministic regex over the goal, so replay needs no model call.
 public final class SkillMemory: @unchecked Sendable {
-    private let directory: URL
-    private let lock = NSLock()
-    /// Each app's skills with the stamp of the file they were read from: other processes (another host's server, the
-    /// `skills` command) write the same files.
-    private var cache: [String: (skills: [Skill], stamp: FileStamp?)] = [:]
-
-    struct FileStamp: Equatable {
-        var modified: Date?
-        var size: Int?
-        var inode: Int?
-    }
+    private let store: LockedJSONStore<[Skill]>
 
     public init(directory: String) {
-        self.directory = URL(fileURLWithPath: directory)
-        try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+        self.store = LockedJSONStore<[Skill]>(directory: directory)
     }
 
     /// One per-user location shared by every host (Claude Code and Codex learn from each other's runs).
@@ -50,63 +39,8 @@ public final class SkillMemory: @unchecked Sendable {
 
     static func key(_ app: AppRef) -> String { (app.bundleId ?? app.name).replacingOccurrences(of: "/", with: "_") }
 
-    private func file(_ key: String) -> URL { directory.appendingPathComponent(key + ".json") }
-
-    private func stamp(_ key: String) -> FileStamp? { stamp(at: file(key)) }
-
-    private func stamp(at url: URL) -> FileStamp? {
-        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
-        return FileStamp(modified: a[.modificationDate] as? Date, size: (a[.size] as? NSNumber)?.intValue,
-                         inode: (a[.systemFileNumber] as? NSNumber)?.intValue)
-    }
-
     private func load(_ key: String) -> [Skill] {
-        let current = stamp(key)
-        if let c = cache[key], c.stamp == current { return c.skills }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        let skills = (try? Data(contentsOf: file(key))).flatMap { try? dec.decode([Skill].self, from: $0) } ?? []
-        cache[key] = (skills, current)
-        return skills
-    }
-
-    private func store(_ key: String, _ skills: [Skill]) {
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        // The stamp is read from the new file before it replaces the old one (a rename keeps inode, size and date), so
-        // it is this write's even if another writer renames its own file right after. A write that fails leaves the
-        // file as it was, and the next load reads that again.
-        let temp = directory.appendingPathComponent(".\(key).\(UUID().uuidString).tmp")
-        guard let data = try? enc.encode(skills), (try? data.write(to: temp)) != nil else {
-            cache[key] = nil
-            return
-        }
-        let written = stamp(at: temp)
-        guard rename(temp.path, file(key).path) == 0 else {
-            try? FileManager.default.removeItem(at: temp)
-            cache[key] = nil
-            return
-        }
-        cache[key] = (skills, written)
-    }
-
-    /// Runs a read-modify-write of `key`'s file under an advisory lock that every process using this directory takes,
-    /// so one process's change is not lost to another's write of the list it read before. `flock` waits in the
-    /// kernel; holders keep the lock only for one read and one write, and it is released if the process ends.
-    private func exclusive<T>(_ key: String, _ body: () -> T) -> T {
-        let fd = open(directory.appendingPathComponent("." + key + ".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
-        var locked = false
-        if fd >= 0 {
-            var r: Int32
-            repeat { r = flock(fd, LOCK_EX) } while r != 0 && errno == EINTR
-            locked = r == 0
-        }
-        defer {
-            if locked { flock(fd, LOCK_UN) }
-            if fd >= 0 { close(fd) }
-        }
-        return body()
+        store.load(key, defaultValue: { [] })
     }
 
     public static func normalize(_ s: String, appNames: [String]? = nil) -> String {
@@ -300,25 +234,14 @@ public final class SkillMemory: @unchecked Sendable {
         return (template, fixed)
     }
 
-    /// Builds and verifies a reusable template for an explicit `act` program whose outcome was proven.
-    /// Returns nil unless the program carries a non-generic `template:` whose placeholders round-trip cleanly.
-    public static func learnExplicitTemplate(program: Program, inputs: [String: String] = [:], appNames: [String]? = nil) -> (template: String, fixed: [String: String])? {
-        guard let raw = program.template?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty, raw.lowercased() != "act" else { return nil }
-        let combined = program.params.merging(inputs) { _, input in input }
-        return learnTemplate(goal: raw, params: combined, appNames: appNames)
-    }
-
     /// The best skill for a goal, with parameters extracted from the goal text. Demoted skills are passed over.
     public func match(goal: String, app: AppRef, language: String?) -> (Skill, [String: String])? {
-        lock.withLock {
-            for skill in Self.ranked(load(Self.key(app))) {
-                if let v = app.version, let sv = skill.appVersion, v != sv { continue }
-                if let l = language, let sl = skill.language, l != sl { continue }
-                if let params = Self.extract(template: skill.template, goal: goal, appNames: Self.names(of: app)) { return (skill, params) }
-            }
-            return nil
+        for skill in Self.ranked(load(Self.key(app))) {
+            if let v = app.version, let sv = skill.appVersion, v != sv { continue }
+            if let l = language, let sl = skill.language, l != sl { continue }
+            if let params = Self.extract(template: skill.template, goal: goal, appNames: Self.names(of: app)) { return (skill, params) }
         }
+        return nil
     }
 
     /// Direct template-name match for parameterized zero-LLM `call "<template>"` invocations whose `{param}` values
@@ -327,44 +250,40 @@ public final class SkillMemory: @unchecked Sendable {
         let appNames = Self.names(of: app)
         let wanted = Self.normalize(templateQuery, appNames: appNames)
         guard !wanted.isEmpty else { return nil }
-        return lock.withLock {
-            for skill in Self.ranked(load(Self.key(app))) {
-                if let v = app.version, let sv = skill.appVersion, v != sv { continue }
-                if let l = language, let sl = skill.language, l != sl { continue }
-                guard Self.normalize(skill.template, appNames: appNames) == wanted else { continue }
-                guard let (_, names) = Self.regex(for: skill.template, loose: false, appNames: appNames) else { continue }
-                var bound: [String: String] = [:]
-                var allBound = true
-                for name in names {
-                    if let val = inputs[name], !val.isEmpty {
-                        bound[name] = val
-                    } else if let def = skill.program.params[name], !def.isEmpty {
-                        bound[name] = def
-                    } else {
-                        allBound = false
-                        break
-                    }
+        for skill in Self.ranked(load(Self.key(app))) {
+            if let v = app.version, let sv = skill.appVersion, v != sv { continue }
+            if let l = language, let sl = skill.language, l != sl { continue }
+            guard Self.normalize(skill.template, appNames: appNames) == wanted else { continue }
+            guard let (_, names) = Self.regex(for: skill.template, loose: false, appNames: appNames) else { continue }
+            var bound: [String: String] = [:]
+            var allBound = true
+            for name in names {
+                if let val = inputs[name], !val.isEmpty {
+                    bound[name] = val
+                } else if let def = skill.program.params[name], !def.isEmpty {
+                    bound[name] = def
+                } else {
+                    allBound = false
+                    break
                 }
-                if allBound { return (skill, bound) }
             }
-            return nil
+            if allBound { return (skill, bound) }
         }
+        return nil
     }
 
     /// Stores a skill a verified run taught. It takes the place of the skill with the same template, and of any skill
     /// that failed its last replay and covers the same goal: the new run is how that goal is done now.
     public func save(_ skill: Skill) {
-        lock.withLock {
-            let app = AppRef(name: skill.app, bundleId: skill.app, pid: 0)
-            let key = Self.key(app)
-            exclusive(key) {
-                var skills = load(key).filter { old in
-                    old.template.lowercased() != skill.template.lowercased()
-                        && !((old.failedReplays ?? 0) > 0 && Self.extract(template: old.template, goal: skill.template, appNames: Self.names(of: app)) != nil)
-                }
-                skills.append(skill)
-                store(key, skills)
+        let app = AppRef(name: skill.app, bundleId: skill.app, pid: 0)
+        let key = Self.key(app)
+        store.modify(key, defaultValue: { [] }) { skills in
+            skills = skills.filter { old in
+                old.template.lowercased() != skill.template.lowercased()
+                    && !((old.failedReplays ?? 0) > 0 && Self.extract(template: old.template, goal: skill.template, appNames: Self.names(of: app)) != nil)
             }
+            skills.append(skill)
+            return (true, ())
         }
     }
 
@@ -405,14 +324,11 @@ public final class SkillMemory: @unchecked Sendable {
     }
 
     private func update(_ id: String, app: AppRef, _ change: (inout Skill) -> Void) {
-        lock.withLock {
-            let key = Self.key(app)
-            exclusive(key) {
-                var skills = load(key)
-                guard let i = skills.firstIndex(where: { $0.id == id }) else { return }
-                change(&skills[i])
-                store(key, skills)
-            }
+        let key = Self.key(app)
+        store.modify(key, defaultValue: { [] }) { skills in
+            guard let i = skills.firstIndex(where: { $0.id == id }) else { return (false, ()) }
+            change(&skills[i])
+            return (true, ())
         }
     }
 
@@ -425,9 +341,10 @@ public final class SkillMemory: @unchecked Sendable {
 
     /// Removes a skill.
     public func invalidate(_ id: String, app: AppRef) {
-        lock.withLock {
-            let key = Self.key(app)
-            exclusive(key) { store(key, load(key).filter { $0.id != id }) }
+        let key = Self.key(app)
+        store.modify(key, defaultValue: { [] }) { skills in
+            skills.removeAll { $0.id == id }
+            return (true, ())
         }
     }
 
@@ -446,35 +363,29 @@ public final class SkillMemory: @unchecked Sendable {
     /// The skills of exactly this app that a plan may call, the most trustworthy first. Demoted ones are left out,
     /// and so are those of apps whose identifier merely contains this one's.
     public func procedures(for app: AppRef) -> [Skill] {
-        lock.withLock { Self.ranked(load(Self.key(app))) }
+        Self.ranked(load(Self.key(app)))
     }
 
     /// Every stored skill, or those of the apps whose key contains `app` (a search, as the `skills` command offers
     /// it). Demoted skills are listed too (`Skill.demoted`), so they can be shown and forgotten; `procedures(for:)`
     /// and `match` are what leave them out.
     public func list(app: String? = nil) -> [Skill] {
-        lock.withLock {
-            let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-            let keys = files.filter { $0.hasSuffix(".json") }.map { String($0.dropLast(5)) }
-            return keys.filter { app == nil || $0.localizedCaseInsensitiveContains(app!) }.flatMap { load($0) }
-        }
+        store.listKeys()
+            .filter { app == nil || $0.localizedCaseInsensitiveContains(app!) }
+            .flatMap { load($0) }
     }
 
     @discardableResult
     public func forget(_ idOrTemplate: String) -> Int {
-        lock.withLock {
-            var removed = 0
-            let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-            for f in files where f.hasSuffix(".json") {
-                let key = String(f.dropLast(5))
-                removed += exclusive(key) {
-                    let skills = load(key)
-                    let kept = skills.filter { $0.id != idOrTemplate && $0.template.lowercased() != idOrTemplate.lowercased() }
-                    if kept.count != skills.count { store(key, kept) }
-                    return skills.count - kept.count
-                }
+        var removed = 0
+        for key in store.listKeys() {
+            removed += store.modify(key, defaultValue: { [] }) { skills in
+                let before = skills.count
+                skills.removeAll { $0.id == idOrTemplate || $0.template.lowercased() == idOrTemplate.lowercased() }
+                let delta = before - skills.count
+                return (delta > 0, delta)
             }
-            return removed
         }
+        return removed
     }
 }

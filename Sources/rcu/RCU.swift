@@ -3,6 +3,7 @@ import Foundation
 import RCUCore
 import RCUMac
 import RCUModels
+import RCUServer
 
 @main
 struct RCU: AsyncParsableCommand {
@@ -139,16 +140,18 @@ struct Look: AsyncParsableCommand {
 
     func run() async throws {
         let target = try await desktop.resolveApp(app)
+        if let refusal = AppAccess.refusal(target, safety: SafetyGate()) { throw ValidationError(refusal.text) }
         let snap = try await desktop.snapshot(target, options: SnapshotOptions(allWindows: !focusedOnly, walkAllWindows: allWindows))
         if json { printJSON(snap); return }
         let commands = menu ? try await desktop.menuIndex(target) : []
         print(ObservationRenderer.compact(tokenBudget: budget).render(snap, menu: commands))
-        if let compare, let wid = (snap.windows.first(where: \.isFocused) ?? snap.windows.first)?.windowId {
+        let focusedWinId = (snap.windows.first(where: \.isFocused) ?? snap.windows.first)?.windowId
+        if let compare, let wid = focusedWinId {
             let cmp = try await desktop.compareImage(windowId: wid, normalizedRect: nil, referencePath: compare, keyFiles: Models.keyFiles())
             print(cmp.summaryLine)
         }
         if let image {
-            let cap = try await desktop.capture(.window(target, windowId: snap.windows.first?.windowId))
+            let cap = try await desktop.capture(.window(target, windowId: focusedWinId))
             try desktop.encodeJPEG(cap, maxSide: 1600, quality: 0.85).write(to: URL(fileURLWithPath: image))
             print("image: \(image) (\(cap.width)×\(cap.height) px)")
         }
@@ -163,6 +166,7 @@ struct MenuCmd: AsyncParsableCommand {
 
     func run() async throws {
         let target = try await desktop.resolveApp(app)
+        if let refusal = AppAccess.refusal(target, safety: SafetyGate()) { throw ValidationError(refusal.text) }
         if let press {
             let path = press.split(whereSeparator: { $0 == ">" || $0 == "›" }).map { $0.trimmingCharacters(in: .whitespaces) }
             let outcome = try await Lifecycle.operation { try await desktop.perform(.menu(path), on: target, preference: .backgroundFirst) }
@@ -189,7 +193,15 @@ struct CaptureCmd: AsyncParsableCommand {
 
     func run() async throws {
         let target: CaptureTarget
-        if let rect { target = .rect(try parseRect(rect)) } else if let app { target = .window(try await desktop.resolveApp(app), windowId: nil) } else { target = .display }
+        if let rect {
+            target = .rect(try parseRect(rect))
+        } else if let app {
+            let resolved = try await desktop.resolveApp(app)
+            if let refusal = AppAccess.refusal(resolved, safety: SafetyGate()) { throw ValidationError(refusal.text) }
+            target = .window(resolved, windowId: nil)
+        } else {
+            target = .display
+        }
         let start = DispatchTime.now()
         let cap = try await desktop.capture(target)
         let took = ms(since: start)
@@ -209,6 +221,7 @@ struct OCRCmd: AsyncParsableCommand {
 
     func run() async throws {
         let target = try await app.asyncMap { try await desktop.resolveApp($0) }
+        if let target, let refusal = AppAccess.refusal(target, safety: SafetyGate()) { throw ValidationError(refusal.text) }
         let start = DispatchTime.now()
         let boxes = try await desktop.ocr(try parseRect(rect), in: target)
         for b in boxes { print("\"\(b.text)\" @\(b.frame.compact) conf \(String(format: "%.2f", b.confidence))") }

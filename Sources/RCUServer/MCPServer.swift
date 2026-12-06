@@ -99,11 +99,6 @@ public actor MCPServer {
         Task { await self.checkIdleNow() }
     }
 
-    /// Emits an MCP `notifications/tools/list_changed` notification to tell the host to refresh `tools/list`.
-    public func notifyToolsListChanged() {
-        Self.sendToolsListChanged(over: transport)
-    }
-
     public static func sendToolsListChanged(over transport: MessageTransport) {
         Self.send(["jsonrpc": "2.0", "method": "notifications/tools/list_changed"], over: transport)
     }

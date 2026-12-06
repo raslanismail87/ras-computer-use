@@ -345,20 +345,5 @@ public enum Permissions {
     }
 
     /// The nearest ancestor process that is an app bundle (TCC attributes permissions to it).
-    static func responsibleHost() -> String {
-        var pid = getppid()
-        for _ in 0..<12 {
-            if let app = NSRunningApplication(processIdentifier: pid), app.bundleURL != nil {
-                return app.localizedName ?? app.bundleIdentifier ?? "pid \(pid)"
-            }
-            var info = kinfo_proc()
-            var size = MemoryLayout<kinfo_proc>.stride
-            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-            guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { break }
-            let parent = info.kp_eproc.e_ppid
-            if parent <= 1 || parent == pid { break }
-            pid = parent
-        }
-        return ProcessInfo.processInfo.processName
-    }
+    static func responsibleHost() -> String { hostInfo().name }
 }

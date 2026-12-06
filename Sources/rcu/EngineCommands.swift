@@ -117,7 +117,12 @@ struct Act: AsyncParsableCommand {
     func run() async throws {
         // A one-line --program may separate steps with a literal "\n"; with real line breaks, "\n" is a text escape.
         let inline = program.map { $0.contains("\n") ? $0 : $0.replacingOccurrences(of: "\\n", with: "\n") }
-        let text = try file.map { try String(contentsOfFile: $0, encoding: .utf8) } ?? inline ?? ""
+        let text: String
+        if let file {
+            do { text = try Models.readFile(file) } catch { throw ValidationError("\(error)") }
+        } else {
+            text = inline ?? ""
+        }
         let atlasMacros = await EngineFactory.atlasMacros(forApp: options.app, programText: text)
         let call: GoalArguments.Act
         do {

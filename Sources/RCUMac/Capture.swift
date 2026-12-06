@@ -405,24 +405,6 @@ enum Capture {
         return (img, winRect, clamped)
     }
 
-    /// Captures a specific `windowId` sub-region via native Retina GPU `sourceRect` (see `captureRegion(pid:...)`).
-    static func captureRegion(windowId: UInt32, normalizedRect: ScreenRect,
-                              zoom: Int = 2, maxSide: Int? = nil) async throws -> (image: CapturedImage, windowFrame: ScreenRect, normalizedRect: ScreenRect) {
-        let clamped = clampRegionRect(normalizedRect)
-        let z = max(1, min(4, zoom))
-        let effectiveMaxSide = maxSide ?? (z >= 4 ? 1280 : 960)
-        let native = try await windowCGImage(
-            windowId: windowId, maxSide: effectiveMaxSide,
-            normalizedRect: clamped, minScale: Double(z)
-        )
-        let img = pixels(from: native.cgImage, origin: native.origin, scale: native.scale)
-        let winRect = ScreenRect(
-            x: Double(native.windowFrame.minX), y: Double(native.windowFrame.minY),
-            width: Double(native.windowFrame.width), height: Double(native.windowFrame.height)
-        )
-        return (img, winRect, clamped)
-    }
-
     private static func clampRegionRect(_ r: ScreenRect) -> ScreenRect {
         let nx0 = max(0.0, min(0.995, r.x))
         let ny0 = max(0.0, min(0.995, r.y))
@@ -465,14 +447,18 @@ enum Capture {
     }
 
     private static func fastPixels(_ cg: CGImage) -> [UInt8]? {
-        guard cg.bitsPerPixel == 32, cg.bitsPerComponent == 8, let data = cg.dataProvider?.data,
-              let src = CFDataGetBytePtr(data) else { return nil }
         let w = cg.width, h = cg.height
+        let bpr = cg.bytesPerRow
+        guard w > 0, h > 0, bpr >= w * 4,
+              cg.bitsPerPixel == 32, cg.bitsPerComponent == 8,
+              let data = cg.dataProvider?.data else { return nil }
         let alpha = cg.alphaInfo
         let little = cg.bitmapInfo.contains(.byteOrder32Little)
         let alphaFirst = alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst
         let alphaLast = alpha == .premultipliedLast || alpha == .last || alpha == .noneSkipLast
         guard alphaFirst || alphaLast else { return nil }
+        let requiredBytes = (h - 1) * bpr + w * 4
+        guard CFDataGetLength(data) >= requiredBytes else { return nil }
         // Memory order → RGBA permutation.
         let map: [UInt8]
         switch (little, alphaFirst) {
@@ -483,18 +469,21 @@ enum Capture {
         }
         let opaque = alpha == .noneSkipFirst || alpha == .noneSkipLast
         let premultiplied = alpha == .premultipliedFirst || alpha == .premultipliedLast
-        return [UInt8](unsafeUninitializedCapacity: w * h * 4) { out, count in
-            var srcBuf = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src), height: vImagePixelCount(h),
-                                       width: vImagePixelCount(w), rowBytes: cg.bytesPerRow)
-            var dst = vImage_Buffer(data: out.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
-            vImagePermuteChannels_ARGB8888(&srcBuf, &dst, map, vImage_Flags(kvImageNoFlags))
-            if opaque {
-                var a = vImage_Buffer(data: out.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
-                vImageOverwriteChannelsWithScalar_ARGB8888(255, &a, &a, 0x1, vImage_Flags(kvImageNoFlags))
-            } else if premultiplied {
-                vImageUnpremultiplyData_RGBA8888(&dst, &dst, vImage_Flags(kvImageNoFlags))
+        return withExtendedLifetime(data) {
+            guard let src = CFDataGetBytePtr(data) else { return nil }
+            return [UInt8](unsafeUninitializedCapacity: w * h * 4) { out, count in
+                var srcBuf = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src), height: vImagePixelCount(h),
+                                           width: vImagePixelCount(w), rowBytes: bpr)
+                var dst = vImage_Buffer(data: out.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+                vImagePermuteChannels_ARGB8888(&srcBuf, &dst, map, vImage_Flags(kvImageNoFlags))
+                if opaque {
+                    var a = vImage_Buffer(data: out.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+                    vImageOverwriteChannelsWithScalar_ARGB8888(255, &a, &a, 0x1, vImage_Flags(kvImageNoFlags))
+                } else if premultiplied {
+                    vImageUnpremultiplyData_RGBA8888(&dst, &dst, vImage_Flags(kvImageNoFlags))
+                }
+                count = w * h * 4
             }
-            count = w * h * 4
         }
     }
 
@@ -572,10 +561,6 @@ enum Capture {
 }
 
 enum NSScreenScale {
-    static var main: CGFloat {
-        scale(forDisplay: CGMainDisplayID())
-    }
-
     static func scale(forDisplay id: CGDirectDisplayID) -> CGFloat {
         guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { return 2 }
         return CGFloat(mode.pixelWidth) / CGFloat(mode.width)
@@ -606,27 +591,6 @@ enum NSScreenScale {
     /// Backing pixel scale factor of the display containing `rect` (handles mixed 1×/2× multi-monitor setups).
     static func scale(for rect: CGRect) -> CGFloat {
         scale(forDisplay: displayID(for: rect))
-    }
-}
-
-/// `bounded`, for work that starts something that runs on (a capture stream): a value the work produces after the
-/// bound has passed is handed to `release`, since nobody else will ever stop it.
-func bounded<T: Sendable>(ms: Int, _ what: String, orRelease release: @escaping @Sendable (T) async -> Void,
-                          _ work: @escaping @Sendable () async throws -> T) async throws -> T {
-    let once = FirstOnly()
-    return try await withCheckedThrowingContinuation { (c: CheckedContinuation<T, Error>) in
-        Task {
-            do {
-                let value = try await work()
-                if once.take() { c.resume(returning: value) } else { await release(value) }
-            } catch {
-                if once.take() { c.resume(throwing: error) }
-            }
-        }
-        Task {
-            try? await Task.sleep(nanoseconds: UInt64(max(1, ms)) * 1_000_000)
-            if once.take() { c.resume(throwing: DesktopError.timeout("\(what) did not answer within \(ms) ms")) }
-        }
     }
 }
 
@@ -801,8 +765,6 @@ public enum PNGWriter {
     public static func write(_ image: CapturedImage, to path: String) throws {
         try Capture.png(image).write(to: URL(fileURLWithPath: path))
     }
-
-    public static func data(_ image: CapturedImage) throws -> Data { try Capture.png(image) }
 }
 
 /// Pre-step lightweight baseline snapshot for `VisualDiffEngine` (isolated from `WindowPulse` monitoring streams).

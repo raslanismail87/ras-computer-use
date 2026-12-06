@@ -828,6 +828,8 @@ struct AXSnapshotter {
         }
         let axWins = (hv[0] as? [AXUIElement]) ?? []
         let liveAxIds = axWins.compactMap { AX.windowId($0) }
+        // Any AXWindow lacking a CGWindowID (e.g. a transient popover/sheet) forces a full walk.
+        guard liveAxIds.count == axWins.count else { return nil }
         // `walk` reorders `focusedWindow` first, so compare window ID sets (unordered) rather than raw array order.
         if options.allWindows {
             guard Set(liveAxIds) == Set(prev.axWindowIds) else { return nil }

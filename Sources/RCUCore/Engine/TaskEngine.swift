@@ -21,7 +21,9 @@ public final class TaskEngine: @unchecked Sendable {
     private let sessionStateLock = NSLock()
     /// Files whose fresh write (`FileStamp.written(before:now:)`) was proven during an earlier call on this same
     /// `TaskEngine` instance, keyed by standardized expanded path. Consulted ONLY in explicit `act` runs.
+    static let maxSessionWrittenFiles = 256
     private var sessionWrittenFiles: [String: FileStamp] = [:]
+    private var sessionWrittenOrder: [String] = []
     /// Most recent coordinate/mark click per active explicit `Run` (cleaned up on run exit).
     private var explicitCoordClicks: [ObjectIdentifier: (point: ScreenPoint, windowRef: String?)] = [:]
 
@@ -56,17 +58,29 @@ public final class TaskEngine: @unchecked Sendable {
     }
 
     static func standardizedFilePath(_ path: String) -> String {
-        ((path as NSString).expandingTildeInPath as NSString).standardizingPath
+        SafeFile.standardize(path)
     }
 
     func recordSessionWrittenFile(_ path: String, stamp: FileStamp) {
         let key = Self.standardizedFilePath(path)
-        sessionStateLock.withLock { sessionWrittenFiles[key] = stamp }
+        sessionStateLock.withLock {
+            if sessionWrittenFiles[key] == nil {
+                sessionWrittenOrder.append(key)
+            }
+            sessionWrittenFiles[key] = stamp
+            while sessionWrittenFiles.count > Self.maxSessionWrittenFiles, !sessionWrittenOrder.isEmpty {
+                let oldest = sessionWrittenOrder.removeFirst()
+                sessionWrittenFiles.removeValue(forKey: oldest)
+            }
+        }
     }
 
     func removeSessionWrittenFile(_ path: String) {
         let key = Self.standardizedFilePath(path)
-        _ = sessionStateLock.withLock { sessionWrittenFiles.removeValue(forKey: key) }
+        sessionStateLock.withLock {
+            sessionWrittenFiles.removeValue(forKey: key)
+            sessionWrittenOrder.removeAll { $0 == key }
+        }
     }
 
     func sessionWrittenFileStamp(_ path: String) -> FileStamp? {

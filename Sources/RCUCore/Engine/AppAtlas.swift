@@ -263,22 +263,13 @@ public final class AppAtlas: @unchecked Sendable {
         }
     }
 
-    private struct FileStamp: Equatable {
-        var modified: Date?
-        var size: Int?
-        var inode: Int?
-    }
-
-    private let directory: URL
-    private let lock = NSLock()
-    private var cache: [String: (record: AtlasRecord, stamp: FileStamp?)] = [:]
+    private let store: LockedJSONStore<AtlasRecord>
 
     public static let maxEdgesPerApp = 64
     public static let maxMacrosPerApp = 32
 
     public init(directory: String = AppAtlas.defaultDirectory) {
-        self.directory = URL(fileURLWithPath: directory)
-        try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+        self.store = LockedJSONStore<AtlasRecord>(directory: directory)
     }
 
     /// Per-user location matching `AGENTS.md` (`~/Library/Application Support/ras-computer-use/atlas`).
@@ -307,68 +298,9 @@ public final class AppAtlas: @unchecked Sendable {
 
     // MARK: - Persistence (flock-locked atomic JSON)
 
-    private func file(_ key: String) -> URL { directory.appendingPathComponent(key + ".json") }
-
-    private func stamp(_ key: String) -> FileStamp? { stamp(at: file(key)) }
-
-    private func stamp(at url: URL) -> FileStamp? {
-        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
-        return FileStamp(
-            modified: a[.modificationDate] as? Date,
-            size: (a[.size] as? NSNumber)?.intValue,
-            inode: (a[.systemFileNumber] as? NSNumber)?.intValue
-        )
-    }
-
-    private func exclusive<T>(_ key: String, _ body: () -> T) -> T {
-        let lockURL = directory.appendingPathComponent("." + key + ".lock")
-        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
-        var locked = false
-        if fd >= 0 {
-            var r: Int32
-            repeat { r = flock(fd, LOCK_EX) } while r != 0 && errno == EINTR
-            locked = r == 0
-        }
-        defer {
-            if locked { flock(fd, LOCK_UN) }
-            if fd >= 0 { close(fd) }
-        }
-        return body()
-    }
-
-    private func loadUnlocked(_ key: String, bundleId: String) -> AtlasRecord {
-        let current = stamp(key)
-        if let c = cache[key], c.stamp == current { return c.record }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        let decoded = (try? Data(contentsOf: file(key))).flatMap { try? dec.decode(AtlasRecord.self, from: $0) }
-        let record = decoded.map(Self.sanitize) ?? AtlasRecord(bundleId: bundleId)
-        cache[key] = (record, current)
-        return record
-    }
-
-    private func storeUnlocked(_ key: String, _ rawRecord: AtlasRecord) {
-        let record = Self.sanitize(rawRecord)
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let temp = directory.appendingPathComponent(".\(key).\(UUID().uuidString).tmp")
-        guard let data = try? enc.encode(record), (try? data.write(to: temp)) != nil else {
-            cache[key] = nil
-            return
-        }
-        let written = stamp(at: temp)
-        guard rename(temp.path, file(key).path) == 0 else {
-            try? FileManager.default.removeItem(at: temp)
-            cache[key] = nil
-            return
-        }
-        cache[key] = (record, written)
-    }
-
     public func load(for bundleId: String) -> AtlasRecord {
         let key = Self.sanitizeBundleId(bundleId)
-        return lock.withLock { loadUnlocked(key, bundleId: bundleId) }
+        return store.load(key, defaultValue: { AtlasRecord(bundleId: bundleId) }, sanitize: Self.sanitize)
     }
 
     public func edges(for bundleId: String) -> [AtlasEdge] {
@@ -382,65 +314,49 @@ public final class AppAtlas: @unchecked Sendable {
     public func recordEdge(_ edge: AtlasEdge, for bundleId: String) {
         guard let clean = Self.sanitize(edge) else { return }
         let key = Self.sanitizeBundleId(bundleId)
-        lock.withLock {
-            exclusive(key) {
-                var rec = loadUnlocked(key, bundleId: bundleId)
-                if let idx = rec.edges.firstIndex(where: {
-                    $0.fromStateSig == clean.fromStateSig
-                        && $0.triggerAction == clean.triggerAction
-                        && $0.triggerLabel.caseInsensitiveCompare(clean.triggerLabel) == .orderedSame
-                }) {
-                    var merged = rec.edges[idx]
-                    merged.verifiedCount += clean.verifiedCount
-                    merged.lastVerified = max(merged.lastVerified, clean.lastVerified)
-                    var seen = Set(merged.revealedControls)
-                    for ctrl in clean.revealedControls where !seen.contains(ctrl) {
-                        merged.revealedControls.append(ctrl)
-                        seen.insert(ctrl)
-                    }
-                    rec.edges[idx] = merged
-                } else {
-                    rec.edges.append(clean)
-                    if rec.edges.count > Self.maxEdgesPerApp {
-                        rec.edges.sort { ($0.verifiedCount, $0.lastVerified) > ($1.verifiedCount, $1.lastVerified) }
-                        rec.edges = Array(rec.edges.prefix(Self.maxEdgesPerApp))
-                    }
+        store.modify(key, defaultValue: { AtlasRecord(bundleId: bundleId) }, sanitize: Self.sanitize) { rec in
+            if let idx = rec.edges.firstIndex(where: {
+                $0.fromStateSig == clean.fromStateSig
+                    && $0.triggerAction == clean.triggerAction
+                    && $0.triggerLabel.caseInsensitiveCompare(clean.triggerLabel) == .orderedSame
+            }) {
+                var merged = rec.edges[idx]
+                merged.verifiedCount += clean.verifiedCount
+                merged.lastVerified = max(merged.lastVerified, clean.lastVerified)
+                var seen = Set(merged.revealedControls)
+                for ctrl in clean.revealedControls where !seen.contains(ctrl) {
+                    merged.revealedControls.append(ctrl)
+                    seen.insert(ctrl)
                 }
-                storeUnlocked(key, rec)
+                rec.edges[idx] = merged
+            } else {
+                rec.edges.append(clean)
+                if rec.edges.count > Self.maxEdgesPerApp {
+                    rec.edges.sort { ($0.verifiedCount, $0.lastVerified) > ($1.verifiedCount, $1.lastVerified) }
+                    rec.edges = Array(rec.edges.prefix(Self.maxEdgesPerApp))
+                }
             }
+            return (true, ())
         }
     }
 
     public func recordMacro(_ macro: AtlasMacro, for bundleId: String) {
         guard let clean = Self.sanitize(macro) else { return }
         let key = Self.sanitizeBundleId(bundleId)
-        lock.withLock {
-            exclusive(key) {
-                var rec = loadUnlocked(key, bundleId: bundleId)
-                if let idx = rec.macros.firstIndex(where: { $0.name.lowercased() == clean.name.lowercased() }) {
-                    var updated = clean
-                    updated.verifiedCount = rec.macros[idx].verifiedCount + clean.verifiedCount
-                    updated.lastVerified = max(rec.macros[idx].lastVerified, clean.lastVerified)
-                    rec.macros[idx] = updated
-                } else {
-                    rec.macros.append(clean)
-                    if rec.macros.count > Self.maxMacrosPerApp {
-                        rec.macros.sort { ($0.verifiedCount, $0.lastVerified) > ($1.verifiedCount, $1.lastVerified) }
-                        rec.macros = Array(rec.macros.prefix(Self.maxMacrosPerApp))
-                    }
+        store.modify(key, defaultValue: { AtlasRecord(bundleId: bundleId) }, sanitize: Self.sanitize) { rec in
+            if let idx = rec.macros.firstIndex(where: { $0.name.lowercased() == clean.name.lowercased() }) {
+                var updated = clean
+                updated.verifiedCount = rec.macros[idx].verifiedCount + clean.verifiedCount
+                updated.lastVerified = max(rec.macros[idx].lastVerified, clean.lastVerified)
+                rec.macros[idx] = updated
+            } else {
+                rec.macros.append(clean)
+                if rec.macros.count > Self.maxMacrosPerApp {
+                    rec.macros.sort { ($0.verifiedCount, $0.lastVerified) > ($1.verifiedCount, $1.lastVerified) }
+                    rec.macros = Array(rec.macros.prefix(Self.maxMacrosPerApp))
                 }
-                storeUnlocked(key, rec)
             }
-        }
-    }
-
-    public func clear(for bundleId: String) {
-        let key = Self.sanitizeBundleId(bundleId)
-        lock.withLock {
-            exclusive(key) {
-                try? FileManager.default.removeItem(at: file(key))
-                cache[key] = nil
-            }
+            return (true, ())
         }
     }
 

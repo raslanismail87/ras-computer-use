@@ -212,8 +212,17 @@ final class WindowPulse: NSObject, SCStreamOutput, @unchecked Sendable {
                                 expectedSize: (config.width, config.height))
         let stream = SCStream(filter: SCContentFilter(desktopIndependentWindow: window), configuration: config, delegate: nil)
         try stream.addStreamOutput(pulse, type: .screen, sampleHandlerQueue: pulse.queue)
-        pulse.stream = stream
-        try await stream.startCapture()
+        pulse.lock.withLock { pulse.stream = stream }
+        do {
+            try await stream.startCapture()
+        } catch {
+            try? stream.removeStreamOutput(pulse, type: .screen)
+            pulse.lock.withLock {
+                pulse.stream = nil
+                pulse.stopped = true
+            }
+            throw error
+        }
         let ready = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
             let has = pulse.lock.withLock { () -> Bool in
                 if !pulse.tiles.isEmpty { return true }
@@ -486,7 +495,10 @@ final class WindowPulse: NSObject, SCStreamOutput, @unchecked Sendable {
             aw.quietWork?.cancel()
             aw.done.resume(returning: false)
         }
-        try? await s?.stopCapture()
+        if let s {
+            try? s.removeStreamOutput(self, type: .screen)
+            try? await s.stopCapture()
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -746,14 +758,5 @@ final class PooledRegionWatch: RegionWatch, @unchecked Sendable {
 
     func stop() async {
         pulse.unsubscribeRegion(subId: subId)
-    }
-}
-
-/// Backwards-compatible façade delegating to `WindowStreamPool.shared`.
-enum WindowPulses {
-    static let shared = WindowStreamPool.shared
-
-    static func same(_ a: CGRect, _ b: CGRect) -> Bool {
-        abs(a.minX - b.minX) < 1 && abs(a.minY - b.minY) < 1 && abs(a.width - b.width) < 1 && abs(a.height - b.height) < 1
     }
 }

@@ -465,20 +465,20 @@ public final class ModelPlanner: Planner, @unchecked Sendable {
     public func answer(question: String, observation: String, sessionId: String) async throws -> (String, ModelUsage) {
         let lanes = lanes()
         do {
-            return try await answer(question: question, observation: observation, provider: lanes.primary, failover: lanes.secondary != nil)
+            return try await answer(question: question, observation: observation, sessionId: sessionId, provider: lanes.primary, failover: lanes.secondary != nil)
         } catch {
             guard let second = lanes.secondary, !Task.isCancelled, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { throw error }
-            return try await answer(question: question, observation: observation, provider: second, failover: false)
+            return try await answer(question: question, observation: observation, sessionId: sessionId, provider: second, failover: false)
         }
     }
 
-    private func answer(question: String, observation: String, provider: ChatProvider, failover: Bool) async throws -> (String, ModelUsage) {
+    private func answer(question: String, observation: String, sessionId: String, provider: ChatProvider, failover: Bool) async throws -> (String, ModelUsage) {
         let messages: [[String: Any]] = [
             ["role": "system", "content": "Answer the question about the macOS app described by the observation. Be brief and factual; say \"unknown\" if the observation does not show it."],
             ["role": "user", "content": "<observation>\n\(observation)\n</observation>\n<question>\(question)</question>"],
         ]
         let r = try await client.chat(model: model, messages: messages, maxTokens: 400, temperature: 0.5, reasoningEffort: "none",
-                                      purpose: "answer", deadline: deadline, provider: provider, failover: failover, realtime: realtime)
+                                      purpose: "answer", deadline: deadline, sessionId: sessionId, provider: provider, failover: failover, realtime: realtime)
         return (r.text.trimmingCharacters(in: .whitespacesAndNewlines), r.usage)
     }
 }

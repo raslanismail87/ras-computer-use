@@ -146,30 +146,41 @@ public enum PrivateCopy {
     /// already, or no clone could be made (it then runs as before).
     public static func relaunch() {
         let env = ProcessInfo.processInfo.environment
+        let currentExec = Bundle.main.executableURL?.resolvingSymlinksInPath().path
         if let own = env[variable] {
-            state.lock.withLock {
-                state.sourcePath = env[sourceVariable]
-                state.sourceStamp = env[sourceStampVariable]
-                state.slotIndex = env[slotIndexVariable].flatMap(Int.init)
-            }
-            if let rawFD = env[slotFDVariable], let fd = Int32(rawFD), fd >= 3 {
-                // Keep the lock fd open until process exit (kernel releases flock atomically even on SIGKILL),
-                // and mark CLOEXEC so child processes AND hot-reload `execv` release this slot automatically.
-                _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-                state.lock.withLock { state.heldSlotFD = fd }
+            let ownResolved = URL(fileURLWithPath: own).resolvingSymlinksInPath().path
+            if currentExec == nil || currentExec == ownResolved {
+                state.lock.withLock {
+                    state.sourcePath = env[sourceVariable]
+                    state.sourceStamp = env[sourceStampVariable]
+                    state.slotIndex = env[slotIndexVariable].flatMap(Int.init)
+                }
+                if let rawFD = env[slotFDVariable], let fd = Int32(rawFD), fd >= 3 {
+                    // Keep the lock fd open until process exit (kernel releases flock atomically even on SIGKILL),
+                    // and mark CLOEXEC so child processes AND hot-reload `execv` release this slot automatically.
+                    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+                    state.lock.withLock { state.heldSlotFD = fd }
+                    return
+                }
+                // Legacy per-PID copy: the file must stay while the process runs (macOS checks it on disk before allowing
+                // screen capture) and is unlinked when this process exits.
+                state.lock.withLock { state.ownPath = own }
+                atexit {
+                    if let path = PrivateCopy.state.lock.withLock({ PrivateCopy.state.ownPath }) {
+                        unlink(path)
+                    }
+                }
                 return
             }
-            // Legacy per-PID copy: the file must stay while the process runs (macOS checks it on disk before allowing
-            // screen capture) and is unlinked when this process exits.
-            state.lock.withLock { state.ownPath = own }
-            atexit {
-                if let path = PrivateCopy.state.lock.withLock({ PrivateCopy.state.ownPath }) {
-                    unlink(path)
-                }
-            }
-            return
+            // Descendant process inherited parent's PrivateCopy env vars while running from another binary path:
+            // clear them so we do not touch unrelated fds or unlink the parent's binary, then acquire our own slot.
+            unsetenv(variable)
+            unsetenv(slotFDVariable)
+            unsetenv(sourceVariable)
+            unsetenv(sourceStampVariable)
+            unsetenv(slotIndexVariable)
         }
-        guard let source = Bundle.main.executableURL?.resolvingSymlinksInPath().path else { return }
+        guard let source = currentExec else { return }
         let sourceStamp = stamp(forPath: source)
         state.lock.withLock {
             state.sourcePath = source

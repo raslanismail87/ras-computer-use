@@ -119,7 +119,7 @@ public enum TargetHints {
     }
 
     /// Diagnostic showing what actually holds keyboard focus and which text fields exist in the focused window.
-    public static func focusHint(for target: Target, in snap: Snapshot) -> String? {
+    public static func focusHint(in snap: Snapshot) -> String? {
         var parts: [String] = []
         if let focused = TaskEngine.focusedElement(snap) {
             parts.append("currently focused: \(Resolver.summary(focused, in: snap))")

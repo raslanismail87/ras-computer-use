@@ -163,10 +163,6 @@ public final class WaitHub: @unchecked Sendable {
         lock.withLock { (structuralCounts[app.pid] ?? 0) > mark }
     }
 
-    func windowStructuralEvents(_ app: AppRef) -> Int {
-        lock.withLock { windowStructuralCounts[app.pid] ?? 0 }
-    }
-
     func windowStructuralChanged(_ app: AppRef, since mark: Int) -> Bool {
         lock.withLock { (windowStructuralCounts[app.pid] ?? 0) > mark }
     }

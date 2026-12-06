@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """L0 Engine Micro-Benchmark for RCU 3.0 (repeatable per-cycle raw latency & token profiler).
 
-Compatible with the Cycle 0 JSON schema produced by `/tmp/rcu-prof/scoreboard.py`, so
-`scoreboard.py` can compare Cycle 0 -> Cycle 1 -> Cycle 2 directly.
+Compatible with the Cycle 0 JSON schema so cycle reports can be compared directly across runs.
 
 usage:
   micro_bench.py [--bin PATH] [--cycle LABEL] [--out JSON] [--reps N] [--skip-krita]
@@ -148,18 +147,20 @@ def app_running(bundle):
 def measure_startup(binary, trials=3):
     on_init, off_init = [], []
     tools_bytes = instr_bytes = 0
-    for _ in range(trials):
-        s = MCPProc(binary)
-        h = s.handshake()
-        s.close()
-        on_init.append(h["spawn_to_initialized_ms"])
-        tools_bytes = h["tools_list_bytes"]
-        instr_bytes = h["instructions_bytes"]
+    with tempfile.TemporaryDirectory(prefix="rcu-micro-") as tmp:
+        disabled_copy = os.path.join(tmp, "disabled")
+        for _ in range(trials):
+            s = MCPProc(binary)
+            h = s.handshake()
+            s.close()
+            on_init.append(h["spawn_to_initialized_ms"])
+            tools_bytes = h["tools_list_bytes"]
+            instr_bytes = h["instructions_bytes"]
 
-        s = MCPProc(binary, {"RCU_PRIVATE_COPY": "/tmp/rcu-micro-disabled"})
-        h2 = s.handshake()
-        s.close()
-        off_init.append(h2["spawn_to_initialized_ms"])
+            s = MCPProc(binary, {"RCU_PRIVATE_COPY": disabled_copy})
+            h2 = s.handshake()
+            s.close()
+            off_init.append(h2["spawn_to_initialized_ms"])
     return {
         "private_copy_on_init_ms": round(statistics.median(on_init), 1),
         "private_copy_off_init_ms": round(statistics.median(off_init), 1),
@@ -169,10 +170,10 @@ def measure_startup(binary, trials=3):
 
 
 def measure_suite(binary, reps=3, include_krita=True):
-    scratch = os.path.join(tempfile.gettempdir(), "rcu-micro-scratch.txt")
-    if not os.path.exists(scratch):
-        with open(scratch, "w") as f:
-            f.write("RCU micro-bench scratch line one\nline two\n")
+    tmp_dir = tempfile.TemporaryDirectory(prefix="rcu-micro-suite-")
+    scratch = os.path.join(tmp_dir.name, "rcu-micro-scratch.txt")
+    with open(scratch, "w") as f:
+        f.write("RCU micro-bench scratch line one\nline two\n")
     subprocess.run(["open", "-g", "-a", "Calculator"], check=False)
     subprocess.run(["open", "-g", "-a", "TextEdit", scratch], check=False)
     time.sleep(0.5)
@@ -271,6 +272,7 @@ def measure_suite(binary, reps=3, include_krita=True):
             }
     finally:
         s.close()
+        tmp_dir.cleanup()
     return out
 
 

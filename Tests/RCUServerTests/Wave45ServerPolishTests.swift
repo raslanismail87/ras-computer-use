@@ -4,10 +4,6 @@ import Testing
 @testable import RCUServer
 
 @Suite struct Wave45ServerPolishTests {
-    private func decodeArgs(_ json: String) -> [String: JSONValue] {
-        (try! JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))).object!
-    }
-
     @Test func toolCatalogBudgetsAndDeferredBoundariesUnchanged() throws {
         let always = ToolCatalog.all.filter(\.alwaysLoad)
         let deferred = ToolCatalog.all.filter { !$0.alwaysLoad }

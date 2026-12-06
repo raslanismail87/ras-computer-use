@@ -4,10 +4,6 @@ import Testing
 @testable import RCUServer
 
 @Suite struct Wave3ServerTests {
-    private func decodeArgs(_ json: String) -> [String: JSONValue] {
-        (try! JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))).object!
-    }
-
     @Test func decomposeImageIsDeferredReadOnlyAndValidatesSchema() throws {
         let tool = try #require(ToolCatalog.named("decompose_image"))
         #expect(!tool.alwaysLoad, "decompose_image must be deferred (alwaysLoad: false)")

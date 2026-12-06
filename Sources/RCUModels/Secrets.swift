@@ -1,4 +1,5 @@
 import Foundation
+import RCUCore
 
 /// Resolves model credentials without ever exposing them. Files must be regular, owned by the user, not symlinks and not
 /// readable or writable by group/others.
@@ -90,11 +91,7 @@ public enum Secrets {
     public static func loadConfig(environment: [String: String] = ProcessInfo.processInfo.environment,
                                   home: String = NSHomeDirectory()) -> [String: String] {
         func readSafe(_ path: String) -> String? {
-            var st = stat()
-            guard lstat(path, &st) == 0,
-                  (st.st_mode & S_IFMT) == S_IFREG,
-                  st.st_uid == getuid() else { return nil }
-            return try? String(contentsOfFile: path, encoding: .utf8)
+            try? SafeFile.readUTF8(at: path, maxBytes: 1 << 20, requirePrivateMode: false, allowEnvFile: true)
         }
         var merged: [String: String] = [:]
         if let envText = readSafe(userConfigEnvPath(environment: environment, home: home)) {
@@ -166,15 +163,31 @@ public enum Secrets {
         for path in files {
             searched.append(path)
             guard FileManager.default.fileExists(atPath: path) || isSymlink(path) else { continue }
-            if let reason = unsafeReason(path) {
-                warnings.append("ignored \(path): \(reason)")
-                continue
-            }
-            if let value = parse(path: path, key: variable) {
-                return Resolution(key: value, source: path, searched: searched, warnings: warnings)
+            do {
+                let text = try SafeFile.readUTF8(at: path, maxBytes: 1 << 20, requirePrivateMode: true, allowEnvFile: true)
+                if let value = parse(text: text, key: variable) {
+                    return Resolution(key: value, source: path, searched: searched, warnings: warnings)
+                }
+            } catch let err as SafeFileError {
+                warnings.append("ignored \(path): \(safeFileWarning(err))")
+            } catch {
+                warnings.append("ignored \(path): cannot read")
             }
         }
         return Resolution(key: nil, source: nil, searched: searched, warnings: warnings)
+    }
+
+    private static func safeFileWarning(_ error: SafeFileError) -> String {
+        switch error {
+        case .symlink: return "is a symlink"
+        case .notRegularFile: return "not a regular file"
+        case .wrongOwner: return "not owned by the current user"
+        case .insecurePermissions: return "accessible by group or others (chmod 600)"
+        case .statFailed, .notFound, .openFailed, .emptyPath: return "cannot stat"
+        case .tooLarge: return "file too large"
+        case .invalidUTF8: return "not UTF-8 text"
+        case .environmentFile, .holdsKeys: return "refused"
+        }
     }
 
     static func isSymlink(_ path: String) -> Bool {
@@ -193,8 +206,14 @@ public enum Secrets {
         return nil
     }
 
-    static func parse(path: String, key: String) -> String? {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+    static func parse(path: String, key: String, requirePrivateMode: Bool = false) -> String? {
+        guard let text = try? SafeFile.readUTF8(at: path, maxBytes: 1 << 20, requirePrivateMode: requirePrivateMode, allowEnvFile: true) else {
+            return nil
+        }
+        return parse(text: text, key: key)
+    }
+
+    private static func parse(text: String, key: String) -> String? {
         for raw in text.split(whereSeparator: \.isNewline) {
             var line = raw.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("#") || line.isEmpty { continue }
@@ -211,22 +230,52 @@ public enum Secrets {
         return nil
     }
 
-    /// Copies the key from `source` into the per-user env file (0600, directory 0700). Returns the destination path.
+    /// Copies the key from `source` into the per-user env file (0600, directory 0700) atomically via `rename`.
     @discardableResult
     public static func installUserEnv(from source: String, environment: [String: String] = ProcessInfo.processInfo.environment,
                                       home: String = NSHomeDirectory()) throws -> String {
         let src = (source as NSString).expandingTildeInPath
-        if let reason = unsafeReason(src), reason != "accessible by group or others (chmod 600)" {
-            throw ModelSetupError("refusing to read \(src): \(reason)")
+        let srcText: String
+        do {
+            srcText = try SafeFile.readUTF8(at: src, maxBytes: 1 << 20, requirePrivateMode: false, allowEnvFile: true)
+        } catch let err as SafeFileError {
+            throw ModelSetupError("refusing to read \(src): \(safeFileWarning(err))")
         }
-        guard let value = parse(path: src, key: variable) else { throw ModelSetupError("\(variable) not found in \(src)") }
+        guard let value = parse(text: srcText, key: variable) else { throw ModelSetupError("\(variable) not found in \(src)") }
         let dest = userEnvPath(environment: environment, home: home)
         let dir = (dest as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let tmp = dest + ".tmp"
-        FileManager.default.createFile(atPath: tmp, contents: Data("\(variable)=\(value)\n".utf8), attributes: [.posixPermissions: 0o600])
-        _ = try? FileManager.default.removeItem(atPath: dest)
-        try FileManager.default.moveItem(atPath: tmp, toPath: dest)
+        let tmp = dir + "/.env.\(UUID().uuidString).tmp"
+        let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw ModelSetupError("failed to create temp env file: \(String(cString: strerror(errno)))")
+        }
+        let payload = Data("\(variable)=\(value)\n".utf8)
+        let wrote: Bool = payload.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return true }
+            var remaining = buf.count
+            var offset = 0
+            while remaining > 0 {
+                let n = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    return false
+                }
+                offset += n
+                remaining -= n
+            }
+            return true
+        }
+        let closed = close(fd) == 0
+        guard wrote && closed else {
+            unlink(tmp)
+            throw ModelSetupError("failed to write temp env file")
+        }
+        guard Darwin.rename(tmp, dest) == 0 else {
+            let reason = String(cString: strerror(errno))
+            unlink(tmp)
+            throw ModelSetupError("failed to install \(dest): \(reason)")
+        }
         return dest
     }
 

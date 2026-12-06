@@ -17,7 +17,6 @@ actor WindowStreamPool {
     /// Window server bounds when each pulse was last configured; ScreenCaptureKit's frame can differ by a point or two.
     private var placed: [CGWindowID: CGRect] = [:]
     private var starting: [CGWindowID: Task<WindowPulse?, Never>] = [:]
-    private var lastActionHostTimeNs: [CGWindowID: UInt64] = [:]
     private var sweeper: Task<Void, Never>?
     private var exitHookInstalled = false
 
@@ -104,21 +103,6 @@ actor WindowStreamPool {
         return p.isAnimating(in: region, withinMs: 100)
     }
 
-    /// Records completion of a UI action on `windowId` in the `CMClockGetHostTimeClock()` domain.
-    func noteActionCompleted(windowId: CGWindowID?) {
-        guard let windowId else { return }
-        lastActionHostTimeNs[windowId] = WindowPulse.hostTimeNs()
-    }
-
-    /// Whether the warm stream for `windowId` has already delivered a complete frame strictly newer than the last action.
-    func hasFreshFrame(windowId: CGWindowID) -> Bool {
-        guard let p = existingPulse(windowId: windowId) else { return false }
-        let lastFrame = p.lastFrameHostTimeNs
-        guard lastFrame > 0 else { return false }
-        guard let lastAct = lastActionHostTimeNs[windowId] else { return true }
-        return lastFrame > lastAct
-    }
-
     /// Immediately stops and removes all streams belonging to an exited PID.
     func evict(pid: pid_t) async {
         let doomed = pulses.filter { $0.value.pid == pid }
@@ -126,7 +110,6 @@ actor WindowStreamPool {
             if pulses[id] === p {
                 pulses[id] = nil
                 placed[id] = nil
-                lastActionHostTimeNs[id] = nil
             }
             await p.stop()
         }
@@ -142,7 +125,6 @@ actor WindowStreamPool {
         let active = Array(pulses.values)
         pulses.removeAll()
         placed.removeAll()
-        lastActionHostTimeNs.removeAll()
         for p in active {
             await p.stop()
         }
@@ -224,7 +206,6 @@ actor WindowStreamPool {
             if pulses[id] === p {
                 pulses[id] = nil
                 placed[id] = nil
-                lastActionHostTimeNs[id] = nil
             }
             await p.stop()
         }

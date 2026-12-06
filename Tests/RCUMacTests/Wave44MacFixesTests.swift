@@ -5,16 +5,6 @@ import Testing
 @testable import RCUCore
 @testable import RCUMac
 
-/// Runs synchronous image generation + Vision detection off Swift's cooperative thread pool at utility QoS
-/// so parallel timer tests never contend for cooperative pool threads.
-private func runOffPool<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
-    await withCheckedContinuation { continuation in
-        DispatchQueue.global(qos: .utility).async {
-            continuation.resume(returning: work())
-        }
-    }
-}
-
 private func detectFrameOffPool(
     width: Int,
     height: Int,
@@ -24,32 +14,9 @@ private func detectFrameOffPool(
     windowFrame: ScreenRect
 ) async -> CanvasFrame {
     await runOffPool {
-        let cg = makeW44Image(width: width, height: height, background: background, rects: rects)
+        let cg = makeTestCanvasCGImage(width: width, height: height, background: background, rects: rects)
         return VisionPerception.detectCanvasFrame(cgImage: cg, windowId: windowId, windowFrame: windowFrame)
     }
-}
-
-/// Fast CoreGraphics canvas builder (top-left coordinates) so large `1728×1020` test frames render in < 1 ms in Debug.
-private func makeW44Image(
-    width: Int,
-    height: Int,
-    background: (r: UInt8, g: UInt8, b: UInt8),
-    rects: [(x0: Int, y0: Int, x1: Int, y1: Int, r: UInt8, g: UInt8, b: UInt8)] = []
-) -> CGImage {
-    let ctx = CGContext(
-        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-        space: CGColorSpace(name: CGColorSpace.sRGB)!,
-        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-    )!
-    ctx.setFillColor(red: CGFloat(background.r) / 255, green: CGFloat(background.g) / 255, blue: CGFloat(background.b) / 255, alpha: 1)
-    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    for rect in rects {
-        ctx.setFillColor(red: CGFloat(rect.r) / 255, green: CGFloat(rect.g) / 255, blue: CGFloat(rect.b) / 255, alpha: 1)
-        // Flip top-left test coordinates into CoreGraphics bottom-left coordinates.
-        let cgY = height - rect.y1
-        ctx.fill(CGRect(x: rect.x0, y: cgY, width: rect.x1 - rect.x0, height: rect.y1 - rect.y0))
-    }
-    return ctx.makeImage()!
 }
 
 @Suite(.serialized) struct Wave44MacFixesTests {
@@ -221,12 +188,12 @@ private func makeW44Image(
 
     @Test func compositeOverlaysDrawsPopupsBackToFrontAtRetinaScreenOffset() {
         // Base window: 400×300 pt at screen origin (100, 50), captured at 2× Retina (800×600 px).
-        let baseCG = makeW44Image(width: 800, height: 600, background: (40, 40, 40))
+        let baseCG = makeTestCanvasCGImage(width: 800, height: 600, background: (40, 40, 40))
 
         // Back popup (blue) at top-left quadrant: (140, 70, 120, 80) pt -> px x=80..320, y=40..200 (top-down).
-        let backCG = makeW44Image(width: 240, height: 160, background: (20, 80, 230))
+        let backCG = makeTestCanvasCGImage(width: 240, height: 160, background: (20, 80, 230))
         // Front popup (red) overlapping back popup: (200, 100, 100, 80) pt -> px x=200..400, y=100..260 (top-down).
-        let frontCG = makeW44Image(width: 200, height: 160, background: (225, 35, 45))
+        let frontCG = makeTestCanvasCGImage(width: 200, height: 160, background: (225, 35, 45))
 
         let composited = Capture.compositeOverlays(
             base: baseCG,
@@ -263,19 +230,19 @@ private func makeW44Image(
         let winFrame = ScreenRect(x: 0, y: 0, width: Double(w), height: Double(h))
         // Centered 256×256 white animation canvas (~3.7% of window area): x 736..992, y 382..638.
         let (frame, initialOK, drawnOK, pannedOK): (CanvasFrame, Bool, Bool, Bool) = await runOffPool {
-            let cg = makeW44Image(width: w, height: h, background: (88, 88, 88), rects: [
+            let cg = makeTestCanvasCGImage(width: w, height: h, background: (88, 88, 88), rects: [
                 (736, 382, 992, 638, 252, 252, 252),
             ])
             let frame = VisionPerception.detectCanvasFrame(cgImage: cg, windowId: 4401, windowFrame: winFrame)
             let initOK = VisionPerception.verifyCanvasBorder(cgImage: cg, frame: frame)
             // Painting an animation ball inside the 256×256 sheet keeps the border valid.
-            let drawnCG = makeW44Image(width: w, height: h, background: (88, 88, 88), rects: [
+            let drawnCG = makeTestCanvasCGImage(width: w, height: h, background: (88, 88, 88), rects: [
                 (736, 382, 992, 638, 252, 252, 252),
                 (820, 460, 900, 540, 220, 40, 40),
             ])
             let dOK = VisionPerception.verifyCanvasBorder(cgImage: drawnCG, frame: frame)
             // Panning the 256×256 sheet by 40 px invalidates the live border guard.
-            let pannedCG = makeW44Image(width: w, height: h, background: (88, 88, 88), rects: [
+            let pannedCG = makeTestCanvasCGImage(width: w, height: h, background: (88, 88, 88), rects: [
                 (776, 422, 1032, 678, 252, 252, 252),
             ])
             let pOK = VisionPerception.verifyCanvasBorder(cgImage: pannedCG, frame: frame)
@@ -383,7 +350,7 @@ private func makeW44Image(
 
         // Mutate toolbar/timeline spinbox pixels across all 4 corners dramatically.
         let results: [(same: Bool, jitter: Bool, resizedW: Bool, resizedH: Bool)] = await runOffPool {
-            let editedCG = makeW44Image(width: w, height: h, background: (245, 245, 245), rects: [
+            let editedCG = makeTestCanvasCGImage(width: w, height: h, background: (245, 245, 245), rects: [
                 (0, 0, w, 120, 30, 160, 240),
                 (0, 600, w, h, 220, 60, 30),
             ])

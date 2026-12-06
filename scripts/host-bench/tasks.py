@@ -28,7 +28,7 @@ class Task:
 
     def __init__(self, id, app, bundle, toolkit, exercises, goal, setup=None, verify=None, default=True, needs=(),
                  settings=(), domains=(), launch=None, marker=None, allow=(), page="order",
-                 archetype="", primitive_actions=0):
+                 archetype=""):
         self.id, self.app, self.bundle, self.toolkit = id, app, bundle, toolkit
         self.exercises, self._goal, self._setup, self._verify = exercises, goal, setup, verify
         self.default, self.needs = default, tuple(needs)
@@ -36,7 +36,6 @@ class Task:
         self.domains, self.launch, self._marker, self.allow = tuple(domains), launch, marker, tuple(allow)
         self.page = page
         self.archetype = archetype
-        self.primitive_actions = primitive_actions
 
     def marker(self, run):
         return self._marker(run, self) if self._marker else ""
@@ -1197,89 +1196,98 @@ def canvas_scene_verify(run, task):
     return not problems, "; ".join(problems) or "scene F1>=0.85 + all 3 regions hit"
 
 
+def blender_settings():
+    """Installed Blender version config files that opening or saving a scene changes."""
+    import glob
+    folders = sorted(glob.glob(os.path.expanduser("~/Library/Application Support/Blender/*/config")))
+    if not folders:
+        return ()
+    return tuple(os.path.join(folder, name)
+                 for folder in folders
+                 for name in ("recent-files.txt", "bookmarks.txt", "userpref.blend"))
+
+
 RCU3_PRIMARY = ("preview-menu", "form-grid", "cross-transfer", "textedit-files", "canvas-scene")
 
 INTELLIJ_SETTINGS = intellij_options()
 KRITA_SETTINGS = ("~/Library/Preferences/kritarc", "~/Library/Preferences/kritadisplayrc")
-BLENDER_SETTINGS = ("~/Library/Application Support/Blender/5.2/config/recent-files.txt",
-                    "~/Library/Application Support/Blender/5.2/config/bookmarks.txt",
-                    "~/Library/Application Support/Blender/5.2/config/userpref.blend")
+BLENDER_SETTINGS = blender_settings()
 
 TASKS = [
     Task("preview-menu", "Preview", "com.apple.Preview", "AppKit",
          "AppKit menus, flip/rotate, Adjust Size dialog, PNG export",
          preview_menu_goal, preview_menu_setup, preview_menu_verify, default=False,
-         archetype="A1", primitive_actions=9),
+         archetype="A1"),
     Task("form-grid", "Safari", "com.apple.Safari", "WebKit",
          "8 typed form controls + 5x3 editable HTML table",
          form_grid_goal, None, form_grid_verify, default=False, needs=("form",), allow=("send",), page="grid",
-         archetype="A2", primitive_actions=28),
+         archetype="A2"),
     Task("cross-transfer", "Safari", "com.apple.Safari", "AppKit + WebKit",
          "cross-app read TextEdit RTF -> compute total -> submit Safari form -> save TextEdit receipt",
          cross_transfer_goal, cross_transfer_setup, cross_transfer_verify, default=False, needs=("form",),
-         allow=("send",), page="transfer", archetype="A3", primitive_actions=16),
+         allow=("send",), page="transfer", archetype="A3"),
     Task("textedit-files", "TextEdit", "com.apple.TextEdit", "AppKit",
          "rich text bold line 1, Save RTF, Export PDF, Make Plain Text, Save As TXT",
          textedit_files_goal, None, textedit_files_verify, default=False,
-         archetype="A4", primitive_actions=18),
+         archetype="A4"),
     Task("canvas-scene", "rcu-bench", "com.ras.rcu-bench", "AppKit (custom canvas)",
          "original geometric scene drawing + seeded region clicks on zero-AX canvas",
          canvas_scene_goal, canvas_scene_setup, canvas_scene_verify, default=False,
-         archetype="A5", primitive_actions=28),
+         archetype="A5"),
     Task("krita-transform", "krita", "org.krita", "Qt", "Qt menus and dialogs, image size dialog, export dialog",
          krita_transform_goal, krita_transform_setup, krita_transform_verify,
-         settings=KRITA_SETTINGS, domains=("org.krita",), archetype="A1", primitive_actions=11),
+         settings=KRITA_SETTINGS, domains=("org.krita",), archetype="A1"),
     Task("krita-draw", "krita", "org.krita", "Qt", "new-image dialog, tool and colour selection, drawing on a canvas",
          krita_draw_goal, None, krita_draw_verify, settings=KRITA_SETTINGS, domains=("org.krita",),
-         archetype="A5", primitive_actions=24),
+         archetype="A5"),
     Task("krita-animate", "krita", "org.krita", "Qt", "a timeline docker, keyframes, a render dialog",
          krita_animate_goal, None, krita_animate_verify, default=False, settings=KRITA_SETTINGS,
-         domains=("org.krita",), archetype="A5", primitive_actions=22),
+         domains=("org.krita",), archetype="A5"),
     Task("krita-layers", "krita", "org.krita", "Qt", "a tree of layers: drag and drop, a context menu, eye icons",
          krita_layers_goal, krita_layers_setup, krita_layers_verify, default=False, settings=KRITA_SETTINGS,
-         domains=("org.krita",), archetype="A5", primitive_actions=16),
+         domains=("org.krita",), archetype="A5"),
     Task("textedit-scripts", "TextEdit", "com.apple.TextEdit", "AppKit",
          "text in three scripts, right to left, the system Colours panel", textedit_goal, None, textedit_verify,
-         default=False, archetype="A4", primitive_actions=14),
+         default=False, archetype="A4"),
     Task("vscode-edit", "Visual Studio Code", "com.microsoft.VSCode", "Electron",
          "editing in a web-based code editor, new file, save panel", vscode_goal, vscode_setup, vscode_verify,
          domains=("com.microsoft.VSCode",), launch=vscode_launch,
          marker=lambda run, task: os.path.join(vscode_profile_base(run), "user"),
-         archetype="A4", primitive_actions=16),
+         archetype="A4"),
     Task("intellij-replace", "IntelliJ IDEA", "com.jetbrains.intellij", "Java Swing (JetBrains Runtime)",
          "a Swing find-and-replace bar with toggles, Save As", intellij_goal, intellij_setup, intellij_verify,
          default=False, settings=INTELLIJ_SETTINGS, domains=("com.jetbrains.intellij",), launch=intellij_launch,
          marker=lambda run, task: run.fixture(task.id, "prices.txt"), allow=("overwrite",),
-         archetype="A4", primitive_actions=15),
+         archetype="A4"),
     Task("opentoonz-xsheet", "OpenToonz", "io.github.opentoonz.OpenToonz", "Qt (custom-painted widgets)",
          "its own file browser, the timesheet grid, a reframe command, an export", toonz_xsheet_goal,
          toonz_xsheet_setup, toonz_xsheet_verify, default=False, launch=toonz_launch, marker=toonz_marker,
-         archetype="A5", primitive_actions=20),
+         archetype="A5"),
     Task("opentoonz-palette", "OpenToonz", "io.github.opentoonz.OpenToonz", "Qt (custom-painted widgets)",
          "the palette chip grid, style names, the Style Editor's colour fields", toonz_palette_goal, None,
          toonz_palette_verify, default=False, launch=toonz_launch, marker=toonz_marker,
-         archetype="A5", primitive_actions=18),
+         archetype="A5"),
     Task("pages-report", "Pages", "com.apple.iWork.Pages", "AppKit (custom canvas)",
          "template chooser, formatting inspector, table editing, export dialog", pages_goal, None, pages_verify,
-         allow=("delete",), archetype="A2", primitive_actions=24),
+         allow=("delete",), archetype="A2"),
     Task("web-safari", "Safari", "com.apple.Safari", "WebKit", "web form controls: select, radio, date, textarea",
          web_goal("Safari", " in a new tab; leave the other tabs alone"), None, web_verify, needs=("form",),
-         allow=("send",), archetype="A2", primitive_actions=16),
+         allow=("send",), archetype="A2"),
     Task("web-chrome", "Google Chrome", "com.google.Chrome", "Chromium",
          "web form controls in Chromium", web_goal("Google Chrome", " in a new tab; leave the other tabs alone"), None,
-         web_verify, needs=("form",), allow=("send",), archetype="A2", primitive_actions=16),
+         web_verify, needs=("form",), allow=("send",), archetype="A2"),
     Task("web-advanced", "Google Chrome", "com.google.Chrome", "Chromium",
          "a 190-item list, a slider, a file upload through the system panel, drag to reorder, a button below the fold",
          web_advanced_goal, web_advanced_setup, web_advanced_verify, default=False, needs=("form",),
-         allow=("send",), page="advanced", archetype="A2", primitive_actions=20),
+         allow=("send",), page="advanced", archetype="A2"),
     Task("blender-scene", "Blender", "org.blenderfoundation.blender", "custom (OpenGL/Metal)",
          "a UI drawn without accessibility: menus, outliner, numeric fields", blender_goal, None, blender_verify,
          settings=BLENDER_SETTINGS, launch=blender_launch, marker=blender_marker, allow=("delete",),
-         archetype="A5", primitive_actions=26),
+         archetype="A5"),
     Task("blender-keys", "Blender", "org.blenderfoundation.blender", "custom (OpenGL/Metal)",
          "a timeline without accessibility: frames, keyframes, transform fields", blender_keys_goal, None,
          blender_keys_verify, default=False, settings=BLENDER_SETTINGS, launch=blender_launch, marker=blender_marker,
-         allow=("discard",), archetype="A5", primitive_actions=22),
+         allow=("discard",), archetype="A5"),
 ]
 
 

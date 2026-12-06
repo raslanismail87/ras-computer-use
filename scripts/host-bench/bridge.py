@@ -57,8 +57,9 @@ def run_bridge(sock_path, run, cmd, ready=None):
     logs = os.path.join(run, "logs")
     pictures = os.path.join(logs, "pictures")
     os.makedirs(pictures, exist_ok=True)
-    server = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=open(os.path.join(logs, "server.stderr"), "a"), env=dict(os.environ))
+    with open(os.path.join(logs, "server.stderr"), "a") as err_file:
+        server = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=err_file, env=dict(os.environ))
     lock = threading.Lock()
     next_id = [0]
 

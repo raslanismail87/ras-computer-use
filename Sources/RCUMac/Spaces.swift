@@ -34,7 +34,12 @@ enum Spaces {
         while DispatchTime.now().uptimeNanoseconds < deadline {
             if Background.window(away)?.onScreen == true { return }
             try OperationContext.checkLive()
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            } catch {
+                try OperationContext.checkLive()
+                throw error
+            }
         }
         throw DesktopError.failed("the window of \(name) stayed on another Space after \(name) was chosen in the Dock; "
                                   + "Mission Control's setting to switch to a Space with the app's open windows may be off")

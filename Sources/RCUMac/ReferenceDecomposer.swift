@@ -68,54 +68,39 @@ public enum ReferenceDecomposer {
             throw Failure("\(path) is inside a credential directory; it is not read")
         }
 
-        let fd = open(expanded, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else {
-            let code = errno
-            if code == ELOOP {
+        let data: Data
+        do {
+            data = try SafeFile.readData(at: path, maxBytes: maxImageBytes, keyFiles: keyFiles)
+        } catch let err as SafeFileError {
+            switch err {
+            case .emptyPath:
+                throw Failure("the image path is empty")
+            case .environmentFile:
+                throw Failure("\(path) is an environment file; it is not read")
+            case .symlink:
                 throw Failure("\(path) is a symbolic link; give the path of the image file itself")
-            }
-            if code == ENOENT {
+            case .notFound:
                 throw Failure("\(path) does not exist")
+            case .openFailed(_, let reason):
+                throw Failure("\(path) cannot be opened: \(reason)")
+            case .statFailed:
+                throw Failure("\(path) cannot be inspected")
+            case .notRegularFile:
+                throw Failure("\(path) is not a regular file")
+            case .wrongOwner:
+                throw Failure("\(path) is not owned by you")
+            case .insecurePermissions:
+                throw Failure("\(path) has unsafe permissions")
+            case .holdsKeys:
+                throw Failure("\(path) holds model keys; it is not read")
+            case .tooLarge:
+                throw Failure("\(path) is larger than \(maxImageBytes >> 20) MB")
+            case .invalidUTF8:
+                throw Failure("\(path) could not be read")
             }
-            throw Failure("\(path) cannot be opened: \(String(cString: strerror(code)))")
         }
-
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var info = stat()
-        guard fstat(fd, &info) == 0 else {
-            throw Failure("\(path) cannot be inspected")
-        }
-        guard info.st_mode & S_IFMT == S_IFREG else {
-            throw Failure("\(path) is not a regular file")
-        }
-        guard info.st_uid == getuid() else {
-            throw Failure("\(path) is not owned by you")
-        }
-
-        let holdsKeys = keyFiles.contains { keyFile in
-            var key = stat()
-            return stat((keyFile as NSString).expandingTildeInPath, &key) == 0
-                && key.st_dev == info.st_dev
-                && key.st_ino == info.st_ino
-        }
-        guard !holdsKeys else {
-            throw Failure("\(path) holds model keys; it is not read")
-        }
-
-        let tooLarge = Failure("\(path) is larger than \(maxImageBytes >> 20) MB")
-        guard info.st_size > 0 else {
-            throw Failure("\(path) is empty")
-        }
-        guard info.st_size <= maxImageBytes else {
-            throw tooLarge
-        }
-
-        let data = (try? handle.read(upToCount: maxImageBytes + 1)) ?? Data()
         guard !data.isEmpty else {
-            throw Failure("\(path) could not be read")
-        }
-        guard data.count <= maxImageBytes else {
-            throw tooLarge
+            throw Failure("\(path) is empty")
         }
         return data
     }
@@ -296,10 +281,10 @@ public enum ReferenceDecomposer {
                 workLuma[p] = a == 255 ? luma : luma * (255.0 / Float(a))
             }
         }
-        var labels = [Int](repeating: 0, count: totalPixels)
+        var labels = [Int](repeating: -1, count: totalPixels)
         var counts = [Int](repeating: 0, count: palette.count)
 
-        // Exact-or-nearest palette index assignment per pixel.
+        // Exact-or-nearest palette index assignment per pixel (skipping transparent background pixels).
         var exactLookup: [UInt32: Int] = [:]
         exactLookup.reserveCapacity(palette.count)
         for (idx, c) in palette.enumerated() {
@@ -309,6 +294,8 @@ public enum ReferenceDecomposer {
 
         for p in 0..<totalPixels {
             let i = p * 4
+            let a = workRGBA?[i + 3] ?? rgba[i + 3]
+            guard a >= 128 else { continue }
             let r = rgba[i], g = rgba[i + 1], b = rgba[i + 2]
             let key = (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
             let idx: Int
@@ -875,7 +862,7 @@ public enum ReferenceDecomposer {
             }
 
             // Simplify in pixel space while preserving per-vertex pressures.
-            let keptIndices = rdpSimplifyIndices(rawPts, epsilon: 1.5)
+            let keptIndices = CurveFitter.rdpSimplifyIndices(rawPts, epsilon: 1.5)
             let simpPts = keptIndices.map { rawPts[$0] }
             let simpPress = keptIndices.map { rawPressures[$0] }
             guard simpPts.count >= 2 else { continue }
@@ -1310,7 +1297,7 @@ public enum ReferenceDecomposer {
         let request = VNDetectContoursRequest()
         request.maximumImageDimension = 1024
         request.contrastAdjustment = 1.5
-        request.detectsDarkOnLight = true
+        request.detectsDarkOnLight = VisionPerception.estimateMedianLuma(cgImage) >= 128
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         do {
@@ -1427,50 +1414,6 @@ public enum ReferenceDecomposer {
         CGImageDestinationAddImage(dest, target, opts as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return out as Data
-    }
-
-    private static func rdpSimplifyIndices(_ points: [ScreenPoint], epsilon: Double) -> [Int] {
-        guard points.count > 2, epsilon > 0 else { return Array(points.indices) }
-        let epsSq = epsilon * epsilon
-        var keep = [Bool](repeating: false, count: points.count)
-        keep[0] = true
-        keep[points.count - 1] = true
-
-        var stack: [(Int, Int)] = [(0, points.count - 1)]
-        while let (start, end) = stack.popLast() {
-            if end <= start + 1 { continue }
-            let a = points[start]
-            let b = points[end]
-            let dx = b.x - a.x
-            let dy = b.y - a.y
-            let lenSq = dx * dx + dy * dy
-            var maxDistSq = -1.0
-            var maxIdx = start
-
-            for i in (start + 1)..<end {
-                let p = points[i]
-                let dSq: Double
-                if lenSq <= 1e-18 {
-                    let ex = p.x - a.x, ey = p.y - a.y
-                    dSq = ex * ex + ey * ey
-                } else {
-                    let t = max(0.0, min(1.0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
-                    let ex = p.x - (a.x + t * dx)
-                    let ey = p.y - (a.y + t * dy)
-                    dSq = ex * ex + ey * ey
-                }
-                if dSq > maxDistSq {
-                    maxDistSq = dSq
-                    maxIdx = i
-                }
-            }
-            if maxDistSq > epsSq {
-                keep[maxIdx] = true
-                stack.append((start, maxIdx))
-                stack.append((maxIdx, end))
-            }
-        }
-        return points.indices.filter { keep[$0] }
     }
 
     private static func splitWithPressuresAtCorners(

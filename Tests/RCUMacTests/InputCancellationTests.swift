@@ -157,10 +157,15 @@ final class EventLog: @unchecked Sendable {
 
     @Test func routingNeverPicksAWindowBySize() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        for f in ["MacDesktop.swift", "EffectProbe.swift", "Input.swift"] {
-            let text = try String(contentsOf: root.appendingPathComponent("Sources/RCUMac/\(f)"), encoding: .utf8)
-            #expect(!text.contains("largestWindowId"), "\(f) routes input to the largest window")
+        let macDir = root.appendingPathComponent("Sources/RCUMac")
+        let enumerator = try #require(FileManager.default.enumerator(at: macDir, includingPropertiesForKeys: nil))
+        var checked = 0
+        for case let url as URL in enumerator where url.pathExtension == "swift" {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            #expect(!text.contains("largestWindowId"), "\(url.lastPathComponent) routes input to the largest window")
+            checked += 1
         }
+        #expect(checked >= 10)
     }
 }
 

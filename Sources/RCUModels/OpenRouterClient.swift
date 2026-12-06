@@ -206,8 +206,6 @@ public final class OpenRouterClient: @unchecked Sendable {
 
     // MARK: Chat completions (Mercury)
 
-    static func chatPath(_ provider: ChatProvider) -> String { provider == .inception ? "v1/chat/completions" : "api/v1/chat/completions" }
-
     func chatPath(for provider: ChatProvider) -> String {
         if provider == .inception { return "v1/chat/completions" }
         if isLocalOpenAI {
@@ -242,14 +240,15 @@ public final class OpenRouterClient: @unchecked Sendable {
     /// `failover` says another route can take the call: a rate limit then fails at once instead of being waited out.
     /// `realtime` asks the direct API to favour the time to the first answer token.
     public func chat(model: String, messages: [[String: Any]], maxTokens: Int, temperature: Double, reasoningEffort: String?,
-                     purpose: String, deadline: TimeInterval, route: Int = 0, provider: ChatProvider = .openRouter,
+                     purpose: String, deadline: TimeInterval, route: Int = 0, sessionId: String? = nil, provider: ChatProvider = .openRouter,
                      failover: Bool = false, realtime: Bool = false) async throws -> ChatResult {
         let direct = provider == .inception
         let local = isLocalOpenAI && !direct
         let requestedModel = local ? model : Self.routedModel(model, provider)
+        let effectiveSessionId = sessionId.flatMap { $0.isEmpty ? nil : $0 } ?? self.sessionId
         let body = try Self.chatBody(model: requestedModel, messages: messages, maxTokens: maxTokens, temperature: temperature,
                                      reasoningEffort: reasoningEffort, provider: provider,
-                                     sessionId: route == 0 ? sessionId : "\(sessionId)-h\(route)", realtime: realtime, localOpenAI: local)
+                                     sessionId: route == 0 ? effectiveSessionId : "\(effectiveSessionId)-h\(route)", realtime: realtime, localOpenAI: local)
         let routedPurpose = (route == 0 ? purpose : purpose + ".hedge") + (direct ? ".inception" : "")
         let (obj, usage) = try await post(path: chatPath(for: provider), body: body, model: requestedModel,
                                           purpose: routedPurpose, deadline: deadline, session: route == 0 ? session : hedgeSession,

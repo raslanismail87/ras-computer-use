@@ -77,10 +77,12 @@ enum RowHighlight {
         for y in Swift.stride(from: y0, to: y1, by: 2) {
             for x in Swift.stride(from: x0, to: x1, by: 2) {
                 let i = (y * img.width + x) * 4
+                guard i >= 0 && i + 2 < img.pixels.count else { continue }
                 sum[0] += Double(img.pixels[i]); sum[1] += Double(img.pixels[i + 1]); sum[2] += Double(img.pixels[i + 2])
                 n += 1
             }
         }
+        guard n > 0 else { return nil }
         return sum.map { $0 / n }
     }
 

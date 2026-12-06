@@ -23,8 +23,6 @@ enum Models {
         }
     }
 
-    static func judge() throws -> DecisionJudge { DecisionJudge(client: try client()) }
-
     /// Every file a model key may be kept in (the places `Secrets` searches). They are told apart from other files
     /// by what file they are, not by their names, and are never opened here.
     static func keyFiles(environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
@@ -85,6 +83,7 @@ struct Ask: AsyncParsableCommand {
             throw ValidationError("remote images are disabled by RCU_NO_REMOTE_IMAGES (enable RCU_LOCAL_JUDGE=1 on macOS 27+ for offline local evaluation)")
         }
         let target = try await desktop.resolveApp(app)
+        if let refusal = AppAccess.refusal(target, safety: SafetyGate()) { throw ValidationError(refusal.text) }
         let t0 = DispatchTime.now()
         let cap = try await desktop.capture(.window(target, windowId: await focusedWindowId(target)))
         let jpeg = try desktop.encodeJPEG(cap, maxSide: maxSide, quality: 0.8)
@@ -94,7 +93,10 @@ struct Ask: AsyncParsableCommand {
         for (i, c) in choice.enumerated() {
             let parts = c.split(separator: "|", maxSplits: 1).map(String.init)
             guard parts.count == 2 else { throw ValidationError("choice must be 'question|a,b,c'") }
-            let opts = Dictionary(uniqueKeysWithValues: parts[1].split(separator: ",").map { (String($0).trimmingCharacters(in: .whitespaces), String($0).trimmingCharacters(in: .whitespaces)) })
+            let opts = Dictionary(
+                parts[1].split(separator: ",").map { (String($0).trimmingCharacters(in: .whitespaces), String($0).trimmingCharacters(in: .whitespaces)) },
+                uniquingKeysWith: { a, _ in a }
+            )
             questions.append(.choice("c\(i + 1)", parts[0], opts))
         }
         guard !questions.isEmpty else { throw ValidationError("give at least one --yes or --choice") }

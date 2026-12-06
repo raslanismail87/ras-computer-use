@@ -4,10 +4,6 @@ import Testing
 @testable import RCUServer
 
 @Suite struct Wave42ServerTests {
-    private func decodeArgs(_ json: String) -> [String: JSONValue] {
-        (try! JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))).object!
-    }
-
     @Test func lookArgumentsParsesCompareAndRejectsEmptyPath() throws {
         let valid = try GoalArguments.lookOptions(decodeArgs(#"{"app":"Krita","compare":"/tmp/ref.png"}"#))
         #expect(valid.compare == "/tmp/ref.png")

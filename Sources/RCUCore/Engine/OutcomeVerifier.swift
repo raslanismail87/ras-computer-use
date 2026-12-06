@@ -202,14 +202,19 @@ extension TaskEngine {
         return nil
     }
 
+    /// True only when an out-of-process macOS native AppKit file panel (`NSSavePanel` / `NSOpenPanel`) is open.
+    /// Used for delivery/queue barriers (`pressThroughQueue`, `needsPointerClick`, and native replace-sheet handling),
+    /// where in-process non-native Qt/Electron/JVM Save dialogs still need pointer clicks and queue ordering.
+    static func nativePanelInFront(_ snap: Snapshot) -> Bool {
+        snap.elements.contains(where: { $0.identifier == "saveAsNameTextField" || $0.identifier.map(SystemDialogs.savePanelIdentifiers.contains) == true })
+            || SystemDialogs.openPanelWindow(in: snap) != nil
+    }
+
     /// A native file panel (or non-native Save/Export dialog) takes the input in front of the document: what a step
     /// enters there (another file's path, its format) does not edit the document. Other sheets and dialogs (cell
     /// formats, page setup) do edit it.
     static func panelInFront(_ snap: Snapshot) -> Bool {
-        if snap.elements.contains(where: { $0.identifier == "saveAsNameTextField" || $0.identifier.map(SystemDialogs.savePanelIdentifiers.contains) == true })
-            || SystemDialogs.openPanelWindow(in: snap) != nil {
-            return true
-        }
+        if nativePanelInFront(snap) { return true }
         // Non-native Save/Export dialogs (Qt, Electron, LibreOffice): blocking dialog or sheet explicitly titled
         // Save/Export with an editable text field and a Save/Export confirm button.
         let saveWords = ["save", "save as", "export", "speichern", "sichern", "exportieren"]

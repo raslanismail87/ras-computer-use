@@ -89,7 +89,7 @@ def extent(picture, test, region=(0, 0, 1, 1)):
     p = picture
     x0, y0, x1, y1 = (int(region[0] * p.width), int(region[1] * p.height),
                       int(region[2] * p.width), int(region[3] * p.height))
-    xs, ys, n = [], [], 0
+    n = 0
     left = top = 1 << 30
     right = bottom = -1
     for y in range(y0, y1):
@@ -296,12 +296,20 @@ class RtfDocument:
             return None
         depth = 0
         for j in range(i, len(self.source)):
-            if self.source[j] == "{" and self.source[j - 1] != "\\":
-                depth += 1
-            elif self.source[j] == "}" and self.source[j - 1] != "\\":
-                depth -= 1
-                if depth == 0:
-                    return self.source[i + len(keyword) + 1:j]
+            ch = self.source[j]
+            if ch == "{" or ch == "}":
+                backslashes = 0
+                k = j - 1
+                while k >= 0 and self.source[k] == "\\":
+                    backslashes += 1
+                    k -= 1
+                if backslashes % 2 == 0:
+                    if ch == "{":
+                        depth += 1
+                    else:
+                        depth -= 1
+                        if depth == 0:
+                            return self.source[i + len(keyword) + 1:j]
         return None
 
     def _colour_table(self):

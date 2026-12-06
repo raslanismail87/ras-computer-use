@@ -106,21 +106,40 @@ enum PlannerPrompt {
         var qtOrElectron: Bool { header.contains("toolkit: qt") || header.contains("toolkit: electron") }
         /// The goal asks for something the app shows (find, read, report): the answer may already be in view.
         var question: Bool { TaskEngine.asksForInformation(goal) }
-        var finder: Bool { header.contains("(com.apple.finder)") }
+        var finder: Bool {
+            header.contains("(com.apple.finder)")
+                || header.range(of: #"^app: finder(?:\s|$)"#, options: .regularExpression) != nil
+        }
         var web: Bool { header.contains("content: web page") }
-        var table: Bool { cells || shows(" AXTable") }
+        var table: Bool {
+            cells || shows(" AXTable")
+                || observation.range(of: #"(?m)^\s*e\d+\s+table\b"#, options: .regularExpression) != nil
+        }
         /// A grid of cells for certain. A table without cell elements can be a plain list: it gets the rules, which
         /// cost little, but does not take an example's place.
-        var cells: Bool { shows(" AXCell") || rowLines || asksForTable }
-        /// A table rendered row by row (`e12 AXRow 3: …`, `row 2: …`, `rows 4-8 empty: …`).
-        var rowLines: Bool { observation.range(of: #"(?m)^\s*(e\d+ AXRow \d+[^\n:]*|rows? \d+(-\d+)?( empty)?):"#, options: .regularExpression) != nil }
+        var cells: Bool {
+            shows(" AXCell")
+                || observation.range(of: #"(?m)^\s*e\d+\s+cell\b"#, options: .regularExpression) != nil
+                || rowLines || asksForTable
+        }
+        /// A table rendered row by row (`e12 AXRow 3: …`, `e12 r3: …`, `row 2: …`, `rows 4-8 empty: …`).
+        var rowLines: Bool { observation.range(of: #"(?m)^\s*(e\d+ (?:AXRow \d+|r\d+\*?)[^\n:]*|rows? \d+(-\d+)?( empty)?):"#, options: .regularExpression) != nil }
         var asksForTable: Bool { asks(#"\b(tables?|spreadsheets?|cells?|rows?|columns?|csv|tsv|tabellen?|zellen?|spalten?)\b"#) }
-        var text: Bool { shows(" AXTextArea") }
+        var text: Bool {
+            shows(" AXTextArea")
+                || observation.range(of: #"(?m)^\s*e\d+\s+area\b"#, options: .regularExpression) != nil
+        }
         var plainText: Bool { text && asks(#"\.txt\b|\bplain text\b|\breine[nr]? text\b"#) }
-        var colour: Bool { shows(" AXColorWell") || asks(##"#[0-9a-f]{6}\b|\bcolou?rs?\b|\bfarben?\b"##) }
+        var colour: Bool {
+            shows(" AXColorWell")
+                || observation.range(of: #"(?m)^\s*e\d+\s+color\b"#, options: .regularExpression) != nil
+                || asks(##"#[0-9a-f]{6}\b|\bcolou?rs?\b|\bfarben?\b"##)
+        }
         var files: Bool {
             asks(#"(^|[\s"“'(])[~/][^\s"”']+|\b(sav\w*|export\w*|open\w*|import\w*|speicher\w*|sicher\w*|exportier\w*|öffne\w*)\b"#)
-                || shows(" AXSheet") || shows("Save As") || shows("Sichern unter")
+                || shows(" AXSheet")
+                || observation.range(of: #"(?m)^\s*e\d+\s+sheet\b"#, options: .regularExpression) != nil
+                || shows("Save As") || shows("Sichern unter")
         }
         var lists: Bool { finder || asks(#"\b(renam\w*|umbenenn\w*|benenn\w*)\b"#) }
         var keypad: Bool {

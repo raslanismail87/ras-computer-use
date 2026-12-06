@@ -59,9 +59,9 @@ public enum CurveFitter {
 
     // MARK: - 1. Ramer-Douglas-Peucker Simplification
 
-    /// Simplifies a polyline with iterative Ramer-Douglas-Peucker within perpendicular tolerance `epsilon`.
-    public static func rdpSimplify(_ points: [ScreenPoint], epsilon: Double) -> [ScreenPoint] {
-        guard points.count > 2, epsilon > 0 else { return points }
+    /// Returns the kept point indices of an iterative Ramer-Douglas-Peucker simplification within perpendicular tolerance `epsilon`.
+    public static func rdpSimplifyIndices(_ points: [ScreenPoint], epsilon: Double) -> [Int] {
+        guard points.count > 2, epsilon > 0 else { return Array(points.indices) }
 
         let epsSq = epsilon * epsilon
         var keep = [Bool](repeating: false, count: points.count)
@@ -91,12 +91,18 @@ public enum CurveFitter {
             }
         }
 
-        var result: [ScreenPoint] = []
+        var result: [Int] = []
         result.reserveCapacity(points.count)
         for i in points.indices where keep[i] {
-            result.append(points[i])
+            result.append(i)
         }
         return result
+    }
+
+    /// Simplifies a polyline with iterative Ramer-Douglas-Peucker within perpendicular tolerance `epsilon`.
+    public static func rdpSimplify(_ points: [ScreenPoint], epsilon: Double) -> [ScreenPoint] {
+        guard points.count > 2, epsilon > 0 else { return points }
+        return rdpSimplifyIndices(points, epsilon: epsilon).map { points[$0] }
     }
 
     // MARK: - 2. Corner Splitting
@@ -546,7 +552,7 @@ public enum CurveFitter {
         return out
     }
 
-    private static func pointToSegmentDistanceSq(_ p: ScreenPoint, _ a: ScreenPoint, _ b: ScreenPoint) -> Double {
+    public static func pointToSegmentDistanceSq(_ p: ScreenPoint, _ a: ScreenPoint, _ b: ScreenPoint) -> Double {
         let dx = b.x - a.x
         let dy = b.y - a.y
         let lenSq = dx * dx + dy * dy

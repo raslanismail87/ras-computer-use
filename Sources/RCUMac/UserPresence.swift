@@ -37,19 +37,21 @@ enum UserPresence {
         return .infinity
     }
 
-    static func waitUntilIdle(minIdle: Double = minIdle, timeout: Double = maxWait) async -> Bool {
-        await idleWait(minIdle: minIdle, timeout: timeout).idle
-    }
-
     /// Waits (bounded) until the person has paused: `idle` when they did, `waited` when they were using the mouse or
-    /// keyboard as the wait began.
+    /// keyboard as the wait began. Exits promptly if the task is cancelled or the active operation is revoked.
     static func idleWait(minIdle: Double = minIdle, timeout: Double = maxWait, enabled: Bool = enabled,
                          sinceInput: @Sendable () -> Double = { secondsSinceUserInput() }) async -> (idle: Bool, waited: Bool) {
         guard enabled else { return (true, false) }
         if sinceInput() >= minIdle { return (true, false) }
         let deadline = now() + timeout
         while now() < deadline {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            if Task.isCancelled || OperationContext.current?.signal.isRevoked == true { return (false, true) }
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            } catch {
+                return (false, true)
+            }
+            if OperationContext.current?.signal.isRevoked == true { return (false, true) }
             if sinceInput() >= minIdle { return (true, true) }
         }
         return (false, true)

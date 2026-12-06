@@ -67,8 +67,17 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
         config.showsCursor = false
         let stream = SCStream(filter: filter, configuration: config, delegate: nil)
         try stream.addStreamOutput(watch, type: .screen, sampleHandlerQueue: watch.queue)
-        watch.stream = stream
-        try await stream.startCapture()
+        watch.lock.withLock { watch.stream = stream }
+        do {
+            try await stream.startCapture()
+        } catch {
+            try? stream.removeStreamOutput(watch, type: .screen)
+            watch.lock.withLock {
+                watch.stream = nil
+                watch.stopped = true
+            }
+            throw error
+        }
         // A stream can stay silent (a hidden or replaced window): without a first frame there is no baseline to watch.
         let gotFrame = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
             let ready = watch.lock.withLock { () -> Bool in
@@ -213,27 +222,25 @@ final class FrameWatch: NSObject, RegionWatch, SCStreamOutput, @unchecked Sendab
         }
     }
 
-    /// Re-arms the watch so that the next `changed` wait is relative to the current pixels.
-    func rebaseline() {
-        lock.lock()
-        baseline = previous
-        changedSinceBaseline = false
-        lock.unlock()
-    }
-
     func stop() async {
         let (s, already, pending) = lock.withLock { () -> (SCStream?, Bool, ActiveWait?) in
             let w = activeWait
             activeWait = nil
-            defer { stopped = true }
-            return (stream, stopped, w)
+            let current = stream
+            stream = nil
+            let wasStopped = stopped
+            stopped = true
+            return (current, wasStopped, w)
         }
         if let pending {
             pending.deadlineWork.cancel()
             pending.quietWork?.cancel()
             pending.done.resume(returning: false)
         }
-        if !already { try? await s?.stopCapture() }
+        if !already, let s {
+            try? s.removeStreamOutput(self, type: .screen)
+            try? await s.stopCapture()
+        }
     }
 
     private static func differs(_ a: [Float], _ b: [Float]) -> Bool {

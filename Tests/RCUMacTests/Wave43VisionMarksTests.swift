@@ -4,43 +4,6 @@ import Testing
 @testable import RCUCore
 @testable import RCUMac
 
-private func makeCGImage(width: Int, height: Int, rgba: [UInt8]) -> CGImage {
-    let data = Data(rgba) as CFData
-    let provider = CGDataProvider(data: data)!
-    return CGImage(
-        width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-        space: CGColorSpace(name: CGColorSpace.sRGB)!,
-        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-    )!
-}
-
-private func makeRGBA(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) -> [UInt8] {
-    var px = [UInt8](repeating: 255, count: width * height * 4)
-    for i in stride(from: 0, to: px.count, by: 4) {
-        px[i] = r
-        px[i + 1] = g
-        px[i + 2] = b
-        px[i + 3] = 255
-    }
-    return px
-}
-
-private func fillRect(_ px: inout [UInt8], width w: Int, height h: Int,
-                      x0: Int, y0: Int, x1: Int, y1: Int,
-                      r: UInt8, g: UInt8, b: UInt8) {
-    let cx0 = max(0, x0), cy0 = max(0, y0)
-    let cx1 = min(w, x1), cy1 = min(h, y1)
-    guard cx0 < cx1, cy0 < cy1 else { return }
-    for y in cy0..<cy1 {
-        let row = y * w
-        for x in cx0..<cx1 {
-            let i = (row + x) * 4
-            px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255
-        }
-    }
-}
-
 private func countPixels(in img: CapturedImage, x0: Int = 0, y0: Int = 0, x1: Int? = nil, y1: Int? = nil,
                          matching pred: (UInt8, UInt8, UInt8) -> Bool) -> Int {
     let cx0 = max(0, x0), cy0 = max(0, y0)
@@ -77,7 +40,7 @@ private func isRedMarkPixel(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
         let fullW = 400, fullH = 240
         let fullBase = CapturedImage(
             width: fullW, height: fullH,
-            pixels: makeRGBA(width: fullW, height: fullH, r: 0x35, g: 0x35, b: 0x35),
+            pixels: makeTestRGBA(width: fullW, height: fullH, r: 0x35, g: 0x35, b: 0x35),
             origin: winOrigin, scale: 1
         )
         let e42 = UIElement(
@@ -108,7 +71,7 @@ private func isRedMarkPixel(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
         let cropW = 400, cropH = 240
         let cropBase = CapturedImage(
             width: cropW, height: cropH,
-            pixels: makeRGBA(width: cropW, height: cropH, r: 0x35, g: 0x35, b: 0x35),
+            pixels: makeTestRGBA(width: cropW, height: cropH, r: 0x35, g: 0x35, b: 0x35),
             origin: ScreenPoint(x: 300, y: 50), scale: 2.0
         )
         let desktop = MacDesktop()
@@ -130,16 +93,16 @@ private func isRedMarkPixel(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
     @Test func perceiveDetectsMidLumaBlueSwatchOnGrayToolbarWithNearZeroLumaDelta() async throws {
         let w = 480, h = 200
         // Neutral #808080 toolbar background (luma = 128.0).
-        var px = makeRGBA(width: w, height: h, r: 0x80, g: 0x80, b: 0x80)
+        var px = makeTestRGBA(width: w, height: h, r: 0x80, g: 0x80, b: 0x80)
         // Flat mid-luma #2E8AD8 blue swatch (28x20 pt) at (120, 40): luma = 119.4 (Δluma ≈ 8.6!).
         let swatch = ScreenRect(x: 120, y: 40, width: 28, height: 20)
-        fillRect(&px, width: w, height: h, x0: 120, y0: 40, x1: 148, y1: 60, r: 0x2E, g: 0x8A, b: 0xD8)
+        fillTestRect(&px, width: w, height: h, x0: 120, y0: 40, x1: 148, y1: 60, r: 0x2E, g: 0x8A, b: 0xD8)
 
         let bgLuma = 0.299 * 128.0 + 0.587 * 128.0 + 0.114 * 128.0
         let swatchLuma = 0.299 * Double(0x2E) + 0.587 * Double(0x8A) + 0.114 * Double(0xD8)
         #expect(abs(bgLuma - swatchLuma) < 10.0)
 
-        let cg = makeCGImage(width: w, height: h, rgba: px)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
         let winFrame = ScreenRect(x: 0, y: 0, width: Double(w), height: Double(h))
         let scene = try await VisionPerception.perceive(
             cgImage: cg, origin: ScreenPoint(x: 0, y: 0), scale: 1.0,
@@ -164,17 +127,17 @@ private func isRedMarkPixel(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
 
     @Test func chromaticDetectorSeparatesAdjacentSwatchesDetectsBorderlessIconAndRejectsSmoothGradient() {
         let w = 400, h = 160
-        var px = makeRGBA(width: w, height: h, r: 0x80, g: 0x80, b: 0x80)
+        var px = makeTestRGBA(width: w, height: h, r: 0x80, g: 0x80, b: 0x80)
         // Two touching 28x20 flat swatches: blue #2E8AD8 beside orange #E05A2B.
         let blue = ScreenRect(x: 40, y: 24, width: 28, height: 20)
         let orange = ScreenRect(x: 68, y: 24, width: 28, height: 20)
-        fillRect(&px, width: w, height: h, x0: 40, y0: 24, x1: 68, y1: 44, r: 0x2E, g: 0x8A, b: 0xD8)
-        fillRect(&px, width: w, height: h, x0: 68, y0: 24, x1: 96, y1: 44, r: 0xE0, g: 0x5A, b: 0x2B)
+        fillTestRect(&px, width: w, height: h, x0: 40, y0: 24, x1: 68, y1: 44, r: 0x2E, g: 0x8A, b: 0xD8)
+        fillTestRect(&px, width: w, height: h, x0: 68, y0: 24, x1: 96, y1: 44, r: 0xE0, g: 0x5A, b: 0x2B)
 
         // Borderless 20x20 multi-color icon (red upper half + green lower half) on gray toolbar.
         let icon = ScreenRect(x: 160, y: 24, width: 20, height: 20)
-        fillRect(&px, width: w, height: h, x0: 160, y0: 24, x1: 180, y1: 34, r: 0xD8, g: 0x3A, b: 0x3A)
-        fillRect(&px, width: w, height: h, x0: 160, y0: 34, x1: 180, y1: 44, r: 0x38, g: 0xB8, b: 0x50)
+        fillTestRect(&px, width: w, height: h, x0: 160, y0: 24, x1: 180, y1: 34, r: 0xD8, g: 0x3A, b: 0x3A)
+        fillTestRect(&px, width: w, height: h, x0: 160, y0: 34, x1: 180, y1: 44, r: 0x38, g: 0xB8, b: 0x50)
 
         let img = CapturedImage(width: w, height: h, pixels: px, origin: ScreenPoint(x: 0, y: 0), scale: 1)
         let boxes = VisionPerception.chromaticControlBoxes(img, area: img.frame)
@@ -207,9 +170,9 @@ private func isRedMarkPixel(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
 
         // Full-window 1440x900 dark-toolbar + white-canvas layout with a mid-luma blue swatch detects cleanly.
         let fw = 1440, fh = 900
-        var fullPx = makeRGBA(width: fw, height: fh, r: 0x35, g: 0x35, b: 0x35)
-        fillRect(&fullPx, width: fw, height: fh, x0: 120, y0: 52, x1: 1320, y1: 860, r: 0xFF, g: 0xFF, b: 0xFF)
-        fillRect(&fullPx, width: fw, height: fh, x0: 240, y0: 14, x1: 268, y1: 34, r: 0x2E, g: 0x8A, b: 0xD8)
+        var fullPx = makeTestRGBA(width: fw, height: fh, r: 0x35, g: 0x35, b: 0x35)
+        fillTestRect(&fullPx, width: fw, height: fh, x0: 120, y0: 52, x1: 1320, y1: 860, r: 0xFF, g: 0xFF, b: 0xFF)
+        fillTestRect(&fullPx, width: fw, height: fh, x0: 240, y0: 14, x1: 268, y1: 34, r: 0x2E, g: 0x8A, b: 0xD8)
         let fullImg = CapturedImage(width: fw, height: fh, pixels: fullPx, origin: ScreenPoint(x: 0, y: 0), scale: 1)
         let fullBoxes = VisionPerception.chromaticControlBoxes(fullImg, area: fullImg.frame)
         let fullSwatch = ScreenRect(x: 240, y: 14, width: 28, height: 20)
@@ -226,7 +189,7 @@ private func isRedMarkPixel(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
         let winFrame = ScreenRect(x: 0, y: 0, width: Double(w), height: Double(h))
         let base = CapturedImage(
             width: w, height: h,
-            pixels: makeRGBA(width: w, height: h, r: 0x28, g: 0x28, b: 0x28),
+            pixels: makeTestRGBA(width: w, height: h, r: 0x28, g: 0x28, b: 0x28),
             origin: ScreenPoint(x: 0, y: 0), scale: 1
         )
 
@@ -258,7 +221,7 @@ private func isRedMarkPixel(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
         // Extreme tiny image stress test: badges wider than image must clamp cleanly without crashing.
         let tiny = CapturedImage(
             width: 36, height: 20,
-            pixels: makeRGBA(width: 36, height: 20, r: 0x30, g: 0x30, b: 0x30),
+            pixels: makeTestRGBA(width: 36, height: 20, r: 0x30, g: 0x30, b: 0x30),
             origin: ScreenPoint(x: 0, y: 0), scale: 1
         )
         let tinyOut = VisionPerception.renderOverlay(
@@ -344,9 +307,9 @@ private func isRedMarkPixel(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
 
         // End-to-end check: a #2E8AD8 swatch sitting inside `oversizedUnlabeledContainer` still emits an `m#` mark!
         let w = 480, h = 160
-        var px = makeRGBA(width: w, height: h, r: 0x80, g: 0x80, b: 0x80)
-        fillRect(&px, width: w, height: h, x0: 200, y0: 44, x1: 228, y1: 64, r: 0x2E, g: 0x8A, b: 0xD8)
-        let cg = makeCGImage(width: w, height: h, rgba: px)
+        var px = makeTestRGBA(width: w, height: h, r: 0x80, g: 0x80, b: 0x80)
+        fillTestRect(&px, width: w, height: h, x0: 200, y0: 44, x1: 228, y1: 64, r: 0x2E, g: 0x8A, b: 0xD8)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
         let scene = try await VisionPerception.perceive(
             cgImage: cg, origin: ScreenPoint(x: 0, y: 0), scale: 1.0,
             windowId: 1, windowFrame: ScreenRect(x: 0, y: 0, width: Double(w), height: Double(h)),

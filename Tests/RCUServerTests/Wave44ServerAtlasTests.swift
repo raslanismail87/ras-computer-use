@@ -4,10 +4,6 @@ import Testing
 @testable import RCUServer
 
 @Suite struct Wave44ServerAtlasTests {
-    private func decodeArgs(_ json: String) -> [String: JSONValue] {
-        (try! JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))).object!
-    }
-
     private var setColorMacro: AtlasMacro {
         AtlasMacro(
             name: "set_color",

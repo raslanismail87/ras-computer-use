@@ -18,6 +18,7 @@ public final class Telemetry: @unchecked Sendable {
         public var attempt: Int
     }
 
+    public static let maxInMemoryRecords = 512
     public static let shared = Telemetry()
     private let lock = NSLock()
     private var records: [Record] = []
@@ -40,7 +41,12 @@ public final class Telemetry: @unchecked Sendable {
     }
 
     public func record(_ r: Record) {
-        lock.withLock { records.append(r) }
+        lock.withLock {
+            records.append(r)
+            if records.count > Self.maxInMemoryRecords {
+                records.removeFirst(records.count - Self.maxInMemoryRecords)
+            }
+        }
         guard let logURL else { return }
         queue.async {
             let enc = JSONEncoder()
@@ -48,9 +54,9 @@ public final class Telemetry: @unchecked Sendable {
             guard var data = try? enc.encode(r) else { return }
             data.append(0x0A)
             if let h = try? FileHandle(forWritingTo: logURL) {
-                h.seekToEndOfFile()
-                h.write(data)
-                try? h.close()
+                defer { try? h.close() }
+                _ = try? h.seekToEnd()
+                try? h.write(contentsOf: data)
             } else {
                 try? data.write(to: logURL)
             }

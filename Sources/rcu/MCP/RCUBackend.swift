@@ -1,0 +1,259 @@
+import ArgumentParser
+import Darwin
+import Foundation
+import RCUCore
+import RCUMac
+import RCUModels
+import RCUServer
+
+final class RCUBackend: ToolBackend, @unchecked Sendable {
+    private let engines = CompletableCache<TaskEngine>()
+    /// The tools that drive the UI hold the desktop one at a time; a cancelled call never starts and a finished one cannot act.
+    private let ui = DesktopLease()
+
+    /// Runs UI-driving work as the one operation that holds the desktop. The operation is registered, so a shutdown
+    /// revokes it; the call's time budget counts from the moment it has the desktop.
+    private func exclusive<T: Sendable>(_ context: ToolCallContext, _ work: @Sendable () async throws -> T) async throws -> T {
+        if await ui.currentHolder != nil { context.progress("waiting for another call to finish with the desktop") }
+        let operation = OperationContext()
+        return try await OperationRegistry.shared.track(operation) {
+            try await ui.run(operation) {
+                context.markStarted()
+                return try await work()
+            }
+        }
+    }
+
+    /// Created on first use so the server answers the handshake immediately, and once more on the first call after a
+    /// model key became available to an engine made without one.
+    var engine: TaskEngine {
+        engines.value(isComplete: { $0.planner != nil }, canComplete: { (try? Models.client()) != nil }, make: {
+            let client = Models.warmClient()
+            let judge = JudgeFactory.makeJudge(remoteClient: client)
+            let healer = JudgeFactory.makeHealer()
+            let session = client?.sessionId ?? "rcu"
+            return TaskEngine(desktop: desktop, planner: client.map { ModelPlanner(client: $0) },
+                              grounder: judge.map { MarkGrounder(desktop: desktop, judge: $0, sessionId: session) },
+                              checker: judge.map { DecisionScreenChecker(desktop: desktop, judge: $0, sessionId: session) },
+                              memory: SkillMemory(directory: SkillMemory.defaultDirectory),
+                              renderer: .compact(), sessionId: session, shown: EngineFactory.shown,
+                              healer: healer, atlas: EngineFactory.atlas)
+        })
+    }
+
+    /// Does ahead of the first call what that call would otherwise wait for: the keys are resolved (through Secrets;
+    /// warnings go to stderr), the model client exists with its connection opening, and the system services the
+    /// first observation uses are loaded.
+    func warmUp() async {
+        let start = DispatchTime.now()
+        _ = engine
+        _ = Permissions.report()
+        _ = await desktop.frontmostApp()
+        await desktop.prepare()
+        await JudgeFactory.prewarmIfAvailable()
+        serverLog(String(format: "warm in %.0f ms", ms(since: start)))
+        // Only a launch by a localized name needs the installed apps' names: they are read last, at low priority.
+        await Task.detached(priority: .utility) { AppIndex.prepare() }.value
+    }
+
+    func stop(reason: String, timeoutMs: Int) async -> Bool {
+        await Lifecycle.quiesce(reason: reason, timeoutMs: timeoutMs)
+    }
+
+    func call(_ tool: String, arguments a: [String: JSONValue], context: ToolCallContext) async throws -> ToolResult {
+        do {
+            switch tool {
+            case "do": return await doGoal(a, context)
+            case "look": return try await look(a)
+            case "ask": return try await ask(a)
+            case "act": return await act(a, context)
+            case "decompose_image": return try await decomposeImage(a)
+            default: throw DesktopError.unsupported("unknown tool \(tool)")
+            }
+        } catch let DesktopError.permissionMissing(detail) {
+            return permissionMissingResult(detail: detail)
+        }
+    }
+
+    func permissionMissingResult(detail: String) -> ToolResult {
+        let report = Permissions.report()
+        let lower = detail.lowercased()
+        let missingAX = !report.accessibility || lower.contains("accessibility")
+        let missingSR = !report.screenRecording || lower.contains("screen recording")
+        let outcome = Permissions.promptAndOpenSettings(
+            missingAccessibility: missingAX,
+            missingScreenRecording: missingSR
+        )
+        return GoalPresentation.permissionMissing(
+            detail: detail,
+            hostName: outcome.host.name,
+            hostBundlePath: outcome.host.bundlePath,
+            missingAccessibility: missingAX,
+            missingScreenRecording: missingSR,
+            openedPane: outcome.openedPane
+        )
+    }
+
+    private func permissionMissingDetail(in result: GoalResult) -> String? {
+        guard result.status == .failed || result.status == .needsHelp else { return nil }
+        if let range = result.summary.range(of: "permission missing:") {
+            return String(result.summary[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+        for step in result.steps {
+            if let range = step.outcome.range(of: "permission missing:") {
+                return String(step.outcome[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    private func doGoal(_ a: [String: JSONValue], _ context: ToolCallContext) async -> ToolResult {
+        let request: GoalRequest
+        do { request = try GoalArguments.goal(a) } catch { return .text("error: invalid arguments: \(error)", isError: true) }
+        let engine = self.engine
+        Models.keepWarm()
+        let result: GoalResult
+        do {
+            result = try await exclusive(context) { await engine.run(request) { context.progress($0) } }
+        } catch let DesktopError.permissionMissing(detail) {
+            return permissionMissingResult(detail: detail)
+        } catch {
+            return GoalPresentation.notStarted(error)
+        }
+        if let detail = permissionMissingDetail(in: result) { return permissionMissingResult(detail: detail) }
+        return await present(result, app: request.app, image: false, context)
+    }
+
+    private struct ActOutcome: Sendable {
+        var result: GoalResult
+        var image: Data?
+        var visualDiff: VisualDiffSummary?
+    }
+
+    private struct PictureOutcome: Sendable {
+        var image: Data?
+        var visualDiff: VisualDiffSummary?
+    }
+
+    private func act(_ a: [String: JSONValue], _ context: ToolCallContext) async -> ToolResult {
+        let atlasMacros = await EngineFactory.atlasMacros(
+            forApp: a["app"]?.string,
+            programText: a["program"]?.string,
+            fromFile: a["program"] == nil && a["program_file"]?.string != nil
+        )
+        let call: GoalArguments.Act
+        do { call = try GoalArguments.act(a, read: Models.readFile, atlasMacros: atlasMacros) } catch { return .text("error: invalid arguments: \(error)", isError: true) }
+        let engine = self.engine
+        let outcome: ActOutcome
+        do {
+            outcome = try await exclusive(context) {
+                var baseline: VisualDiffBaseline?
+                if call.imageMode == .diff,
+                   let preTarget = try? await desktop.resolveApp(call.request.app),
+                   AppAccess.refusal(preTarget, safety: engine.safety) == nil {
+                    do {
+                        baseline = try await desktop.captureDiffBaseline(app: preTarget, windowId: nil)
+                    } catch let DesktopError.permissionMissing(detail) {
+                        throw DesktopError.permissionMissing(detail)
+                    } catch {
+                        baseline = nil
+                    }
+                }
+                let result = await engine.run(program: call.program, request: call.request) { context.progress($0) }
+                if self.permissionMissingDetail(in: result) != nil {
+                    return ActOutcome(result: result, image: nil, visualDiff: nil)
+                }
+                let effectiveMode: ImageMode = call.imageMode != .none ? call.imageMode
+                    : (GoalPresentation.wantsScreenshot(result) ? .full : .none)
+                guard effectiveMode != .none else {
+                    return ActOutcome(result: result, image: nil, visualDiff: nil)
+                }
+                let allowance = context.allowanceMs(cap: Self.pictureMs)
+                guard allowance > 0 else {
+                    return ActOutcome(result: result, image: nil, visualDiff: nil)
+                }
+                let name = GoalPresentation.pictureApp(requested: call.request.app, result: result)
+                let pic = await self.captureAfterPicture(appName: name, mode: effectiveMode, roi: call.imageROI,
+                                                         baseline: baseline, allowanceMs: allowance, engine: engine)
+                return ActOutcome(result: result, image: pic.image, visualDiff: pic.visualDiff)
+            }
+        } catch let DesktopError.permissionMissing(detail) {
+            return permissionMissingResult(detail: detail)
+        } catch {
+            return GoalPresentation.notStarted(error)
+        }
+        if let detail = permissionMissingDetail(in: outcome.result) { return permissionMissingResult(detail: detail) }
+        return GoalPresentation.toolResult(outcome.result, image: outcome.image, visualDiff: outcome.visualDiff)
+    }
+
+    /// The longest a result waits for its picture.
+    static let pictureMs = 4_000
+
+    private func captureAfterPicture(appName: String?, mode: ImageMode, roi: ToolCatalog.RegionSpec?,
+                                     baseline: VisualDiffBaseline?, allowanceMs: Int, engine: TaskEngine) async -> PictureOutcome {
+        let safety = engine.safety
+        let outcome: PictureOutcome? = await bounded(ms: allowanceMs) {
+            guard let target = try? await desktop.resolveApp(appName),
+                  AppAccess.refusal(target, safety: safety) == nil else {
+                return PictureOutcome(image: nil, visualDiff: nil)
+            }
+            let activeCanvas = engine.lastCanvas(target)
+            let windowROI: ScreenRect? = roi.map { spec in
+                if spec.inCanvas, let canvas = activeCanvas {
+                    return Self.clampNormalizedRect(canvas.windowNormalized(fromCanvasRect: spec.rect))
+                }
+                return spec.rect
+            }
+            switch mode {
+            case .none:
+                return PictureOutcome(image: nil, visualDiff: nil)
+            case .full:
+                let jpeg = try? await self.windowJPEG(target)
+                return PictureOutcome(image: jpeg, visualDiff: nil)
+            case .diff, .canvas, .roi:
+                let afterWindowId = await focusedWindowId(target) ?? baseline?.windowId
+                if let diffOut = try? await desktop.captureVisualDiff(
+                    baseline: baseline,
+                    app: target,
+                    windowId: afterWindowId,
+                    canvasFrame: activeCanvas,
+                    mode: mode,
+                    roi: windowROI,
+                    quality: 0.8
+                ) {
+                    let summary: VisualDiffSummary? = (mode == .diff) ? diffOut.summary : nil
+                    let jpeg: Data? = (summary?.omittedImage == true) ? nil : diffOut.jpeg
+                    return PictureOutcome(image: jpeg, visualDiff: summary)
+                }
+                return PictureOutcome(image: nil, visualDiff: nil)
+            }
+        }
+        return outcome ?? PictureOutcome(image: nil, visualDiff: nil)
+    }
+
+    /// The result as text and data. A run that stopped short gets a picture of the app's focused window so the host can
+    /// see why; a caller may ask for that picture after any run. The picture is taken in the time the call has left
+    /// before its hand-off: a run that ended at its hard stop is answered without one rather than turned into a job.
+    private func present(_ result: GoalResult, app: String?, image: Bool, _ context: ToolCallContext) async -> ToolResult {
+        guard image || GoalPresentation.wantsScreenshot(result) else { return GoalPresentation.toolResult(result) }
+        let name = GoalPresentation.pictureApp(requested: app, result: result)
+        let allowance = context.allowanceMs(cap: Self.pictureMs)
+        guard allowance > 0 else { return GoalPresentation.toolResult(result) }
+        let pic = await captureAfterPicture(appName: name, mode: .full, roi: nil, baseline: nil, allowanceMs: allowance, engine: engine)
+        return GoalPresentation.toolResult(result, image: pic.image, visualDiff: pic.visualDiff)
+    }
+
+    /// A JPEG of the app's window (the focused one unless `windowId` names another), at most about 1.2 megapixels.
+    func windowJPEG(_ app: AppRef, windowId: UInt32? = nil, maxSide: Int? = nil) async throws -> Data {
+        let id: UInt32?
+        if let windowId { id = windowId } else { id = await focusedWindowId(app) }
+        let cap = try await desktop.capture(.window(app, windowId: id))
+        return try encodeWindowJPEG(cap, maxSide: maxSide)
+    }
+
+    func encodeWindowJPEG(_ cap: CapturedImage, maxSide: Int? = nil) throws -> Data {
+        let scale = min(1, (1_200_000 / Double(max(1, cap.width * cap.height))).squareRoot())
+        let side = maxSide ?? Int(Double(max(cap.width, cap.height)) * scale)
+        return try desktop.encodeJPEG(cap, maxSide: side, quality: 0.8)
+    }
+}

@@ -196,6 +196,7 @@ public enum BenchScoring {
 
     /// Points every `spacing` points along each polyline, ends included.
     public static func resample(_ lines: [[ScreenPoint]], spacing: Double = 1) -> [ScreenPoint] {
+        guard spacing > 0, spacing.isFinite else { return lines.flatMap { $0 } }
         var out: [ScreenPoint] = []
         for line in lines {
             guard let first = line.first else { continue }

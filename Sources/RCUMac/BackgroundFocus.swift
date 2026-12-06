@@ -139,8 +139,6 @@ final class BackgroundFocus: @unchecked Sendable {
         await until(pid: pid) { !self.wiring.reportsActive(pid) }
     }
 
-    func settleAll() { for pid in holds { settle(pid: pid) } }
-
     func settledAll() async { for pid in holds { await settled(pid: pid) } }
 
     private func until(pid: pid_t, _ done: @escaping @Sendable () -> Bool) async {
@@ -166,8 +164,12 @@ final class BackgroundFocus: @unchecked Sendable {
             }
             return
         }
-        while !done(), DispatchTime.now().uptimeNanoseconds < deadline {
-            try? await Task.sleep(nanoseconds: 2_000_000)
+        while !done(), DispatchTime.now().uptimeNanoseconds < deadline, !Task.isCancelled {
+            do {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            } catch {
+                break
+            }
         }
     }
 

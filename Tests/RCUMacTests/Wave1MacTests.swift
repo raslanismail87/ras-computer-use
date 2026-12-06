@@ -50,27 +50,6 @@ import Testing
         var all: [TabletEventRecord] { lock.withLock { items } }
     }
 
-    private final class LockedFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _value: Bool
-        init(_ initial: Bool = false) { _value = initial }
-        var value: Bool {
-            get { lock.withLock { _value } }
-            set { lock.withLock { _value = newValue } }
-        }
-    }
-
-    private final class LockedInt: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _value: Int
-        init(_ initial: Int = 0) { _value = initial }
-        var value: Int {
-            get { lock.withLock { _value } }
-            set { lock.withLock { _value = newValue } }
-        }
-        func inc() { lock.withLock { _value += 1 } }
-    }
-
     private static func testPoster(_ log: TabletEventLog, label: String) -> EventPoster {
         let poster = EventPoster(sink: { log.record($0, $1) }, label: label)
         poster.strokeFloorMicros = 1_000

@@ -6,24 +6,6 @@ import Testing
 @testable import RCUCore
 @testable import RCUMac
 
-private func makeSolidCGImage(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) -> CGImage {
-    var pixels = [UInt8](repeating: 255, count: width * height * 4)
-    for i in stride(from: 0, to: pixels.count, by: 4) {
-        pixels[i] = r
-        pixels[i + 1] = g
-        pixels[i + 2] = b
-        pixels[i + 3] = 255
-    }
-    let data = Data(pixels) as CFData
-    let provider = CGDataProvider(data: data)!
-    return CGImage(
-        width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-        space: CGColorSpace(name: CGColorSpace.sRGB)!,
-        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-    )!
-}
-
 @Suite struct RCU3MacSpeedTests {
     // MARK: - AXEventCenter dirty-element tracking
 
@@ -244,14 +226,14 @@ private func makeSolidCGImage(width: Int, height: Int, r: UInt8, g: UInt8, b: UI
     // MARK: - VisionPerception polarity luma estimation & direct CGImage JPEG encoding
 
     @Test func medianLumaDistinguishesDarkAndLightSurfaces() {
-        let dark = makeSolidCGImage(width: 128, height: 96, r: 0x1D, g: 0x1D, b: 0x1D)
-        let light = makeSolidCGImage(width: 128, height: 96, r: 0xF5, g: 0xF5, b: 0xF5)
+        let dark = makeSolidTestCGImage(width: 128, height: 96, r: 0x1D, g: 0x1D, b: 0x1D)
+        let light = makeSolidTestCGImage(width: 128, height: 96, r: 0xF5, g: 0xF5, b: 0xF5)
         #expect(VisionPerception.estimateMedianLuma(dark) < 64)
         #expect(VisionPerception.estimateMedianLuma(light) >= 200)
     }
 
     @Test func directCGImageJPEGEncodesAndDownscalesCleanly() throws {
-        let cg = makeSolidCGImage(width: 640, height: 320, r: 0x33, g: 0x66, b: 0x99)
+        let cg = makeSolidTestCGImage(width: 640, height: 320, r: 0x33, g: 0x66, b: 0x99)
         let data = try Capture.jpeg(from: cg, maxSide: 320, quality: 0.8)
         #expect(data.count > 100)
         #expect(data[0] == 0xFF && data[1] == 0xD8, "JPEG SOI marker")

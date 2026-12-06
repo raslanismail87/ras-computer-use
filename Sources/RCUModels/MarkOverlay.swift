@@ -248,7 +248,9 @@ public enum MarkOverlay {
             g.rect = fine.rect
             g.usage.latencyMs += fine.usage.latencyMs
             g.usage.inputTokens += fine.usage.inputTokens
+            g.usage.outputTokens += fine.usage.outputTokens
             g.usage.cost += fine.usage.cost
+            g.usage.costReported = g.usage.costReported && fine.usage.costReported
         }
         return g
     }

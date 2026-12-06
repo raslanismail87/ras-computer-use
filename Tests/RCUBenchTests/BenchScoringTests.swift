@@ -90,6 +90,14 @@ import RCUServer
         #expect(samples.last == line.last)
     }
 
+    @Test func resampleGuardsAgainstNonPositiveOrNonFiniteSpacing() {
+        let line = [ScreenPoint(x: 0, y: 0), ScreenPoint(x: 10, y: 0)]
+        #expect(BenchScoring.resample([line], spacing: 0) == line)
+        #expect(BenchScoring.resample([line], spacing: -2) == line)
+        #expect(BenchScoring.resample([line], spacing: .nan) == line)
+        #expect(BenchScoring.resample([line], spacing: .infinity) == line)
+    }
+
     @Test func tracingTheOutlineItselfPasses() throws {
         for level in BenchKind.trace.levels {
             let task = try BenchTask(kind: .trace, level: level, seed: 2)

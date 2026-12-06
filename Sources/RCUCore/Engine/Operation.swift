@@ -220,7 +220,7 @@ public final class FileBaselines: @unchecked Sendable {
 
     public init() {}
 
-    static func key(_ path: String) -> String { (path as NSString).expandingTildeInPath }
+    static func key(_ path: String) -> String { SafeFile.standardize(path) }
 
     /// Records the state once; later registrations of the same path keep the first one.
     public func register(_ path: String, _ stamp: FileStamp?) {

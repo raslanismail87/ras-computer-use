@@ -382,24 +382,53 @@ extension TaskEngine {
     /// The observation of `app` its caller was last handed, if any.
     public func lastShown(_ app: AppRef) -> Snapshot? { shown.last(app)?.snapshot }
 
-    /// OCR-read captions keyed by control (pid, role, frame), so snapshots taken after planning still carry them.
+    /// OCR-read captions keyed by control (pid + app identity, role, frame), so snapshots taken after planning still carry them.
     final class VisibleTextMemory: @unchecked Sendable {
+        private struct Entry {
+            var identity: String
+            var texts: [String: String]
+            var updatedAt: UInt64
+        }
+
+        static let maxPids = 64
         private let lock = NSLock()
-        private var texts: [Int32: [String: String]] = [:]
+        private var entries: [Int32: Entry] = [:]
 
         static func key(_ e: UIElement) -> String? {
             guard let f = e.frame else { return nil }
             return "\(e.role)|\(Int(f.x.rounded()))|\(Int(f.y.rounded()))|\(Int(f.width.rounded()))|\(Int(f.height.rounded()))"
         }
 
+        private static func identity(of app: AppRef) -> String {
+            app.bundleId ?? app.name
+        }
+
         func remember(_ snap: Snapshot) {
             var map: [String: String] = [:]
             for e in snap.elements { if let t = e.visibleText, let k = Self.key(e) { map[k] = t } }
-            lock.withLock { texts[snap.app.pid] = map }
+            let id = Self.identity(of: snap.app)
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.withLock {
+                entries[snap.app.pid] = Entry(identity: id, texts: map, updatedAt: now)
+                if entries.count > Self.maxPids,
+                   let oldest = entries.min(by: { $0.value.updatedAt < $1.value.updatedAt })?.key {
+                    entries.removeValue(forKey: oldest)
+                }
+            }
         }
 
         func apply(_ snap: inout Snapshot) {
-            guard let map = lock.withLock({ texts[snap.app.pid] }), !map.isEmpty else { return }
+            let id = Self.identity(of: snap.app)
+            let map: [String: String]? = lock.withLock {
+                guard let entry = entries[snap.app.pid] else { return nil }
+                if entry.identity != id {
+                    // PID was recycled by another app: discard stale captions instead of leaking them.
+                    entries.removeValue(forKey: snap.app.pid)
+                    return nil
+                }
+                return entry.texts
+            }
+            guard let map, !map.isEmpty else { return }
             for i in snap.elements.indices where snap.elements[i].visibleText == nil {
                 if let k = Self.key(snap.elements[i]), let t = map[k] {
                     // A caption that showed a value (e.g. "Size: 12 px") is kept only as a name: drop the stale number.
@@ -538,8 +567,6 @@ extension TaskEngine {
                 return nil
             }
         }
-
-        var shownBefore: Snapshot? { shownRecord?.snapshot }
 
         /// The caller named a ref it was never shown: the result shows the app whole, so that it has refs to go on with.
         var showWhole: Bool {

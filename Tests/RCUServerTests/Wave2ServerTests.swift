@@ -4,10 +4,6 @@ import Testing
 @testable import RCUServer
 
 @Suite struct Wave2ServerTests {
-    private func decodeArgs(_ json: String) -> [String: JSONValue] {
-        (try! JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))).object!
-    }
-
     // MARK: - Tool Catalog & Schema Validation
 
     @Test func alwaysLoadRemainsStrictlyLookAndActWithinBudget() throws {

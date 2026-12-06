@@ -4,20 +4,9 @@ import Testing
 @testable import RCUCore
 @testable import RCUMac
 
-private func solidImage(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8, scale: Double = 1) -> CapturedImage {
-    var pixels = [UInt8](repeating: 255, count: width * height * 4)
-    for i in stride(from: 0, to: pixels.count, by: 4) {
-        pixels[i] = r
-        pixels[i + 1] = g
-        pixels[i + 2] = b
-        pixels[i + 3] = 255
-    }
-    return CapturedImage(width: width, height: height, pixels: pixels, origin: ScreenPoint(x: 0, y: 0), scale: scale)
-}
-
 private func darkModeButtonImage(width: Int = 200, height: Int = 120, rect: ScreenRect = ScreenRect(x: 50, y: 30, width: 64, height: 28)) -> CapturedImage {
     // Blender/Krita-like dark theme: #303030 button over #1d1d1d background (Δluma = 19).
-    var img = solidImage(width: width, height: height, r: 0x1D, g: 0x1D, b: 0x1D)
+    var img = makeSolidCapturedImage(width: width, height: height, r: 0x1D, g: 0x1D, b: 0x1D)
     let x0 = max(0, Int(rect.minX)), x1 = min(width, Int(rect.maxX))
     let y0 = max(0, Int(rect.minY)), y1 = min(height, Int(rect.maxY))
     for y in y0..<y1 {
@@ -56,12 +45,12 @@ private func darkModeButtonImage(width: Int = 200, height: Int = 120, rect: Scre
         #expect(VisualMark.ncc(pDark, pShifted) >= 0.95)
 
         // Replacing the dark-mode button with flat background drops NCC to 0 (< 0.85 staleness threshold).
-        let flatBg = solidImage(width: 200, height: 120, r: 0x1D, g: 0x1D, b: 0x1D)
+        let flatBg = makeSolidCapturedImage(width: 200, height: 120, r: 0x1D, g: 0x1D, b: 0x1D)
         let pFlat = VisualMark.patch16x16(from: flatBg, rect: btn)
         #expect(VisualMark.ncc(pDark, pFlat) == 0.0)
 
         // Inverting foreground/background flips NCC strongly negative.
-        var inverted = solidImage(width: 200, height: 120, r: 0x30, g: 0x30, b: 0x30)
+        var inverted = makeSolidCapturedImage(width: 200, height: 120, r: 0x30, g: 0x30, b: 0x30)
         for y in 30..<58 {
             for x in 50..<114 {
                 let idx = (y * 200 + x) * 4
@@ -127,7 +116,7 @@ private func darkModeButtonImage(width: Int = 200, height: Int = 120, rect: Scre
 
     @Test func renderOverlayPreservesDimensionsAndDrawsGridAndMarks() {
         let desktop = MacDesktop()
-        let base = solidImage(width: 200, height: 120, r: 0x1D, g: 0x1D, b: 0x1D)
+        let base = makeSolidCapturedImage(width: 200, height: 120, r: 0x1D, g: 0x1D, b: 0x1D)
         let winFrame = ScreenRect(x: 0, y: 0, width: 200, height: 120)
         let mark = VisualMark(
             ref: "m1",

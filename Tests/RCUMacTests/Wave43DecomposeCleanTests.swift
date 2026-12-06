@@ -4,62 +4,6 @@ import Testing
 @testable import RCUCore
 @testable import RCUMac
 
-private func makeCGImage(width: Int, height: Int, rgba: [UInt8]) -> CGImage {
-    let data = Data(rgba) as CFData
-    let provider = CGDataProvider(data: data)!
-    return CGImage(
-        width: width,
-        height: height,
-        bitsPerComponent: 8,
-        bitsPerPixel: 32,
-        bytesPerRow: width * 4,
-        space: CGColorSpace(name: CGColorSpace.sRGB)!,
-        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-        provider: provider,
-        decode: nil,
-        shouldInterpolate: true,
-        intent: .defaultIntent
-    )!
-}
-
-private func makeSolidRGBA(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) -> [UInt8] {
-    var px = [UInt8](repeating: 255, count: width * height * 4)
-    for i in stride(from: 0, to: px.count, by: 4) {
-        px[i] = r
-        px[i + 1] = g
-        px[i + 2] = b
-        px[i + 3] = 255
-    }
-    return px
-}
-
-private func fillRect(
-    _ px: inout [UInt8],
-    width w: Int,
-    height h: Int,
-    x0: Int,
-    y0: Int,
-    x1: Int,
-    y1: Int,
-    r: UInt8,
-    g: UInt8,
-    b: UInt8
-) {
-    let cx0 = max(0, x0), cy0 = max(0, y0)
-    let cx1 = min(w, x1), cy1 = min(h, y1)
-    guard cx0 < cx1, cy0 < cy1 else { return }
-    for y in cy0..<cy1 {
-        let row = y * w
-        for x in cx0..<cx1 {
-            let i = (row + x) * 4
-            px[i] = r
-            px[i + 1] = g
-            px[i + 2] = b
-            px[i + 3] = 255
-        }
-    }
-}
-
 private func parseHex(_ hex: String) -> (r: Int, g: Int, b: Int)? {
     guard hex.hasPrefix("#"), hex.count == 7, let val = Int(hex.dropFirst(), radix: 16) else { return nil }
     return ((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF)
@@ -113,18 +57,18 @@ private func strokePixelBounds(
         // - Five 1x10 dark-brown anti-aliased fringe segments along the pink/green border (y == 120)
         //   (each has pixelCount = 10 < 14, clearancePx = 1.0 < 1.85, perimeter = 22 >= 12)
         let w = 240, h = 240
-        var px = makeSolidRGBA(width: w, height: h, r: 244, g: 128, b: 184)
-        fillRect(&px, width: w, height: h, x0: 0, y0: 120, x1: w, y1: h, r: 72, g: 196, b: 88)
+        var px = makeTestRGBA(width: w, height: h, r: 244, g: 128, b: 184)
+        fillTestRect(&px, width: w, height: h, x0: 0, y0: 120, x1: w, y1: h, r: 72, g: 196, b: 88)
         // Large dark-brown feature.
-        fillRect(&px, width: w, height: h, x0: 16, y0: 16, x1: 96, y1: 96, r: 78, g: 46, b: 26)
+        fillTestRect(&px, width: w, height: h, x0: 16, y0: 16, x1: 96, y1: 96, r: 78, g: 46, b: 26)
         // Real 6x6 dark-brown pupil.
-        fillRect(&px, width: w, height: h, x0: 150, y0: 50, x1: 156, y1: 56, r: 78, g: 46, b: 26)
+        fillTestRect(&px, width: w, height: h, x0: 150, y0: 50, x1: 156, y1: 56, r: 78, g: 46, b: 26)
         // 1 px anti-aliased dark-brown fringe segments along the bright pink/green border.
         for startX in [105, 125, 145, 165, 185] {
-            fillRect(&px, width: w, height: h, x0: startX, y0: 120, x1: startX + 10, y1: 121, r: 78, g: 46, b: 26)
+            fillTestRect(&px, width: w, height: h, x0: startX, y0: 120, x1: startX + 10, y1: 121, r: 78, g: 46, b: 26)
         }
 
-        let img = makeCGImage(width: w, height: h, rgba: px)
+        let img = makeTestCGImage(width: w, height: h, rgba: px)
         let (ref, _) = try ReferenceDecomposer.decompose(
             cgImage: img,
             mode: .contours,
@@ -169,19 +113,19 @@ private func strokePixelBounds(
         // sandwiched between bright pink and a 3 px black ink line survives median filtering,
         // and must still be stripped by ink-fringe component filtering while preserving the 6x6 pupil.
         let w = 240, h = 240
-        var px = makeSolidRGBA(width: w, height: h, r: 244, g: 128, b: 184)
-        fillRect(&px, width: w, height: h, x0: 0, y0: 124, x1: w, y1: h, r: 72, g: 196, b: 88)
+        var px = makeTestRGBA(width: w, height: h, r: 244, g: 128, b: 184)
+        fillTestRect(&px, width: w, height: h, x0: 0, y0: 124, x1: w, y1: h, r: 72, g: 196, b: 88)
         // 3 px black ink line separating pink and green.
-        fillRect(&px, width: w, height: h, x0: 0, y0: 121, x1: w, y1: 124, r: 10, g: 10, b: 10)
+        fillTestRect(&px, width: w, height: h, x0: 0, y0: 121, x1: w, y1: 124, r: 10, g: 10, b: 10)
         // Large dark-brown block + 6x6 dark-brown pupil.
-        fillRect(&px, width: w, height: h, x0: 16, y0: 16, x1: 96, y1: 96, r: 84, g: 48, b: 28)
-        fillRect(&px, width: w, height: h, x0: 150, y0: 50, x1: 156, y1: 56, r: 84, g: 48, b: 28)
+        fillTestRect(&px, width: w, height: h, x0: 16, y0: 16, x1: 96, y1: 96, r: 84, g: 48, b: 28)
+        fillTestRect(&px, width: w, height: h, x0: 150, y0: 50, x1: 156, y1: 56, r: 84, g: 48, b: 28)
         // 1 px dark-brown anti-aliased fringe along the top edge of the black ink line.
         for startX in [105, 130, 155, 180] {
-            fillRect(&px, width: w, height: h, x0: startX, y0: 120, x1: startX + 10, y1: 121, r: 84, g: 48, b: 28)
+            fillTestRect(&px, width: w, height: h, x0: startX, y0: 120, x1: startX + 10, y1: 121, r: 84, g: 48, b: 28)
         }
 
-        let img = makeCGImage(width: w, height: h, rgba: px)
+        let img = makeTestCGImage(width: w, height: h, rgba: px)
         let (ref, _) = try ReferenceDecomposer.decompose(
             cgImage: img,
             mode: .contours,
@@ -265,14 +209,14 @@ private func strokePixelBounds(
         // - 3 px black ink (#0A0A0A, luma = 10 < 60) bordering:
         //   left of blue (x 37..<40), right of green (x 160..<163), bottom of both (y 160..<163)
         let w = 200, h = 200
-        var px = makeSolidRGBA(width: w, height: h, r: 248, g: 248, b: 248)
-        fillRect(&px, width: w, height: h, x0: 40, y0: 40, x1: 100, y1: 160, r: 64, g: 144, b: 224)
-        fillRect(&px, width: w, height: h, x0: 100, y0: 40, x1: 160, y1: 160, r: 40, g: 180, b: 70)
-        fillRect(&px, width: w, height: h, x0: 37, y0: 40, x1: 40, y1: 163, r: 10, g: 10, b: 10)
-        fillRect(&px, width: w, height: h, x0: 160, y0: 40, x1: 163, y1: 163, r: 10, g: 10, b: 10)
-        fillRect(&px, width: w, height: h, x0: 37, y0: 160, x1: 163, y1: 163, r: 10, g: 10, b: 10)
+        var px = makeTestRGBA(width: w, height: h, r: 248, g: 248, b: 248)
+        fillTestRect(&px, width: w, height: h, x0: 40, y0: 40, x1: 100, y1: 160, r: 64, g: 144, b: 224)
+        fillTestRect(&px, width: w, height: h, x0: 100, y0: 40, x1: 160, y1: 160, r: 40, g: 180, b: 70)
+        fillTestRect(&px, width: w, height: h, x0: 37, y0: 40, x1: 40, y1: 163, r: 10, g: 10, b: 10)
+        fillTestRect(&px, width: w, height: h, x0: 160, y0: 40, x1: 163, y1: 163, r: 10, g: 10, b: 10)
+        fillTestRect(&px, width: w, height: h, x0: 37, y0: 160, x1: 163, y1: 163, r: 10, g: 10, b: 10)
 
-        let img = makeCGImage(width: w, height: h, rgba: px)
+        let img = makeTestCGImage(width: w, height: h, rgba: px)
 
         let (ref, _) = try ReferenceDecomposer.decompose(
             cgImage: img,
@@ -305,12 +249,12 @@ private func strokePixelBounds(
 
         // Also verify under default `smooth: true` using full-height vertical bands (free of
         // 3-color median corner junctions) that 1 px dilation still tucks cleanly under ink only.
-        var bandPx = makeSolidRGBA(width: w, height: h, r: 248, g: 248, b: 248)
-        fillRect(&bandPx, width: w, height: h, x0: 37, y0: 0, x1: 40, y1: h, r: 10, g: 10, b: 10)
-        fillRect(&bandPx, width: w, height: h, x0: 40, y0: 0, x1: 100, y1: h, r: 64, g: 144, b: 224)
-        fillRect(&bandPx, width: w, height: h, x0: 100, y0: 0, x1: 160, y1: h, r: 40, g: 180, b: 70)
-        fillRect(&bandPx, width: w, height: h, x0: 160, y0: 0, x1: 163, y1: h, r: 10, g: 10, b: 10)
-        let bandImg = makeCGImage(width: w, height: h, rgba: bandPx)
+        var bandPx = makeTestRGBA(width: w, height: h, r: 248, g: 248, b: 248)
+        fillTestRect(&bandPx, width: w, height: h, x0: 37, y0: 0, x1: 40, y1: h, r: 10, g: 10, b: 10)
+        fillTestRect(&bandPx, width: w, height: h, x0: 40, y0: 0, x1: 100, y1: h, r: 64, g: 144, b: 224)
+        fillTestRect(&bandPx, width: w, height: h, x0: 100, y0: 0, x1: 160, y1: h, r: 40, g: 180, b: 70)
+        fillTestRect(&bandPx, width: w, height: h, x0: 160, y0: 0, x1: 163, y1: h, r: 10, g: 10, b: 10)
+        let bandImg = makeTestCGImage(width: w, height: h, rgba: bandPx)
         let (smoothRef, _) = try ReferenceDecomposer.decompose(
             cgImage: bandImg,
             mode: .contours,
@@ -366,13 +310,13 @@ private func strokePixelBounds(
     @Test func darkPaletteLayerDoesNotDilateUnderBlackInk() throws {
         // Dark brown (#3C2214, sRGB luma ≈ 40.2 < 75) bordering a 3 px black ink line must NOT dilate into ink.
         let w = 200, h = 200
-        var px = makeSolidRGBA(width: w, height: h, r: 245, g: 245, b: 245)
-        fillRect(&px, width: w, height: h, x0: 40, y0: 40, x1: 120, y1: 140, r: 60, g: 34, b: 20)
+        var px = makeTestRGBA(width: w, height: h, r: 245, g: 245, b: 245)
+        fillTestRect(&px, width: w, height: h, x0: 40, y0: 40, x1: 120, y1: 140, r: 60, g: 34, b: 20)
         // 3 px black ink surrounding left and bottom of dark-brown block.
-        fillRect(&px, width: w, height: h, x0: 37, y0: 40, x1: 40, y1: 143, r: 8, g: 8, b: 8)
-        fillRect(&px, width: w, height: h, x0: 37, y0: 140, x1: 120, y1: 143, r: 8, g: 8, b: 8)
+        fillTestRect(&px, width: w, height: h, x0: 37, y0: 40, x1: 40, y1: 143, r: 8, g: 8, b: 8)
+        fillTestRect(&px, width: w, height: h, x0: 37, y0: 140, x1: 120, y1: 143, r: 8, g: 8, b: 8)
 
-        let img = makeCGImage(width: w, height: h, rgba: px)
+        let img = makeTestCGImage(width: w, height: h, rgba: px)
         let (ref, _) = try ReferenceDecomposer.decompose(
             cgImage: img,
             mode: .contours,

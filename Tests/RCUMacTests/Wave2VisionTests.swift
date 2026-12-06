@@ -5,43 +5,6 @@ import Testing
 @testable import RCUCore
 @testable import RCUMac
 
-private func makeCGImage(width: Int, height: Int, rgba: [UInt8]) -> CGImage {
-    let data = Data(rgba) as CFData
-    let provider = CGDataProvider(data: data)!
-    return CGImage(
-        width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-        space: CGColorSpace(name: CGColorSpace.sRGB)!,
-        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-    )!
-}
-
-private func makeCanvasRGBA(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) -> [UInt8] {
-    var px = [UInt8](repeating: 255, count: width * height * 4)
-    for i in stride(from: 0, to: px.count, by: 4) {
-        px[i] = r
-        px[i + 1] = g
-        px[i + 2] = b
-        px[i + 3] = 255
-    }
-    return px
-}
-
-private func fillRect(_ px: inout [UInt8], width w: Int, height h: Int,
-                      x0: Int, y0: Int, x1: Int, y1: Int,
-                      r: UInt8, g: UInt8, b: UInt8) {
-    let cx0 = max(0, x0), cy0 = max(0, y0)
-    let cx1 = min(w, x1), cy1 = min(h, y1)
-    guard cx0 < cx1, cy0 < cy1 else { return }
-    for y in cy0..<cy1 {
-        let row = y * w
-        for x in cx0..<cx1 {
-            let i = (row + x) * 4
-            px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255
-        }
-    }
-}
-
 private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
     guard let src = CGImageSourceCreateWithData(data as CFData, nil),
           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
@@ -56,15 +19,15 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
 
     @Test func detectCanvasFrameFindsWhiteSheetOnDarkPasteboard() {
         let w = 600, h = 400
-        var px = makeCanvasRGBA(width: w, height: h, r: 38, g: 40, b: 44)
+        var px = makeTestRGBA(width: w, height: h, r: 38, g: 40, b: 44)
         // White paper sheet inside dark pasteboard: x 150..510 (0.25..0.85), y 60..340 (0.15..0.85)
-        fillRect(&px, width: w, height: h, x0: 150, y0: 60, x1: 510, y1: 340, r: 252, g: 252, b: 252)
+        fillTestRect(&px, width: w, height: h, x0: 150, y0: 60, x1: 510, y1: 340, r: 252, g: 252, b: 252)
         // Simulated left toolbar button strip in AX frames (outside sheet).
         let axFrames = [
             ScreenRect(x: 10, y: 60, width: 48, height: 32),
             ScreenRect(x: 10, y: 110, width: 48, height: 32),
         ]
-        let cg = makeCGImage(width: w, height: h, rgba: px)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
         let winFrame = ScreenRect(x: 0, y: 0, width: Double(w), height: Double(h))
         let frame = VisionPerception.detectCanvasFrame(cgImage: cg, windowId: 101, windowFrame: winFrame, axFrames: axFrames)
 
@@ -79,18 +42,18 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
         #expect(VisionPerception.verifyCanvasBorder(cgImage: cg, frame: frame) == true)
 
         // Panning the sheet by 60 px invalidates the live border guard.
-        var panned = makeCanvasRGBA(width: w, height: h, r: 38, g: 40, b: 44)
-        fillRect(&panned, width: w, height: h, x0: 90, y0: 90, x1: 450, y1: 370, r: 252, g: 252, b: 252)
-        let pannedCG = makeCGImage(width: w, height: h, rgba: panned)
+        var panned = makeTestRGBA(width: w, height: h, r: 38, g: 40, b: 44)
+        fillTestRect(&panned, width: w, height: h, x0: 90, y0: 90, x1: 450, y1: 370, r: 252, g: 252, b: 252)
+        let pannedCG = makeTestCGImage(width: w, height: h, rgba: panned)
         #expect(VisionPerception.verifyCanvasBorder(cgImage: pannedCG, frame: frame) == false)
     }
 
     @Test func detectCanvasFrameFindsDarkArtboardOnLightPasteboard() {
         let w = 600, h = 400
-        var px = makeCanvasRGBA(width: w, height: h, r: 235, g: 235, b: 238)
+        var px = makeTestRGBA(width: w, height: h, r: 235, g: 235, b: 238)
         // Dark artboard: x 120..480 (0.20..0.80), y 50..350 (0.125..0.875)
-        fillRect(&px, width: w, height: h, x0: 120, y0: 50, x1: 480, y1: 350, r: 24, g: 28, b: 36)
-        let cg = makeCGImage(width: w, height: h, rgba: px)
+        fillTestRect(&px, width: w, height: h, x0: 120, y0: 50, x1: 480, y1: 350, r: 24, g: 28, b: 36)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
         let winFrame = ScreenRect(x: 0, y: 0, width: Double(w), height: Double(h))
         let frame = VisionPerception.detectCanvasFrame(cgImage: cg, windowId: 102, windowFrame: winFrame)
 
@@ -104,8 +67,8 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
 
     @Test func detectCanvasFrameFallsBackToViewportOnBorderlessCanvasAndHonorsExplicitRect() {
         let w = 400, h = 300
-        let px = makeCanvasRGBA(width: w, height: h, r: 250, g: 250, b: 250)
-        let cg = makeCGImage(width: w, height: h, rgba: px)
+        let px = makeTestRGBA(width: w, height: h, r: 250, g: 250, b: 250)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
         let winFrame = ScreenRect(x: 0, y: 0, width: Double(w), height: Double(h))
 
         let fallback = VisionPerception.detectCanvasFrame(cgImage: cg, windowId: 103, windowFrame: winFrame)
@@ -122,7 +85,7 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
 
     @Test func renderOverlayDrawsMagentaCanvasGridStrictlyInsideCanvasFrame() {
         let w = 400, h = 300
-        let base = CapturedImage(width: w, height: h, pixels: makeCanvasRGBA(width: w, height: h, r: 40, g: 40, b: 40),
+        let base = CapturedImage(width: w, height: h, pixels: makeTestRGBA(width: w, height: h, r: 40, g: 40, b: 40),
                                  origin: ScreenPoint(x: 0, y: 0), scale: 1)
         let cf = CanvasFrame(kind: .sheet, windowId: 1, windowFrame: ScreenRect(x: 0, y: 0, width: 400, height: 300),
                              normalizedRect: ScreenRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6))
@@ -140,16 +103,16 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
 
     @Test func analyzeCanvasTopologyFindsSeeded4PxGapUnder100MsAndPreviewsLeak() {
         let w = 400, h = 400
-        var px = makeCanvasRGBA(width: w, height: h, r: 255, g: 255, b: 255)
+        var px = makeTestRGBA(width: w, height: h, r: 255, g: 255, b: 255)
         // Draw a 4 px thick black box: x 100..300, y 100..300.
-        fillRect(&px, width: w, height: h, x0: 100, y0: 100, x1: 300, y1: 104, r: 0, g: 0, b: 0) // top wall
-        fillRect(&px, width: w, height: h, x0: 100, y0: 296, x1: 300, y1: 300, r: 0, g: 0, b: 0) // bottom wall
-        fillRect(&px, width: w, height: h, x0: 100, y0: 100, x1: 104, y1: 300, r: 0, g: 0, b: 0) // left wall
-        fillRect(&px, width: w, height: h, x0: 296, y0: 100, x1: 300, y1: 300, r: 0, g: 0, b: 0) // right wall
+        fillTestRect(&px, width: w, height: h, x0: 100, y0: 100, x1: 300, y1: 104, r: 0, g: 0, b: 0) // top wall
+        fillTestRect(&px, width: w, height: h, x0: 100, y0: 296, x1: 300, y1: 300, r: 0, g: 0, b: 0) // bottom wall
+        fillTestRect(&px, width: w, height: h, x0: 100, y0: 100, x1: 104, y1: 300, r: 0, g: 0, b: 0) // left wall
+        fillTestRect(&px, width: w, height: h, x0: 296, y0: 100, x1: 300, y1: 300, r: 0, g: 0, b: 0) // right wall
         // Seed an exact 4 px wide gap in the top wall at x = 198..<202, y = 100..<104.
-        fillRect(&px, width: w, height: h, x0: 198, y0: 100, x1: 202, y1: 104, r: 255, g: 255, b: 255)
+        fillTestRect(&px, width: w, height: h, x0: 198, y0: 100, x1: 202, y1: 104, r: 255, g: 255, b: 255)
 
-        let cg = makeCGImage(width: w, height: h, rgba: px)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
         let frame = CanvasFrame(kind: .sheet, windowId: 201, windowFrame: ScreenRect(x: 0, y: 0, width: 400, height: 400),
                                 normalizedRect: ScreenRect(x: 0, y: 0, width: 1, height: 1))
 
@@ -182,17 +145,17 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
         let w = 320, h = 320
         // Paint black exterior/walls and carve out a closed white U-shape cavity whose bounding-box center (160, 160)
         // lies strictly OUTSIDE the cavity (in the black tongue between the two arms of the U).
-        var px = makeCanvasRGBA(width: w, height: h, r: 255, g: 255, b: 255)
+        var px = makeTestRGBA(width: w, height: h, r: 255, g: 255, b: 255)
         // Outer black frame around the U-shape: x 40..280, y 40..280.
-        fillRect(&px, width: w, height: h, x0: 40, y0: 40, x1: 280, y1: 280, r: 0, g: 0, b: 0)
+        fillTestRect(&px, width: w, height: h, x0: 40, y0: 40, x1: 280, y1: 280, r: 0, g: 0, b: 0)
         // Carve left arm interior: x 50..100, y 50..270
-        fillRect(&px, width: w, height: h, x0: 50, y0: 50, x1: 100, y1: 270, r: 255, g: 255, b: 255)
+        fillTestRect(&px, width: w, height: h, x0: 50, y0: 50, x1: 100, y1: 270, r: 255, g: 255, b: 255)
         // Carve right arm interior: x 220..270, y 50..270
-        fillRect(&px, width: w, height: h, x0: 220, y0: 50, x1: 270, y1: 270, r: 255, g: 255, b: 255)
+        fillTestRect(&px, width: w, height: h, x0: 220, y0: 50, x1: 270, y1: 270, r: 255, g: 255, b: 255)
         // Carve wide bottom bar of the U (deepest pocket!): x 50..270, y 200..270 (70 px tall vs 50 px arms)
-        fillRect(&px, width: w, height: h, x0: 50, y0: 200, x1: 270, y1: 270, r: 255, g: 255, b: 255)
+        fillTestRect(&px, width: w, height: h, x0: 50, y0: 200, x1: 270, y1: 270, r: 255, g: 255, b: 255)
 
-        let cg = makeCGImage(width: w, height: h, rgba: px)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
         let frame = CanvasFrame(kind: .sheet, windowId: 202, windowFrame: ScreenRect(x: 0, y: 0, width: 320, height: 320),
                                 normalizedRect: ScreenRect(x: 0, y: 0, width: 1, height: 1))
         let result = VisionPerception.analyzeCanvasTopology(
@@ -225,7 +188,7 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
     @Test func visualDiffOmitsImageOnIdenticalAndCaretBlinkFrames() throws {
         let w = 400, h = 300
         let winFrame = ScreenRect(x: 0, y: 0, width: 400, height: 300)
-        let before = CapturedImage(width: w, height: h, pixels: makeCanvasRGBA(width: w, height: h, r: 255, g: 255, b: 255),
+        let before = CapturedImage(width: w, height: h, pixels: makeTestRGBA(width: w, height: h, r: 255, g: 255, b: 255),
                                    origin: ScreenPoint(x: 0, y: 0), scale: 1)
 
         // Identical frame -> omittedImage == true, jpeg == nil (0 vision tokens).
@@ -239,7 +202,7 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
 
         // Single 2×18 px caret blink -> filtered out cleanly -> omittedImage == true, jpeg == nil.
         var caretPx = before.pixels
-        fillRect(&caretPx, width: w, height: h, x0: 120, y0: 80, x1: 122, y1: 98, r: 0, g: 0, b: 0)
+        fillTestRect(&caretPx, width: w, height: h, x0: 120, y0: 80, x1: 122, y1: 98, r: 0, g: 0, b: 0)
         let caretAfter = CapturedImage(width: w, height: h, pixels: caretPx, origin: before.origin, scale: 1)
         let (caretSummary, caretJPEG) = try VisualDiffEngine.computeVisualDiff(
             before: before, after: caretAfter, windowFrame: winFrame, canvasFrame: nil, mode: .diff
@@ -257,11 +220,11 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
         let cf = CanvasFrame(kind: .sheet, windowId: 301, windowFrame: winFrame,
                              normalizedRect: ScreenRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8))
 
-        let before = CapturedImage(width: bw, height: bh, pixels: makeCanvasRGBA(width: bw, height: bh, r: 250, g: 250, b: 250),
+        let before = CapturedImage(width: bw, height: bh, pixels: makeTestRGBA(width: bw, height: bh, r: 250, g: 250, b: 250),
                                    origin: ScreenPoint(x: 0, y: 0), scale: 1)
-        var afterPx = makeCanvasRGBA(width: aw, height: ah, r: 250, g: 250, b: 250)
+        var afterPx = makeTestRGBA(width: aw, height: ah, r: 250, g: 250, b: 250)
         // Paint a ~10% area patch (316×316 in 1000×1000 Retina => 158×158 in 500×500 => ~10.0% area).
-        fillRect(&afterPx, width: aw, height: ah, x0: 200, y0: 200, x1: 516, y1: 516, r: 220, g: 40, b: 40)
+        fillTestRect(&afterPx, width: aw, height: ah, x0: 200, y0: 200, x1: 516, y1: 516, r: 220, g: 40, b: 40)
         let after = CapturedImage(width: aw, height: ah, pixels: afterPx, origin: ScreenPoint(x: 0, y: 0), scale: 2)
 
         let (summary, jpeg) = try VisualDiffEngine.computeVisualDiff(
@@ -285,7 +248,7 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
 
     @Test func sampleColorReturnsExactHexLabAndLowStddevOnFlatSwatch() {
         let w = 64, h = 64
-        let px = makeCanvasRGBA(width: w, height: h, r: 0x33, g: 0x88, b: 0xCC)
+        let px = makeTestRGBA(width: w, height: h, r: 0x33, g: 0x88, b: 0xCC)
         let img = CapturedImage(width: w, height: h, pixels: px, origin: ScreenPoint(x: 0, y: 0), scale: 1)
         let probe = Capture.sampleColor(in: img, location: "canvas@(0.5,0.5)")
         let expectedLab = ColourSample.srgbToLab(r: 0x33, g: 0x88, b: 0xCC)
@@ -301,7 +264,7 @@ private func jpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
 
         // Two-color swatch yields elevated stddev and both swatches in top-3 palette.
         var split = px
-        fillRect(&split, width: w, height: h, x0: 32, y0: 0, x1: 64, y1: 64, r: 0xE8, g: 0x40, b: 0x20)
+        fillTestRect(&split, width: w, height: h, x0: 32, y0: 0, x1: 64, y1: 64, r: 0xE8, g: 0x40, b: 0x20)
         let splitImg = CapturedImage(width: w, height: h, pixels: split, origin: img.origin, scale: 1)
         let splitProbe = Capture.sampleColor(in: splitImg)
         #expect(splitProbe.stddev > 30.0)

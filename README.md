@@ -72,10 +72,11 @@ Codex caches plugin files. After rebuilding, remove and add the plugin again to 
 
 | Tool | Purpose |
 |---|---|
-| `look` | Always loaded. Read the app's windows and controls as text with element refs (`e#`, `w#`), in milliseconds; optionally with menu commands, a screenshot, a normalized `region`, an `overlay` (`none`, `grid`, `marks`, `grid+marks` returning zero-key `m#` perceptual marks), or an expanded subtree (`under: "e#"`). `find` returns only matching lines and menus; `all_windows` also lists inactive documents. |
+| `look` | Always loaded. Read the app's windows and controls as text with element refs (`e#`, `w#`), in milliseconds; optionally with menu commands, a screenshot, a normalized `region`, an `overlay` (`none`, `grid`, `marks`, `grid+marks` returning hybrid `[e#]` + zero-key `[m#]` perceptual marks, `canvas`, `canvas_and_grid`), `topology` (enclosed regions, open gaps, seed points), `compare` (pixel & perceptual comparison against a reference image), or an expanded subtree (`under: "e#"`). `find` returns only matching lines and menus; `all_windows` also lists inactive documents. |
 | `act` | Always loaded. Run the [plan-language](docs/plan-language.md) steps the host writes, one or many per call, and report each step's outcome and what changed in the app. Takes the program inline or from a file, named `inputs`, a time budget and a step limit, and can attach a screenshot. |
 | `do` | On-demand. Hand a whole task, described in words, to the server's planning model. Takes named `inputs` for bulk data. |
 | `ask` | On-demand. Answer typed visual questions about the app's focused window using a vision model when configured, or return the window JPEG with the questions so the multimodal host can answer directly with no API key. |
+| `decompose_image` | On-demand. Deterministically decompose a local reference image into `$ref` SVG/polyline strokes and perceptual color layers with interior fill seeds (`lineart`, `contours`) via Apple Vision with no API key. |
 | `job` | On-demand. Wait for, inspect, or cancel long-running work. |
 
 ### The host's loop

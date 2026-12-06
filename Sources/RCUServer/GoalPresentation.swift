@@ -143,7 +143,7 @@ public enum GoalPresentation {
     }
 
     /// Compact `r# seed=...`, `gaps:`, and `preview_fill:` lines for `look(topology: ...)` output.
-    public static func topologyLines(_ topology: CanvasTopologyResult, frame: CanvasFrame? = nil) -> [String] {
+    public static func topologyLines(_ topology: CanvasTopologyResult) -> [String] {
         var lines: [String] = []
         for region in topology.regions {
             let sx = String(format: "%.3f", region.interiorSeed.x)
@@ -184,7 +184,6 @@ public enum GoalPresentation {
             }
             lines.append("preview_fill: " + parts.joined(separator: " "))
         }
-        _ = frame
         return lines
     }
 

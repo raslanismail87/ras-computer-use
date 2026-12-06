@@ -5,62 +5,6 @@ import Testing
 @testable import RCUCore
 @testable import RCUMac
 
-private func makeCGImage(width: Int, height: Int, rgba: [UInt8]) -> CGImage {
-    let data = Data(rgba) as CFData
-    let provider = CGDataProvider(data: data)!
-    return CGImage(
-        width: width,
-        height: height,
-        bitsPerComponent: 8,
-        bitsPerPixel: 32,
-        bytesPerRow: width * 4,
-        space: CGColorSpace(name: CGColorSpace.sRGB)!,
-        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-        provider: provider,
-        decode: nil,
-        shouldInterpolate: true,
-        intent: .defaultIntent
-    )!
-}
-
-private func makeSolidRGBA(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) -> [UInt8] {
-    var px = [UInt8](repeating: 255, count: width * height * 4)
-    for i in stride(from: 0, to: px.count, by: 4) {
-        px[i] = r
-        px[i + 1] = g
-        px[i + 2] = b
-        px[i + 3] = 255
-    }
-    return px
-}
-
-private func fillRect(
-    _ px: inout [UInt8],
-    width w: Int,
-    height h: Int,
-    x0: Int,
-    y0: Int,
-    x1: Int,
-    y1: Int,
-    r: UInt8,
-    g: UInt8,
-    b: UInt8
-) {
-    let cx0 = max(0, x0), cy0 = max(0, y0)
-    let cx1 = min(w, x1), cy1 = min(h, y1)
-    guard cx0 < cx1, cy0 < cy1 else { return }
-    for y in cy0..<cy1 {
-        let row = y * w
-        for x in cx0..<cx1 {
-            let i = (row + x) * 4
-            px[i] = r
-            px[i + 1] = g
-            px[i + 2] = b
-            px[i + 3] = 255
-        }
-    }
-}
-
 private func strokeCircle(
     _ px: inout [UInt8],
     width w: Int,
@@ -99,9 +43,9 @@ private func strokeCircle(
         // A contour detector would emit 2 concentric rings (inner + outer walls);
         // centerline skeletonization must produce 1 single closed centerline stroke!
         let w = 240, h = 240
-        var px = makeSolidRGBA(width: w, height: h, r: 255, g: 255, b: 255)
+        var px = makeTestRGBA(width: w, height: h, r: 255, g: 255, b: 255)
         strokeCircle(&px, width: w, height: h, cx: 120, cy: 120, radius: 64, thickness: 10, r: 10, g: 10, b: 10)
-        let img = makeCGImage(width: w, height: h, rgba: px)
+        let img = makeTestCGImage(width: w, height: h, rgba: px)
 
         let (ref, preview) = try ReferenceDecomposer.decompose(
             cgImage: img,
@@ -133,12 +77,12 @@ private func strokeCircle(
 
     @Test func lineartModeExtractsSingleCenterlinesForThickCircleAndCross() throws {
         let w = 240, h = 240
-        var px = makeSolidRGBA(width: w, height: h, r: 255, g: 255, b: 255)
+        var px = makeTestRGBA(width: w, height: h, r: 255, g: 255, b: 255)
         // Thick 8 px circle + thick 8 px horizontal & vertical cross bars inside.
         strokeCircle(&px, width: w, height: h, cx: 120, cy: 120, radius: 70, thickness: 8, r: 12, g: 12, b: 12)
-        fillRect(&px, width: w, height: h, x0: 50, y0: 116, x1: 190, y1: 124, r: 12, g: 12, b: 12)
-        fillRect(&px, width: w, height: h, x0: 116, y0: 50, x1: 124, y1: 190, r: 12, g: 12, b: 12)
-        let img = makeCGImage(width: w, height: h, rgba: px)
+        fillTestRect(&px, width: w, height: h, x0: 50, y0: 116, x1: 190, y1: 124, r: 12, g: 12, b: 12)
+        fillTestRect(&px, width: w, height: h, x0: 116, y0: 50, x1: 124, y1: 190, r: 12, g: 12, b: 12)
+        let img = makeTestCGImage(width: w, height: h, rgba: px)
 
         let (ref, _) = try ReferenceDecomposer.decompose(
             cgImage: img,
@@ -165,10 +109,10 @@ private func strokeCircle(
         // - Left red block (#DC2828) at x 20..120, y 40..160 (center ~0.233, 0.500)
         // - Right green block (#28B446) at x 170..270, y 40..160 (center ~0.733, 0.500)
         let w = 300, h = 200
-        var px = makeSolidRGBA(width: w, height: h, r: 64, g: 144, b: 224)
-        fillRect(&px, width: w, height: h, x0: 20, y0: 40, x1: 120, y1: 160, r: 220, g: 40, b: 40)
-        fillRect(&px, width: w, height: h, x0: 170, y0: 40, x1: 270, y1: 160, r: 40, g: 180, b: 70)
-        let img = makeCGImage(width: w, height: h, rgba: px)
+        var px = makeTestRGBA(width: w, height: h, r: 64, g: 144, b: 224)
+        fillTestRect(&px, width: w, height: h, x0: 20, y0: 40, x1: 120, y1: 160, r: 220, g: 40, b: 40)
+        fillTestRect(&px, width: w, height: h, x0: 170, y0: 40, x1: 270, y1: 160, r: 40, g: 180, b: 70)
+        let img = makeTestCGImage(width: w, height: h, rgba: px)
 
         let (ref, preview) = try ReferenceDecomposer.decompose(
             cgImage: img,

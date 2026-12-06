@@ -1,9 +1,8 @@
 import Foundation
 
 extension TaskEngine {
-    /// How long the app must have been silent before the state a caller's program left is read, and the longest that
-    /// is waited for (views that keep arriving, an animation that keeps reporting).
-    static let afterQuietMs = 80.0
+    /// The longest that is waited for the state a caller's program left (views that keep arriving, an animation that
+    /// keeps reporting).
     static let afterSettleMaxMs = 600.0
     /// What is kept of the grace after the budget when the after-run report is read.
     static let afterReserveMs = 1500.0
@@ -393,8 +392,6 @@ extension TaskEngine {
         }
     }
 
-    static func isPointerOrKeys(_ s: Step) -> Bool { [.click, .dclick, .rclick, .key, .type, .drag, .scroll].contains(s.action) }
-
     /// Controls a real click operates the same way an accessibility press would.
     static let clickableRoles: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXGroup", "AXRow", "AXCell", "AXStaticText",
                                               "AXImage", "AXLink", "AXTab", "AXSwitch", "AXDisclosureTriangle"]
@@ -412,7 +409,7 @@ extension TaskEngine {
     /// block modal teardown on `AXPress`. Such visible Qt controls outside standard file panels receive a pointer
     /// click instead, keeping `AXPress` for out-of-view controls and native macOS file panels.
     static func needsPointerClick(_ el: UIElement, app: AppRef, in snap: Snapshot?) -> Bool {
-        guard app.toolkit == "qt", el.subrole != "AXTabButton", !(snap.map(panelInFront) ?? false) else { return false }
+        guard app.toolkit == "qt", el.subrole != "AXTabButton", !(snap.map(nativePanelInFront) ?? false) else { return false }
         if ["AXCheckBox", "AXRadioButton"].contains(el.role) { return true }
         guard el.role == "AXButton" else { return false }
         guard let f = el.frame, f.width >= 4, f.height >= 4 else { return false }

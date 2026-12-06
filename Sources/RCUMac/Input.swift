@@ -69,7 +69,7 @@ final class EventPoster: @unchecked Sendable {
                     try validate?()
                     return try work(self)
                 }
-                // A batch that stops early never leaves a key or button down (deliberate holds across batches stay).
+                // A batch that stops early releases all currently held buttons and keys so nothing sticks down.
                 if case .failure = r { self.releaseHeld() }
                 self.lastMousePoint = nil
                 self.signal = nil
@@ -656,7 +656,6 @@ final class EventPoster: @unchecked Sendable {
                         try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                                   pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
                         releaseHeld()
-                        _ = try? modifierEvents(modifiers, down: false, target: target)
                         throw DesktopError.userBusy(String(format: "the %@ was used during a stroke (cursor %.1f pt off the path); it stopped after releasing the button",
                                                            typed ? "keyboard" : "mouse", off))
                     }
@@ -702,7 +701,6 @@ final class EventPoster: @unchecked Sendable {
                             try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                                       pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
                             releaseHeld()
-                            _ = try? modifierEvents(modifiers, down: false, target: target)
                             throw DesktopError.userBusy(String(format: "the %@ was used during a stroke (cursor %.1f pt off the path); it stopped after releasing the button",
                                                                typed ? "keyboard" : "mouse", off))
                         }

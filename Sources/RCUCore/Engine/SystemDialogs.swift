@@ -4,16 +4,42 @@ import Foundation
 /// name field must go through the Go-to-folder sheet, otherwise the panel saves a file literally named "/a/b/c".
 enum SystemDialogs {
     static let savePanelIdentifiers: Set<String> = ["save-panel", "open-panel", "NSSavePanel", "NSOpenPanel"]
+    static let saveOnlyPanelIdentifiers: Set<String> = ["save-panel", "NSSavePanel"]
+    private static let nonNameFieldIdentifiers: Set<String> = ["PathTextField", "TagField"]
 
-    /// A text field inside a native save/open panel (the panel may be listed as its own window or as a sheet element).
+    /// A text field inside a native save panel (the panel may be listed as its own window or as a sheet element).
+    /// Excludes search fields, Go-to-folder (`PathTextField`), tag fields, and Open-panel fields.
     static func isSavePanelField(_ el: UIElement?, in snap: Snapshot) -> Bool {
         guard let el, ["AXTextField", "AXComboBox"].contains(el.role), let f = el.frame else { return false }
+        if el.subrole == "AXSearchField" || isGoToField(el) { return false }
+        if let id = el.identifier, nonNameFieldIdentifiers.contains(id) { return false }
         // AppKit's own identifier for the panel's name field (Qt and other toolkits show the same native panel).
         if el.identifier == "saveAsNameTextField" { return true }
-        return snap.elements.contains { panel in
-            guard let id = panel.identifier, savePanelIdentifiers.contains(id), let pf = panel.frame else { return false }
+        if snap.elements.contains(where: { panel in
+            guard let id = panel.identifier, saveOnlyPanelIdentifiers.contains(id), let pf = panel.frame else { return false }
             return pf.contains(f.center)
+        }) {
+            return true
         }
+        // Native/XPC save dialogs (e.g. AWT/JBR Save-As sheets) that expose AppKit panel structure (`where popup` or
+        // `OKButton` + `CancelButton` inside a Save/Export dialog) without tagging the filename field as `saveAsNameTextField`.
+        if let wRef = el.windowRef, openPanelWindow(in: snap) != wRef {
+            let siblings = snap.elements.filter { $0.windowRef == wRef }
+            let siblingIds = Set(siblings.compactMap(\.identifier))
+            let hasNativeSaveMarkers = siblingIds.contains("OKButton") && siblingIds.contains("CancelButton")
+                && siblingIds.contains("where popup")
+            if hasNativeSaveMarkers {
+                let nameCandidates = siblings.filter {
+                    ["AXTextField", "AXComboBox"].contains($0.role)
+                        && $0.subrole != "AXSearchField"
+                        && !isGoToField($0)
+                        && !($0.identifier.map(nonNameFieldIdentifiers.contains) ?? false)
+                }
+                if nameCandidates.count == 1 && nameCandidates[0].ref == el.ref { return true }
+                if el.focused && nameCandidates.contains(where: { $0.ref == el.ref }) { return true }
+            }
+        }
+        return false
     }
 
     /// The window of a native open panel: AppKit's OK and Cancel buttons and location controls, but no name field.
@@ -150,7 +176,9 @@ enum SystemDialogs {
             recordNavigatedFolder(folder, for: run, pid: app.pid)
         }
         func nameField(_ s: Snapshot) -> UIElement? {
-            fp.flatMap { Resolver.find($0, in: s) } ?? s.elements.first { isSavePanelField($0, in: s) }
+            s.elements.first { $0.identifier == "saveAsNameTextField" }
+                ?? fp.flatMap { Resolver.find($0, in: s) }
+                ?? s.elements.first { isSavePanelField($0, in: s) }
         }
         // Put the file name into the (re-resolved) name field.
         guard let found = nameField(after) else { throw DesktopError.failed("save panel name field not found after navigating") }
@@ -248,6 +276,8 @@ enum SystemDialogs {
         let panelNameField: (element: UIElement, snapshotId: UInt64)? =
             panel.elements.first(where: { $0.identifier == "saveAsNameTextField" }).map { ($0, panel.id) }
             ?? before.elements.first(where: { $0.identifier == "saveAsNameTextField" }).map { ($0, before.id) }
+            ?? panel.elements.first(where: { isSavePanelField($0, in: panel) }).map { ($0, panel.id) }
+            ?? before.elements.first(where: { isSavePanelField($0, in: before) }).map { ($0, before.id) }
         let panelWindow: (ref: String, snapshotId: UInt64, isFocused: Bool)? = {
             if let nf = panelNameField, let wRef = nf.element.windowRef {
                 let win = (nf.snapshotId == panel.id ? panel.window(wRef) : before.window(wRef))

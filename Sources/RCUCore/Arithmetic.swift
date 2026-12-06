@@ -331,11 +331,6 @@ public struct CIELAB: Codable, Hashable, Sendable {
 }
 
 extension Arithmetic {
-    /// Converts 8-bit sRGB channels to CIE L*a*b* (D65).
-    public static func srgbToLab(r: UInt8, g: UInt8, b: UInt8) -> CIELAB {
-        ColourSample.srgbToLab(r: r, g: g, b: b)
-    }
-
     /// Perceptual color difference CIEDE2000 between two CIE L*a*b* colors.
     public static func deltaE2000(_ a: CIELAB, _ b: CIELAB) -> Double {
         ColourSample.deltaE2000(a, b)

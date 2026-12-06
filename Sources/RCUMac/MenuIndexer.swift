@@ -227,23 +227,6 @@ enum MenuIndexer {
         return resolveBranch(path: path, topBar: bar, menuCache: &menuCache, read: read)
     }
 
-    /// Resolves the first matching path from `paths` sharing a single top-level menu bar read and per-menu cache
-    /// (e.g. `menu "View › Hide X" | "View › Show X"` walks `"View"` once in ~1.5 ms with zero full rebuilds).
-    static func resolveFirst(paths: [[String]], pid: pid_t) -> (MenuCommand, AXUIElement)? {
-        let eligible = paths.filter { $0.count >= 2 }
-        guard !eligible.isEmpty else { return nil }
-        let read = Reader()
-        guard let bar = readTopBar(pid: pid, read: read) else { return nil }
-        var menuCache: [AXUIElement: CachedMenuLevel] = [:]
-        for path in eligible {
-            if read.stalled { return nil }
-            if case .found(let cmd, let el) = resolveBranch(path: path, topBar: bar, menuCache: &menuCache, read: read) {
-                return (cmd, el)
-            }
-        }
-        return nil
-    }
-
     /// Resolves the first matching path from `paths` against an existing `Index`.
     static func resolveFirst(paths: [[String]], in index: Index) -> (MenuCommand, AXUIElement)? {
         for path in paths {
@@ -410,16 +393,21 @@ enum MenuIndexer {
     }
 
     /// Rebuilds only the specified top-level menus and splices them into `existing` in place.
-    /// Returns nil if any requested top-level menu could not be found (caller falls back to full rebuild).
+    /// Removes stale entries for every dirty target in `titles` (even if a menu was dynamically emptied/removed),
+    /// returning nil only when the menu bar could not be read completely so callers fall back to a full rebuild.
     static func rebuildTopLevel(pid: pid_t, titles: Set<String>, mergingInto existing: Index, maxItems: Int = 2500) -> Index? {
         let normalizedTargets = Set(titles.map { normalize($0) })
         guard !normalizedTargets.isEmpty else { return nil }
         let partial = buildMenus(pid: pid, onlyTopTitles: normalizedTargets, maxItems: maxItems)
-        guard partial.complete, !partial.commands.isEmpty else { return nil }
-        let rebuiltTops = Set(partial.commands.compactMap { $0.path.first.map(normalize) })
+        guard partial.complete else { return nil }
+        return mergePartial(partial, replacingTops: normalizedTargets, into: existing)
+    }
+
+    /// Pure merge helper splicing a partial top-level rebuild into `existing`, evicting every replaced target title.
+    static func mergePartial(_ partial: Index, replacingTops normalizedTargets: Set<String>, into existing: Index) -> Index {
         var commands = existing.commands.filter { cmd in
             guard let top = cmd.path.first else { return true }
-            return !rebuiltTops.contains(normalize(top))
+            return !normalizedTargets.contains(normalize(top))
         }
         var items: [String: AXUIElement] = [:]
         items.reserveCapacity(commands.count + partial.commands.count)

@@ -6,49 +6,6 @@ import Testing
 @testable import RCUCore
 @testable import RCUMac
 
-/// Runs synchronous CoreGraphics / Vision work off Swift's cooperative thread pool at utility QoS
-/// so parallel timer tests never contend for cooperative pool threads.
-private func runOffPool<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
-    await withCheckedContinuation { continuation in
-        DispatchQueue.global(qos: .utility).async {
-            continuation.resume(returning: work())
-        }
-    }
-}
-
-private func runOffPoolThrowing<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-    try await withCheckedThrowingContinuation { continuation in
-        DispatchQueue.global(qos: .utility).async {
-            do {
-                continuation.resume(returning: try work())
-            } catch {
-                continuation.resume(throwing: error)
-            }
-        }
-    }
-}
-
-private func makeW45CanvasImage(
-    width: Int,
-    height: Int,
-    background: (r: UInt8, g: UInt8, b: UInt8),
-    rects: [(x0: Int, y0: Int, x1: Int, y1: Int, r: UInt8, g: UInt8, b: UInt8)] = []
-) -> CGImage {
-    let ctx = CGContext(
-        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-        space: CGColorSpace(name: CGColorSpace.sRGB)!,
-        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-    )!
-    ctx.setFillColor(red: CGFloat(background.r) / 255, green: CGFloat(background.g) / 255, blue: CGFloat(background.b) / 255, alpha: 1)
-    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    for rect in rects {
-        ctx.setFillColor(red: CGFloat(rect.r) / 255, green: CGFloat(rect.g) / 255, blue: CGFloat(rect.b) / 255, alpha: 1)
-        let cgY = height - rect.y1
-        ctx.fill(CGRect(x: rect.x0, y: cgY, width: rect.x1 - rect.x0, height: rect.y1 - rect.y0))
-    }
-    return ctx.makeImage()!
-}
-
 /// Renders a synthetic `1728×1020` dark Electron modal containing an `11 pt` `"Get Started"` button and
 /// stacked dark-theme layer labels (`"Blue"` / `"Background"`) in top-left screen coordinates.
 private func makeDarkElectronModalImage(
@@ -277,17 +234,17 @@ private func makeDarkElectronModalImage(
                 (733, 379, 995, 641, 18, 18, 18),    // 3 px dark canvas border
                 (736, 382, 992, 638, 255, 255, 255), // 256×256 white paper canvas
             ]
-            let cg = makeW45CanvasImage(width: w, height: h, background: (0x4D, 0x4D, 0x4D), rects: shadowRects)
+            let cg = makeTestCanvasCGImage(width: w, height: h, background: (0x4D, 0x4D, 0x4D), rects: shadowRects)
             let frame = VisionPerception.detectCanvasFrame(cgImage: cg, windowId: 4501, windowFrame: winFrame)
             let initOK = VisionPerception.verifyCanvasBorder(cgImage: cg, frame: frame)
 
-            let drawnCG = makeW45CanvasImage(
+            let drawnCG = makeTestCanvasCGImage(
                 width: w, height: h, background: (0x4D, 0x4D, 0x4D),
                 rects: shadowRects + [(810, 460, 910, 560, 210, 45, 45)]
             )
             let dOK = VisionPerception.verifyCanvasBorder(cgImage: drawnCG, frame: frame)
 
-            let pannedCG = makeW45CanvasImage(width: w, height: h, background: (0x4D, 0x4D, 0x4D), rects: [
+            let pannedCG = makeTestCanvasCGImage(width: w, height: h, background: (0x4D, 0x4D, 0x4D), rects: [
                 (771, 417, 1041, 687, 52, 52, 52),
                 (773, 419, 1035, 681, 18, 18, 18),
                 (776, 422, 1032, 678, 255, 255, 255),
@@ -312,12 +269,12 @@ private func makeDarkElectronModalImage(
             kritaRects.append((611, 291, 881, 561, 52, 52, 52))
             kritaRects.append((613, 293, 875, 555, 18, 18, 18))
             kritaRects.append((616, 296, 872, 552, 255, 255, 255))
-            let kritaCG = makeW45CanvasImage(width: w, height: h, background: (0x4D, 0x4D, 0x4D), rects: kritaRects)
+            let kritaCG = makeTestCanvasCGImage(width: w, height: h, background: (0x4D, 0x4D, 0x4D), rects: kritaRects)
             let kFrame = VisionPerception.detectCanvasFrame(cgImage: kritaCG, windowId: 4502, windowFrame: winFrame)
 
             // Case C: #808080 pasteboard with 3 px dark border + wider subtle outer drop shadow (ΔRGB=21 <= 24, > 20)
             // extending ~2 grid cells outside the paper edge so only a >= 3-cell halo inner gap clears it cleanly.
-            let lightGrayCG = makeW45CanvasImage(width: w, height: h, background: (0x80, 0x80, 0x80), rects: [
+            let lightGrayCG = makeTestCanvasCGImage(width: w, height: h, background: (0x80, 0x80, 0x80), rects: [
                 (716, 366, 1012, 654, 121, 121, 121), // subtle 2-cell outer shadow ring
                 (733, 379, 995, 641, 20, 20, 20),     // 3 px dark canvas border
                 (736, 382, 992, 638, 255, 255, 255),  // 256×256 white paper canvas

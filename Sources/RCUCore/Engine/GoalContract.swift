@@ -146,11 +146,6 @@ public struct GoalContract: Codable, Hashable, Sendable {
         return noGlue.unicodeScalars.allSatisfy { !CharacterSet.letters.contains($0) && !CharacterSet.decimalDigits.contains($0) }
     }
 
-    /// The one entered line the goal's formatting clauses name, nil when they name none, several, or all of the text.
-    static func formattedLine(in goal: String, lines: [String]) -> String? {
-        formattedLineAndTraits(in: goal, lines: lines)?.line
-    }
-
     private static func formattedLineAndTraits(in goal: String, lines: [String]) -> (line: String, traits: [String])? {
         // Quotes become markers, so their commas and words split and match nothing.
         var masked = goal

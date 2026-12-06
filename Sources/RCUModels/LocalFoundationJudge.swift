@@ -27,7 +27,7 @@ public final class LocalFoundationJudge: Judge, CandidateHealer, Sendable {
 
     public let deadlineSeconds: TimeInterval
     public let minConfidence: Double
-    private let warmTracker = WarmTracker()
+    private static let warmTracker = WarmTracker()
 
     public init(deadlineSeconds: TimeInterval = 4.0, minConfidence: Double = HealPolicy.minConfidence) {
         self.deadlineSeconds = deadlineSeconds
@@ -44,17 +44,6 @@ public final class LocalFoundationJudge: Judge, CandidateHealer, Sendable {
         return false
     }
 
-    /// True when the on-device model is available and advertises `.vision` capability for image attachments.
-    public static var supportsVision: Bool {
-        #if canImport(FoundationModels)
-        if #available(macOS 27.0, *) {
-            let model = SystemLanguageModel.default
-            return model.isAvailable && model.capabilities.contains(.vision)
-        }
-        #endif
-        return false
-    }
-
     /// Prewarms the on-device `LanguageModelSession` (~7 ms) so the first judgement or heal is warm.
     public func prewarm() async {
         #if canImport(FoundationModels)
@@ -62,6 +51,7 @@ public final class LocalFoundationJudge: Judge, CandidateHealer, Sendable {
             guard SystemLanguageModel.default.isAvailable else { return }
             let session = LanguageModelSession(model: SystemLanguageModel.default)
             session.prewarm()
+            Self.warmTracker.markWarm()
         }
         #endif
     }
@@ -253,7 +243,7 @@ private extension LocalFoundationJudge {
         guard model.isAvailable else { return nil }
 
         let promptText = Self.formatHealPrompt(query: query, roleHint: roleHint, candidates: candidates)
-        let effectiveDeadlineMs = warmTracker.isWarm ? deadlineMs : max(deadlineMs, Self.coldHealDeadlineMs)
+        let effectiveDeadlineMs = Self.warmTracker.isWarm ? deadlineMs : max(deadlineMs, Self.coldHealDeadlineMs)
         let deadlineNs = Int64(effectiveDeadlineMs) * 1_000_000
 
         do {
@@ -263,7 +253,7 @@ private extension LocalFoundationJudge {
                 let resp = try await session.respond(to: promptText, generating: LocalHealOutput.self, options: options)
                 return resp.content
             }
-            warmTracker.markWarm()
+            Self.warmTracker.markWarm()
 
             let idx = output.candidateIndex
             let conf = Self.clampUnit(output.confidence)
@@ -362,20 +352,11 @@ private extension LocalFoundationJudge {
         nanoseconds: Int64,
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                try await operation()
-            }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(max(1, nanoseconds)))
-                throw ModelError.timeout("local FoundationModels judge exceeded deadline")
-            }
-            guard let first = try await group.next() else {
-                throw ModelError.timeout("local FoundationModels judge produced no result")
-            }
-            group.cancelAll()
-            return first
-        }
+        try await Deadline.raceThrowing(
+            nanoseconds: UInt64(max(1, nanoseconds)),
+            timeoutError: ModelError.timeout("local FoundationModels judge exceeded deadline"),
+            operation
+        )
     }
 }
 

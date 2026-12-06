@@ -6,69 +6,14 @@ import Testing
 
 @Suite struct Wave41MacTests {
 
-    private static func makeCGImage(width: Int, height: Int, rgba: [UInt8]) -> CGImage {
-        let data = Data(rgba) as CFData
-        let provider = CGDataProvider(data: data)!
-        return CGImage(
-            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-            space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-        )!
-    }
-
-    private static func makeRGBA(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) -> [UInt8] {
-        var px = [UInt8](repeating: 255, count: width * height * 4)
-        for i in stride(from: 0, to: px.count, by: 4) {
-            px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255
-        }
-        return px
-    }
-
-    private static func fillRect(_ px: inout [UInt8], width w: Int, height h: Int,
-                                 x0: Int, y0: Int, x1: Int, y1: Int,
-                                 r: UInt8, g: UInt8, b: UInt8) {
-        let cx0 = max(0, x0), cy0 = max(0, y0)
-        let cx1 = min(w, x1), cy1 = min(h, y1)
-        guard cx0 < cx1, cy0 < cy1 else { return }
-        for y in cy0..<cy1 {
-            let row = y * w
-            for x in cx0..<cx1 {
-                let i = (row + x) * 4
-                px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255
-            }
-        }
-    }
-
-    private final class LockedFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _value: Bool
-        init(_ initial: Bool = false) { _value = initial }
-        var value: Bool {
-            get { lock.withLock { _value } }
-            set { lock.withLock { _value = newValue } }
-        }
-    }
-
-    private final class LockedInt: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _value: Int
-        init(_ initial: Int = 0) { _value = initial }
-        var value: Int {
-            get { lock.withLock { _value } }
-            set { lock.withLock { _value = newValue } }
-        }
-        func inc() { lock.withLock { _value += 1 } }
-    }
-
     // MARK: - 1A. Flush-to-Edge Sheet Detection (Fit View Portrait & Landscape)
 
     @Test func detectCanvasFrameFindsPortraitSheetFlushToTopAndBottom() {
         let w = 640, h = 480
         // Dark gray pasteboard on left and right; white portrait sheet spans full height y=0..<h.
-        var px = Self.makeRGBA(width: w, height: h, r: 120, g: 120, b: 120)
-        Self.fillRect(&px, width: w, height: h, x0: 170, y0: 0, x1: 470, y1: h, r: 255, g: 255, b: 255)
-        let cg = Self.makeCGImage(width: w, height: h, rgba: px)
+        var px = makeTestRGBA(width: w, height: h, r: 120, g: 120, b: 120)
+        fillTestRect(&px, width: w, height: h, x0: 170, y0: 0, x1: 470, y1: h, r: 255, g: 255, b: 255)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
 
         let frame = VisionPerception.detectCanvasFrame(
             cgImage: cg,
@@ -85,9 +30,9 @@ import Testing
     @Test func detectCanvasFrameFindsLandscapeSheetFlushToLeftAndRight() {
         let w = 640, h = 480
         // Dark pasteboard on top and bottom; white landscape sheet spans full width x=0..<w.
-        var px = Self.makeRGBA(width: w, height: h, r: 44, g: 46, b: 50)
-        Self.fillRect(&px, width: w, height: h, x0: 0, y0: 96, x1: w, y1: 384, r: 252, g: 252, b: 252)
-        let cg = Self.makeCGImage(width: w, height: h, rgba: px)
+        var px = makeTestRGBA(width: w, height: h, r: 44, g: 46, b: 50)
+        fillTestRect(&px, width: w, height: h, x0: 0, y0: 96, x1: w, y1: 384, r: 252, g: 252, b: 252)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
 
         let frame = VisionPerception.detectCanvasFrame(
             cgImage: cg,
@@ -103,8 +48,8 @@ import Testing
 
     @Test func detectCanvasFrameStillFallsBackToViewportOnUniformBorderlessCanvas() {
         let w = 640, h = 480
-        let px = Self.makeRGBA(width: w, height: h, r: 245, g: 245, b: 245)
-        let cg = Self.makeCGImage(width: w, height: h, rgba: px)
+        let px = makeTestRGBA(width: w, height: h, r: 245, g: 245, b: 245)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
 
         let frame = VisionPerception.detectCanvasFrame(
             cgImage: cg,
@@ -119,12 +64,12 @@ import Testing
         let w = 640, h = 480
         // Mid-gray pasteboard on left and right, dark top tab bar & bottom status bar spanning full width,
         // and a painted sky-blue + meadow-green portrait illustration inside x=170..470, y=28..452.
-        var px = Self.makeRGBA(width: w, height: h, r: 128, g: 128, b: 128)
-        Self.fillRect(&px, width: w, height: h, x0: 0, y0: 0, x1: w, y1: 28, r: 56, g: 56, b: 56)
-        Self.fillRect(&px, width: w, height: h, x0: 0, y0: 452, x1: w, y1: h, r: 56, g: 56, b: 56)
-        Self.fillRect(&px, width: w, height: h, x0: 170, y0: 28, x1: 470, y1: 240, r: 112, g: 199, b: 235)
-        Self.fillRect(&px, width: w, height: h, x0: 170, y0: 240, x1: 470, y1: 452, r: 111, g: 177, b: 77)
-        let cg = Self.makeCGImage(width: w, height: h, rgba: px)
+        var px = makeTestRGBA(width: w, height: h, r: 128, g: 128, b: 128)
+        fillTestRect(&px, width: w, height: h, x0: 0, y0: 0, x1: w, y1: 28, r: 56, g: 56, b: 56)
+        fillTestRect(&px, width: w, height: h, x0: 0, y0: 452, x1: w, y1: h, r: 56, g: 56, b: 56)
+        fillTestRect(&px, width: w, height: h, x0: 170, y0: 28, x1: 470, y1: 240, r: 112, g: 199, b: 235)
+        fillTestRect(&px, width: w, height: h, x0: 170, y0: 240, x1: 470, y1: 452, r: 111, g: 177, b: 77)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
 
         let frame = VisionPerception.detectCanvasFrame(
             cgImage: cg,
@@ -215,7 +160,7 @@ import Testing
 
     @Test func lineartModeTracesPerimeterOfWideDarkFilledCircleInsteadOfCollapsingToCenter() throws {
         let w = 320, h = 320
-        var px = Self.makeRGBA(width: w, height: h, r: 255, g: 255, b: 255)
+        var px = makeTestRGBA(width: w, height: h, r: 255, g: 255, b: 255)
         let cx = 160.0, cy = 160.0, radius = 60.0
         for y in 0..<h {
             for x in 0..<w {
@@ -226,7 +171,7 @@ import Testing
                 }
             }
         }
-        let cg = Self.makeCGImage(width: w, height: h, rgba: px)
+        let cg = makeTestCGImage(width: w, height: h, rgba: px)
         let (ref, _) = try ReferenceDecomposer.decompose(cgImage: cg, mode: .lineart, maxColors: 4, maxStrokes: 40)
 
         #expect(!ref.inkStrokes.isEmpty)

@@ -18,65 +18,26 @@ PROFILES = {
         "ttft_s": 2.0,
         "prefill_tok_s": 8000.0,
         "output_tok_s": 50.0,
-        "measured_turn_p50_s": 5.4,
-        "measured_turn_text_s": 4.1,
-        "measured_turn_image_s": 8.0,
     },
     "sonnet": {
         "label": "Fast Frontier (Sonnet-class)",
         "ttft_s": 1.2,
         "prefill_tok_s": 15000.0,
         "output_tok_s": 80.0,
-        "measured_turn_p50_s": 2.8,
-        "measured_turn_text_s": 2.2,
-        "measured_turn_image_s": 4.0,
     },
     "codex_fast": {
         "label": "Fast Coding Model (Codex-fast class)",
         "ttft_s": 1.0,
         "prefill_tok_s": 20000.0,
         "output_tok_s": 100.0,
-        "measured_turn_p50_s": 2.2,
-        "measured_turn_text_s": 1.8,
-        "measured_turn_image_s": 3.2,
     },
 }
 
-# Competitor model assumptions — ALWAYS labeled "estimate (E)" unless manually measured under
-# the exact same goal, disk verifier, and arena_watch.py (M-manual).
-COMPETITOR_MODELS = {
-    "claude_cu": {
-        "name": "Anthropic Claude Computer Use (computer_2025xxxx)",
-        "basis": "estimate (E)",
-        "sys_plus_tool_tok": 1220,     # ~485 sys + ~735 tool definition
-        "img_tok_per_turn": 1050,      # XGA screenshot (~1024x768 / 750)
-        "text_tok_per_turn": 60,
-        "out_tok_per_turn": 115,
-        "harness_overhead_s": 2.5,     # ~2 s post-action wait + capture/encoding
-        "turn_wall_s": 8.0,            # 5.4 s measured Opus host p50 + ~2.5 s harness
-        "turn_wall_range_s": (6.5, 12.0),
-        "step_inflation": 1.4,         # retries/verification over minimal primitive actions
-    },
-    "codex_cu": {
-        "name": "OpenAI Codex Computer Use (macOS background)",
-        "basis": "estimate (E)",
-        "sys_plus_tool_tok": 1200,
-        "img_tok_per_turn": 765,
-        "text_tok_per_turn": 1000,     # compact AX + screenshot
-        "out_tok_per_turn": 115,
-        "harness_overhead_s": 1.1,
-        "turn_wall_s": 6.5,            # 5.4 s measured host p50 + ~1.1 s harness
-        "turn_wall_range_s": (5.0, 11.0),
-        "step_inflation": 1.35,
-    },
-}
-
-# Canonical per-archetype minimal primitive action counts & competitor estimates (E).
+# Canonical per-archetype competitor estimates (E).
 ARCHETYPE_BASELINES = {
     "A1": {
         "label": "Single-app control & menus",
         "primary": "preview-menu",
-        "primitive_actions": 9,
         "claude_turns_range": (10, 14),
         "claude_wall_range_s": (80.0, 110.0),
         "codex_turns_range": (8, 12),
@@ -85,7 +46,6 @@ ARCHETYPE_BASELINES = {
     "A2": {
         "label": "Multi-field form & table entry",
         "primary": "form-grid",
-        "primitive_actions": 28,
         "claude_turns_range": (30, 50),
         "claude_wall_range_s": (240.0, 400.0),
         "codex_turns_range": (25, 40),
@@ -94,7 +54,6 @@ ARCHETYPE_BASELINES = {
     "A3": {
         "label": "Cross-app read + write workflow",
         "primary": "cross-transfer",
-        "primitive_actions": 16,
         "claude_turns_range": (18, 26),
         "claude_wall_range_s": (145.0, 210.0),
         "codex_turns_range": (15, 22),
@@ -103,7 +62,6 @@ ARCHETYPE_BASELINES = {
     "A4": {
         "label": "File creation, save & export dialogs",
         "primary": "textedit-files",
-        "primitive_actions": 18,
         "claude_turns_range": (20, 30),
         "claude_wall_range_s": (160.0, 240.0),
         "codex_turns_range": (16, 25),
@@ -112,7 +70,6 @@ ARCHETYPE_BASELINES = {
     "A5": {
         "label": "Canvas drawing & region work",
         "primary": "canvas-scene",
-        "primitive_actions": 28,
         "claude_turns_range": (30, 45),
         "claude_wall_range_s": (240.0, 360.0),
         "codex_turns_range": (25, 40),
