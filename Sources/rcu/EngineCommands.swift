@@ -11,6 +11,34 @@ enum EngineFactory {
     /// Persistent privacy-safe per-app structural atlas (verified `export def` macros & dialog-envelope skills).
     static let atlas = AppAtlas(directory: AppAtlas.defaultDirectory)
 
+    /// Looks up persisted `AppAtlas` macros for the target app (plus any `app`/`launch` targets named in `programText`)
+    /// when `programText` may invoke an external `use <macro>` (or when loading a `program_file`).
+    static func atlasMacros(forApp appQuery: String?, programText: String?, fromFile: Bool = false) async -> [AtlasMacro] {
+        let shouldLookup = fromFile || programText.map(GoalArguments.mayReferenceExternalMacro) == true
+        guard shouldLookup else { return [] }
+        let safety = SafetyGate()
+        var macros: [AtlasMacro] = []
+        var seen: Set<String> = []
+        var triedQueries: Set<String> = []
+        func collect(from query: String?) async {
+            let queryKey = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            guard triedQueries.insert(queryKey).inserted else { return }
+            guard let target = try? await desktop.resolveApp(query),
+                  AppAccess.refusal(target, safety: safety) == nil else { return }
+            let bundleKey = target.bundleId ?? target.name
+            for macro in atlas.macros(for: bundleKey) where seen.insert(macro.name).inserted {
+                macros.append(macro)
+            }
+        }
+        await collect(from: appQuery)
+        if let programText {
+            for targetApp in GoalArguments.referencedApps(in: programText) {
+                await collect(from: targetApp)
+            }
+        }
+        return macros
+    }
+
     static func make() -> TaskEngine {
         let client = Models.warmClient()
         let judge = JudgeFactory.makeJudge(remoteClient: client)
@@ -90,12 +118,14 @@ struct Act: AsyncParsableCommand {
         // A one-line --program may separate steps with a literal "\n"; with real line breaks, "\n" is a text escape.
         let inline = program.map { $0.contains("\n") ? $0 : $0.replacingOccurrences(of: "\\n", with: "\n") }
         let text = try file.map { try String(contentsOfFile: $0, encoding: .utf8) } ?? inline ?? ""
+        let atlasMacros = await EngineFactory.atlasMacros(forApp: options.app, programText: text)
         let call: GoalArguments.Act
         do {
             call = try GoalArguments.act(program: text, app: options.app, timeBudgetMs: options.budgetMs,
                                          maxSteps: options.maxSteps ?? GoalArguments.defaultActSteps, allow: try parseAllow(options.allow),
                                          delivery: options.delivery, inputs: try options.inputValues(),
-                                         after: try GoalArguments.after(["observe": .string(observe)]))
+                                         after: try GoalArguments.after(["observe": .string(observe)]),
+                                         atlasMacros: atlasMacros)
         } catch let problem as GoalArguments.Problem {
             throw ValidationError(problem.description)
         }

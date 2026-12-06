@@ -306,8 +306,8 @@ public enum ToolCatalog {
     LOOP:=`repeat` N|a..b [`step` s] [`as` {i}] (`:` S;S|end) | `foreach` {k,..} `in` {rows}|[...] (`:` S;S|end) | [`export`] `def` f(a,..) ... `end` · `use` f(v,..)
     Acts (T=target; `|` <=4 fallbacks):
     press|click|dclick|rclick|hover|focus T (`hover T [ms]`; `with cmd+shift+option+ctrl+fn`)
-    type|paste|set|select [T] "text" (\\t=Tab, \\n=Return; paste restores pasteboard)
-    key|keydown|keyup <combo> · menu "A › B" [| "C › D"] · drag T T · scroll [T] dy [dx] · scroll_to T [in C] [within DUR]
+    type|paste|set|select [T] "text" (\\t=Tab, \\n=Return; paste restores pasteboard; set=popups/sliders)
+    key|keydown|keyup <combo> · menu "A › B" [| "C › D"] · drag T T · scroll [T] dy [dx] (dy<0 down, dy>0 up) · scroll_to T [in C] [within DUR]
     wait <ms> · launch "App" · app "App" · activate · read T -> {var} · read color T -> {v} · call "skill" · escalate "reason"
     draw T "<svg|pts|shapes>"|$refN:ink|$refN:layer_k:fill [box=x,y,w,h] [fit=stretch] [fill=w] [pressure=taper|0..1] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
     Targets: e12 · w1 · m1 · canvas · r1@seed · @btn|@field|@chk|@sheet|@Role"label"#id · @"label" · text"OCR" · mark"desc" · T@(0.5,0.5) · (x,y); scopes: `inside`, near|right_of|left_of|below|above, `#1`/`#-1`, `[B2]`, `in "Win"`.

@@ -331,7 +331,8 @@ public enum GoalArguments {
 
     /// `read` loads a `program_file`. Inputs fill the program's `{name}` placeholders and win over a `param` line of
     /// the same name, which is that placeholder's default.
-    public static func act(_ a: [String: JSONValue], read: (String) throws -> String = ProgramFile.read) throws -> Act {
+    public static func act(_ a: [String: JSONValue], read: (String) throws -> String = ProgramFile.read,
+                           atlasMacros: [AtlasMacro] = []) throws -> Act {
         let text: String
         let fromFile: Bool
         switch (a["program"]?.string, a["program_file"]?.string) {
@@ -346,14 +347,15 @@ public enum GoalArguments {
         return try act(program: text, app: a["app"]?.string, timeBudgetMs: a["time_budget_ms"]?.int ?? defaultBudgetMs,
                        maxSteps: a["max_steps"]?.int ?? defaultActSteps, allow: try allow(a), delivery: delivery(a),
                        inputs: try inputs(a), image: mode != .none, imageMode: mode, imageROI: roi, after: try after(a),
-                       refsNeedObservation: true, fromFile: fromFile, heal: healMode)
+                       refsNeedObservation: true, fromFile: fromFile, heal: healMode, atlasMacros: atlasMacros)
     }
 
     public static func act(program written: String, app: String?, timeBudgetMs: Int = defaultBudgetMs, maxSteps: Int = defaultActSteps,
                            allow: Set<RiskClass> = [], delivery: DeliveryPreference = .backgroundFirst, inputs: [String: String] = [:],
                            image: Bool = false, imageMode: ImageMode? = nil, imageROI: ToolCatalog.RegionSpec? = nil,
                            after: AfterObservation = .none, refsNeedObservation: Bool = false,
-                           fromFile: Bool = false, heal: HealMode = .off) throws -> Act {
+                           fromFile: Bool = false, heal: HealMode = .off,
+                           atlasMacros: [AtlasMacro] = []) throws -> Act {
         // The lines are judged as the caller wrote them, so that a problem names the caller's own line.
         let lines = ProgramLines(written)
         let text = PlanDSL.numbered(written)
@@ -361,7 +363,14 @@ public enum GoalArguments {
         // The parser checks every `{=…}` against the values it knows, so a number given as an input is declared to it.
         // The declarations come last: an input wins over the program's own `param` line.
         let numbers = inputs.filter { $0.value.range(of: #"^-?\d+(\.\d+)?$"#, options: .regularExpression) != nil }.sorted { $0.key < $1.key }
-        let declared = ([text] + numbers.map { "param \($0.key) = \($0.value.trimmingCharacters(in: .whitespacesAndNewlines))" }).joined(separator: "\n")
+        // Advertised `AppAtlas` macros referenced via `use <name>` (and not shadowed by a caller `def` / `export def`)
+        // are appended as plain `def` blocks after `written` so caller line numbers stay unchanged and `exportedMacros`
+        // keeps only definitions the caller explicitly marked `export def`.
+        let injectedDefs = atlasMacroDefinitions(for: written, atlasMacros: atlasMacros)
+        let declared = ([text]
+            + numbers.map { "param \($0.key) = \($0.value.trimmingCharacters(in: .whitespacesAndNewlines))" }
+            + injectedDefs
+        ).joined(separator: "\n")
         let program: Program
         do {
             program = try PlanDSL.parse(declared, inputs: inputs)
@@ -422,6 +431,291 @@ public enum GoalArguments {
         issue.count <= 320 ? issue : "\(issue.prefix(180)) … \(issue.suffix(120))"
     }
 
+    /// True when `written` contains at least one `use <name>` call that is not already defined via `def`/`export def`
+    /// inside `written` itself (fast bailout when `use` does not appear).
+    public static func mayReferenceExternalMacro(_ written: String) -> Bool {
+        guard written.range(of: "use", options: .caseInsensitive) != nil else { return false }
+        let scan = scanMacros(in: PlanDSL.statements(written).map(\.text))
+        return !scan.unbalanced && !scan.usedNames.subtracting(scan.definedNames).isEmpty
+    }
+
+    /// App names explicitly targeted by `app "..."` or `launch "..."` statements in `written`, in order of appearance.
+    public static func referencedApps(in written: String) -> [String] {
+        var apps: [String] = []
+        var seen: Set<String> = []
+        for stmt in PlanDSL.statements(written).map(\.text) {
+            let trimmed = stmt.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("//") { continue }
+            let line = stripTrailingComment(trimmed)
+            let stripped = stripLeadingStepNumber(line)
+            let lower = stripped.lowercased()
+            let rest: Substring?
+            if lower.hasPrefix("app ") {
+                rest = stripped.dropFirst(4)
+            } else if lower.hasPrefix("launch ") {
+                rest = stripped.dropFirst(7)
+            } else {
+                rest = nil
+            }
+            guard let rest, let quoted = leadingQuotedString(rest.trimmingCharacters(in: .whitespaces)),
+                  !quoted.isEmpty, !quoted.contains("{"), seen.insert(quoted).inserted else { continue }
+            apps.append(quoted)
+        }
+        return apps
+    }
+
+    /// Serializes plain `def` blocks for `atlasMacros` referenced via `use <name>` in `written` (including transitive
+    /// macro calls inside injected bodies) and NOT already defined via `def`/`export def` in `written`.
+    static func atlasMacroDefinitions(for written: String, atlasMacros: [AtlasMacro]) -> [String] {
+        guard !atlasMacros.isEmpty, written.range(of: "use", options: .caseInsensitive) != nil else { return [] }
+        let scan = scanMacros(in: PlanDSL.statements(written).map(\.text))
+        guard !scan.unbalanced else { return [] }
+        let unresolved = scan.usedNames.subtracting(scan.definedNames)
+        guard !unresolved.isEmpty else { return [] }
+
+        var byName: [String: AtlasMacro] = [:]
+        for macro in atlasMacros where byName[macro.name] == nil {
+            byName[macro.name] = macro
+        }
+
+        var blocks: [String] = []
+        var queue = unresolved.sorted()
+        var visited: Set<String> = []
+        while !queue.isEmpty {
+            let name = queue.removeFirst()
+            guard !scan.definedNames.contains(name), visited.insert(name).inserted,
+                  let macro = byName[name],
+                  validInputName(macro.name),
+                  macro.params.allSatisfy(validInputName),
+                  Set(macro.params).count == macro.params.count else { continue }
+            let body = macro.bodyLines
+                .flatMap { $0.split(whereSeparator: \.isNewline).map(String.init) }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !body.isEmpty else { continue }
+            let header = "def \(macro.name)(\(macro.params.joined(separator: ", ")))"
+            blocks.append(([header] + body + ["end"]).joined(separator: "\n"))
+            let nested = scanMacros(in: body)
+            for dep in nested.usedNames.sorted() where !visited.contains(dep) && !scan.definedNames.contains(dep) {
+                queue.append(dep)
+            }
+        }
+        return blocks
+    }
+
+    private struct MacroScan {
+        var definedNames: Set<String> = []
+        var usedNames: Set<String> = []
+        var unbalanced = false
+    }
+
+    private static func scanMacros(in statements: [String]) -> MacroScan {
+        var result = MacroScan()
+        var blockDepth = 0
+
+        func splitHeader(_ rest: String) -> (String, String)? {
+            splitFirstOutsideQuotes(rest, separator: " : ") ?? splitFirstOutsideQuotes(rest, separator: ": ")
+        }
+
+        func scanInlineBody(_ bodyRaw: String) {
+            let trimmed = bodyRaw.trimmingCharacters(in: .whitespaces)
+            if trimmed.lowercased().hasPrefix("if ") { return }
+            for segment in splitAllOutsideQuotes(trimmed, separator: " ; ") {
+                scanLine(segment, trackBlocks: false)
+            }
+        }
+
+        func scanLine(_ raw: String, trackBlocks: Bool) {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("//") { return }
+            let line = stripTrailingComment(trimmed)
+            if line.isEmpty { return }
+            let stripped = stripLeadingStepNumber(line)
+            let lower = stripped.lowercased()
+
+            if lower == "end" || lower.hasPrefix("end ") {
+                if trackBlocks {
+                    if blockDepth > 0 { blockDepth -= 1 } else { result.unbalanced = true }
+                }
+                return
+            }
+
+            let defRest: String? = {
+                if lower.hasPrefix("def ") {
+                    return String(stripped.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                }
+                if lower.hasPrefix("export ") {
+                    let afterExport = stripped.dropFirst(7).trimmingCharacters(in: .whitespaces)
+                    if afterExport.lowercased().hasPrefix("def ") {
+                        return String(afterExport.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                return nil
+            }()
+            if let rest = defRest {
+                if let (sig, bodyRaw) = splitHeader(rest) {
+                    if let name = macroIdentifier(from: sig) { result.definedNames.insert(name) }
+                    scanInlineBody(bodyRaw)
+                } else {
+                    let head = rest.hasSuffix(":") ? String(rest.dropLast()).trimmingCharacters(in: .whitespaces) : rest
+                    if let name = macroIdentifier(from: head) { result.definedNames.insert(name) }
+                    if trackBlocks { blockDepth += 1 }
+                }
+                return
+            }
+
+            if lower.hasPrefix("repeat ") {
+                let rest = String(stripped.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                if let (_, bodyRaw) = splitHeader(rest) {
+                    scanInlineBody(bodyRaw)
+                } else if trackBlocks {
+                    blockDepth += 1
+                }
+                return
+            }
+
+            if lower.hasPrefix("foreach ") {
+                let rest = String(stripped.dropFirst(8)).trimmingCharacters(in: .whitespaces)
+                if let (_, bodyRaw) = splitHeader(rest) {
+                    scanInlineBody(bodyRaw)
+                } else if trackBlocks {
+                    blockDepth += 1
+                }
+                return
+            }
+
+            if lower.hasPrefix("use ") {
+                let callRaw = String(stripped.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                if let name = macroIdentifier(from: callRaw) { result.usedNames.insert(name) }
+            }
+        }
+
+        for stmt in statements { scanLine(stmt, trackBlocks: true) }
+        if blockDepth != 0 { result.unbalanced = true }
+        return result
+    }
+
+    private static func macroIdentifier(from head: String) -> String? {
+        let trimmed = head.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        let rawName: String
+        if let open = trimmed.firstIndex(of: "(") {
+            rawName = String(trimmed[..<open]).trimmingCharacters(in: .whitespaces)
+        } else {
+            rawName = String(trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace || $0 == ":" }).first ?? "")
+        }
+        return validInputName(rawName) ? rawName : nil
+    }
+
+    private static func stripLeadingStepNumber(_ line: String) -> String {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        let lower = t.lowercased()
+        if lower.hasPrefix("template:") || lower.hasPrefix("param ")
+            || lower.hasPrefix("done:") || lower.hasPrefix("next:") || lower.hasPrefix("on ") {
+            return t
+        }
+        let parts = t.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard parts.count == 2,
+              Int(parts[0].trimmingCharacters(in: CharacterSet(charactersIn: ".):"))) != nil else { return t }
+        return String(parts[1]).trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func stripTrailingComment(_ line: String) -> String {
+        var inQuotes = false
+        var escaped = false
+        var prevWasWhitespace = false
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if inQuotes {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inQuotes = false }
+                prevWasWhitespace = false
+            } else if ch == "\"" {
+                inQuotes = true
+                prevWasWhitespace = false
+            } else if prevWasWhitespace, ch == "#" {
+                let next = line.index(after: idx)
+                if next == line.endIndex || line[next].isWhitespace {
+                    return String(line[..<idx]).trimmingCharacters(in: .whitespaces)
+                }
+                prevWasWhitespace = false
+            } else if prevWasWhitespace, ch == "/" {
+                let next = line.index(after: idx)
+                if next < line.endIndex, line[next] == "/" {
+                    let after = line.index(after: next)
+                    if after == line.endIndex || line[after].isWhitespace {
+                        return String(line[..<idx]).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                prevWasWhitespace = false
+            } else {
+                prevWasWhitespace = ch.isWhitespace
+            }
+            idx = line.index(after: idx)
+        }
+        return line
+    }
+
+    private static func splitFirstOutsideQuotes(_ s: String, separator: String) -> (String, String)? {
+        guard !separator.isEmpty else { return nil }
+        var inQuotes = false
+        var escaped = false
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            let ch = s[idx]
+            if inQuotes {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inQuotes = false }
+            } else {
+                if ch == "\"" {
+                    inQuotes = true
+                } else if s[idx...].hasPrefix(separator) {
+                    let after = s.index(idx, offsetBy: separator.count)
+                    return (String(s[..<idx]), String(s[after...]))
+                }
+            }
+            idx = s.index(after: idx)
+        }
+        return nil
+    }
+
+    private static func splitAllOutsideQuotes(_ s: String, separator: String) -> [String] {
+        guard !separator.isEmpty else { return [s] }
+        var out: [String] = []
+        var rest = s
+        while let (head, tail) = splitFirstOutsideQuotes(rest, separator: separator) {
+            out.append(head)
+            rest = tail
+        }
+        out.append(rest)
+        return out
+    }
+
+    private static func leadingQuotedString(_ s: String) -> String? {
+        guard s.first == "\"" else { return nil }
+        var out = ""
+        var escaped = false
+        var idx = s.index(after: s.startIndex)
+        while idx < s.endIndex {
+            let ch = s[idx]
+            if escaped {
+                out.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                return out
+            } else {
+                out.append(ch)
+            }
+            idx = s.index(after: idx)
+        }
+        return nil
+    }
+
 }
 
 /// A caller's program as its lines stand. The parser reads a planner's answer and skips what it does not know as prose
@@ -440,8 +734,14 @@ struct ProgramLines: Equatable {
             let line = statement.trimmingCharacters(in: .whitespaces)
             let lower = line.prefix(9).lowercased()
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
-            let word = line.split(maxSplits: 1, whereSeparator: \.isWhitespace).first?.lowercased() ?? ""
-            let isExportDef = word == "export" && line.dropFirst(6).trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("def ")
+            let directiveLine: String = {
+                let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                guard parts.count == 2,
+                      Int(parts[0].trimmingCharacters(in: CharacterSet(charactersIn: ".):"))) != nil else { return line }
+                return String(parts[1]).trimmingCharacters(in: .whitespaces)
+            }()
+            let word = directiveLine.split(maxSplits: 1, whereSeparator: \.isWhitespace).first?.lowercased() ?? ""
+            let isExportDef = word == "export" && directiveLine.dropFirst(6).trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("def ")
             if word == "repeat" || word == "foreach" || word == "def" || isExportDef || word == "use" || word == "end" {
                 hasExpansion = true
             } else if line.first?.isNumber == true || PlanDSL.startsBareStep(line) {

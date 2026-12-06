@@ -308,8 +308,13 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
     }
 
     private func act(_ a: [String: JSONValue], _ context: ToolCallContext) async -> ToolResult {
+        let atlasMacros = await EngineFactory.atlasMacros(
+            forApp: a["app"]?.string,
+            programText: a["program"]?.string,
+            fromFile: a["program"] == nil && a["program_file"]?.string != nil
+        )
         let call: GoalArguments.Act
-        do { call = try GoalArguments.act(a, read: Models.readFile) } catch { return .text("error: invalid arguments: \(error)", isError: true) }
+        do { call = try GoalArguments.act(a, read: Models.readFile, atlasMacros: atlasMacros) } catch { return .text("error: invalid arguments: \(error)", isError: true) }
         let engine = self.engine
         let outcome: ActOutcome
         do {
