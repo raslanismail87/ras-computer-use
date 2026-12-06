@@ -184,9 +184,9 @@ drawn text for a plain target, never for a point (`text"…"@(x,y)` names a poin
 | `visual_match [T] "/abs/path.png" [min=0.80]` | Local on-device visual fidelity check (`128×128` 8×8 SSIM + Sobel edge F1 + `3×3` regional CIELAB ΔE2000; zero API key) against a reference image inside `T` (or the bound canvas / focused window), holding when composite score `>= min` (default `0.80`). Refuses credential files and tainted `read` variables in paths. |
 | `check "question"` | The visual model answers yes (only for visual facts nothing else can read). |
 
-Conditions combine with `and`, `or` (lower precedence than `and`), and prefix `!` (`!exists`, `!ocr_contains`, `!value`, …).
-`!` is rejected on `check` and `changed`, and negated existence (`!exists`) requires a complete, uncut snapshot before
-reporting absence.
+Conditions combine with `and`, `or` (lower precedence than `and`), prefix `!` (`!exists`, `!ocr_contains`, `!value`, …),
+and grouping parentheses (`(cond1 or cond2) and cond3`, `!(cond1 or cond2)`). `!` is rejected on `check` and `changed`
+(including inside `!(…)`), and negated existence (`!exists`) requires a complete, uncut snapshot before reporting absence.
 
 A window keeps its ref for as long as it is open, so `exists`, `gone`, `contains` and `focused` take a window ref as
 they take an element (`press e9 -> gone w2`). A value or a style is read from an element: `value w1 …` and

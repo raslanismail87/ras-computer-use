@@ -444,6 +444,89 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
         }
     }
 
+    private static let canvasChromeRoles: Set<String> = [
+        "AXToolbar", "AXTabGroup", "AXTable", "AXOutline",
+    ]
+    private static let canvasPeripheralContainerRoles: Set<String> = [
+        "AXScrollArea", "AXGroup",
+    ]
+
+    /// Collects live AX frames on `focusedWindow` that `detectCanvasFrame` should subtract from the
+    /// candidate canvas viewport: interactive controls plus non-interactive docked toolbars, sidebars,
+    /// timelines, and edge-hugging peripheral containers that do not cover the window center.
+    /// Large docked panels are subdivided into compact tiles so `VisionPerception.detectCanvasFrame`'s
+    /// compact-AX filter (`<= 0.35w × <= 0.20h`) excludes the full docked panel from `passiveViewport`.
+    static func canvasExclusionFrames(in snap: Snapshot, focusedWindow: WindowInfo?) -> [ScreenRect] {
+        let focusedRef = focusedWindow?.ref
+        let windowFrame: ScreenRect? = {
+            guard let wf = focusedWindow?.frame, wf.width > 0, wf.height > 0 else { return nil }
+            return wf
+        }()
+        let center = windowFrame?.center
+        let edgeMarginX = windowFrame.map { min(0.12 * $0.width, max(24.0, 0.06 * $0.width)) } ?? 0
+        let edgeMarginY = windowFrame.map { min(0.18 * $0.height, max(36.0, 0.08 * $0.height)) } ?? 0
+        let maxTileW = windowFrame.map { $0.width * 0.28 } ?? 0
+        let maxTileH = windowFrame.map { $0.height * 0.16 } ?? 0
+
+        var seen: Set<ScreenRect> = []
+        var out: [ScreenRect] = []
+        out.reserveCapacity(snap.elements.count)
+
+        func appendUnique(_ r: ScreenRect) {
+            if seen.insert(r).inserted { out.append(r) }
+        }
+
+        func appendTiled(_ r: ScreenRect) {
+            guard maxTileW > 0, maxTileH > 0, (r.width > maxTileW || r.height > maxTileH) else {
+                appendUnique(r)
+                return
+            }
+            let cols = max(1, Int(ceil(r.width / maxTileW)))
+            let rows = max(1, Int(ceil(r.height / maxTileH)))
+            let tileW = r.width / Double(cols)
+            let tileH = r.height / Double(rows)
+            for row in 0..<rows {
+                for col in 0..<cols {
+                    appendUnique(ScreenRect(
+                        x: r.x + Double(col) * tileW,
+                        y: r.y + Double(row) * tileH,
+                        width: tileW,
+                        height: tileH
+                    ))
+                }
+            }
+        }
+
+        for el in snap.elements {
+            guard let f = el.frame, f.width > 0, f.height > 0 else { continue }
+            if let focusedRef, let wRef = el.windowRef, wRef != focusedRef { continue }
+
+            if let wf = windowFrame, let center,
+               let clipped = f.intersection(wf), !clipped.isEmpty,
+               !clipped.contains(center) {
+                if canvasChromeRoles.contains(el.role) {
+                    appendTiled(clipped)
+                    continue
+                }
+                if canvasPeripheralContainerRoles.contains(el.role) {
+                    let hugsLeft = (clipped.minX - wf.minX) <= edgeMarginX && clipped.width <= 0.42 * wf.width
+                    let hugsRight = (wf.maxX - clipped.maxX) <= edgeMarginX && clipped.width <= 0.42 * wf.width
+                    let hugsTop = (clipped.minY - wf.minY) <= edgeMarginY && clipped.height <= 0.36 * wf.height
+                    let hugsBottom = (wf.maxY - clipped.maxY) <= edgeMarginY && clipped.height <= 0.36 * wf.height
+                    if hugsLeft || hugsRight || hugsTop || hugsBottom {
+                        appendTiled(clipped)
+                        continue
+                    }
+                }
+            }
+
+            if el.isInteractive {
+                appendUnique(f)
+            }
+        }
+        return out
+    }
+
     private func look(_ a: [String: JSONValue]) async throws -> ToolResult {
         let lookOpts: GoalArguments.LookOptions
         do {
@@ -496,12 +579,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
             }
         }
         if let focusedId = focused, !preserveExplicitCanvas, explicitCanvasDemand || (needsCanvasCoords && activeCanvas == nil) {
-            let focusedRef = focusedWindow?.ref
-            let axFrames: [ScreenRect] = snap.elements.compactMap { el in
-                guard el.isInteractive, let f = el.frame, f.width > 0, f.height > 0 else { return nil }
-                if let focusedRef, let wRef = el.windowRef, wRef != focusedRef { return nil }
-                return f
-            }
+            let axFrames = Self.canvasExclusionFrames(in: snap, focusedWindow: focusedWindow)
             do {
                 if let detected = try await desktop.detectCanvasFrame(windowId: focusedId, axFrames: axFrames, explicitRect: lookOpts.canvasRect) {
                     activeCanvas = detected
