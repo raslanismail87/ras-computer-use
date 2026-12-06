@@ -362,12 +362,25 @@ def vscode_setup(run, task):
         f.write("\n".join(NOTES) + "\n")
 
 
+def vscode_profile_base(run):
+    """Electron binds `<user>/<ver>-main.sock`, which must fit in macOS's 104-byte sockaddr_un."""
+    base = os.path.join(run.root, "vscode-profile")
+    if len(os.path.join(base, "user").encode()) > 75:
+        tag = hashlib.sha256(run.root.encode()).hexdigest()[:10]
+        base = os.path.join("/tmp", f"rcu-vsc-{tag}")
+    return base
+
+
 def vscode_launch(run, task):
     """VS Code with a profile and extensions folder of the run's own, so the person's settings, recent files and
     extensions stay as they are (a first run: expect its welcome page and notices)."""
-    base = os.path.join(run.root, "vscode-profile")
-    return ["open", "-na", "Visual Studio Code", "--args", "--user-data-dir", os.path.join(base, "user"),
-            "--extensions-dir", os.path.join(base, "extensions")]
+    base = vscode_profile_base(run)
+    user_dir = os.path.join(base, "user")
+    ext_dir = os.path.join(base, "extensions")
+    os.makedirs(user_dir, exist_ok=True)
+    os.makedirs(ext_dir, exist_ok=True)
+    return ["open", "-na", "Visual Studio Code", "--args", "--new-window", "--user-data-dir", user_dir,
+            "--extensions-dir", ext_dir]
 
 
 def vscode_goal(run, task):
@@ -1231,7 +1244,7 @@ TASKS = [
     Task("vscode-edit", "Visual Studio Code", "com.microsoft.VSCode", "Electron",
          "editing in a web-based code editor, new file, save panel", vscode_goal, vscode_setup, vscode_verify,
          domains=("com.microsoft.VSCode",), launch=vscode_launch,
-         marker=lambda run, task: os.path.join(run.root, "vscode-profile", "user"),
+         marker=lambda run, task: os.path.join(vscode_profile_base(run), "user"),
          archetype="A4", primitive_actions=16),
     Task("intellij-replace", "IntelliJ IDEA", "com.jetbrains.intellij", "Java Swing (JetBrains Runtime)",
          "a Swing find-and-replace bar with toggles, Save As", intellij_goal, intellij_setup, intellij_verify,
