@@ -5,14 +5,14 @@ import RCUCore
 
 /// On-device Apple Neural Engine text recognition for regions whose accessibility tree exposes no text.
 enum OCR {
-    static func recognize(_ image: CapturedImage, accurate: Bool = false) throws -> [TextBox] {
+    static func recognize(_ image: CapturedImage, accurate: Bool = true) throws -> [TextBox] {
         guard let cg = Capture.cgImage(image) else { throw DesktopError.failed("ocr image") }
         return try recognize(cgImage: cg, frame: image.frame, accurate: accurate, splitTokens: true)
     }
 
     /// Zero-copy Vision OCR directly from a native `CGImage`, mapping Vision bottom-left normalized boxes into
     /// exact Double-precision screen points and splitting wide multi-token strips via `candidate.boundingBox(for:)`.
-    static func recognize(cgImage: CGImage, frame: ScreenRect, accurate: Bool = false, splitTokens: Bool = true) throws -> [TextBox] {
+    static func recognize(cgImage: CGImage, frame: ScreenRect, accurate: Bool = true, splitTokens: Bool = true) throws -> [TextBox] {
         let request = makeTextRequest(accurate: accurate)
         try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
         return extractTextBoxes(from: request.results ?? [], frame: frame, splitTokens: splitTokens)
@@ -23,7 +23,7 @@ enum OCR {
         request.revision = VNRecognizeTextRequestRevision3
         request.recognitionLevel = accurate ? .accurate : .fast
         request.usesLanguageCorrection = accurate
-        request.minimumTextHeight = 0.008
+        request.minimumTextHeight = 0.0035
         let preferred = Locale.preferredLanguages.map { String($0.prefix(2)) }
         let supported = (try? request.supportedRecognitionLanguages()) ?? []
         let langs = preferred.compactMap { p in supported.first { $0.hasPrefix(p) } }

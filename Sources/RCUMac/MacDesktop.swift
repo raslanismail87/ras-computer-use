@@ -528,7 +528,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         try ensureScreenRecording()
         guard let app else {
             let native = try await bounded(ms: 4000, "the screen capture") { try await Capture.rectCGImage(region) }
-            return try OCR.recognize(cgImage: native.cgImage, frame: native.frame)
+            return try OCR.recognize(cgImage: native.cgImage, frame: native.frame, accurate: true)
         }
         // The region's own window: a dialog is a window of its own, which a capture of the app's input window (often the
         // main window behind it) does not show. Crop directly on the GPU via `sourceRect` and pass CGImage zero-copy to Vision.
@@ -562,11 +562,11 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             try await Capture.windowCGImage(pid: app.pid, windowId: holderId, normalizedRect: normRect)
         }
         if normRect != nil {
-            return try OCR.recognize(cgImage: native.cgImage, frame: native.frame)
+            return try OCR.recognize(cgImage: native.cgImage, frame: native.frame, accurate: true)
         }
         let full = Capture.pixels(from: native.cgImage, origin: native.origin, scale: native.scale)
         guard let cropped = Self.crop(full, to: region) else { return [] }
-        return try OCR.recognize(cropped)
+        return try OCR.recognize(cropped, accurate: true)
     }
 
     /// The shown window whose frame matches `region` best (it is usually one window's frame), else the front-most one
@@ -885,8 +885,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     public func locatePopupItem(windowId: UInt32, text: String) async -> ScreenPoint? {
         guard (try? ensureScreenRecording()) != nil else { return nil }
         guard let native = try? await Capture.windowCGImage(windowId: windowId, maxSide: 800) else { return nil }
-        let useAccurate = native.cgImage.height <= 360
-        let boxes = (try? OCR.recognize(cgImage: native.cgImage, frame: native.frame, accurate: useAccurate, splitTokens: false)) ?? []
+        let boxes = (try? OCR.recognize(cgImage: native.cgImage, frame: native.frame, accurate: true, splitTokens: false)) ?? []
         let want = Resolver.fold(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !want.isEmpty else { return nil }
         if let exact = boxes.first(where: { Resolver.fold($0.text).trimmingCharacters(in: .whitespacesAndNewlines) == want }) {
@@ -2106,26 +2105,30 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         return textReading(of: el)
     }
 
-    /// The caret, selection, length, and bounded value (<= 256 chars) of one element's text (batched in 1 IPC),
-    /// or nil when it shows none (or is gone). Including `kAXValueAttribute` allows spinboxes and custom Qt fields
-    /// that update `AXValue` without `AXSelectedTextRange` or character-count changes to read back cleanly.
+    /// The caret, selection, length, and bounded value (<= 512 chars) of one element's text (batched in 1 IPC),
+    /// or nil when it shows none (or is gone). Including `kAXValueAttribute` allows spinboxes, custom Qt fields,
+    /// and Swing (`jvm`) editors that expose `AXValue` without `AXNumberOfCharacters` to read back cleanly even
+    /// when buffer contents exceed 256 characters.
     static func textReading(of el: AXUIElement, includeValue: Bool = true) -> PasteFocus? {
         let attrs = includeValue
             ? [kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute, kAXValueAttribute]
             : [kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute]
         guard let v = AX.read(el, attrs) else { return nil }
+        return textReading(from: v, includeValue: includeValue, element: el)
+    }
+
+    static func textReading(from values: [CFTypeRef?], includeValue: Bool = true, element: AXUIElement? = nil) -> PasteFocus? {
+        guard values.count >= 2 else { return nil }
         var range: NSRange?
-        if let raw = v[0], CFGetTypeID(raw) == AXValueGetTypeID() {
+        if let raw = values[0], CFGetTypeID(raw) == AXValueGetTypeID() {
             var r = CFRange()
             if AXValueGetValue(raw as! AXValue, .cfRange, &r) { range = NSRange(location: r.location, length: r.length) }
         }
-        let count = AX.number(v[1]).map { Int($0) }
-        var value: String?
-        if includeValue, v.count > 2, let rawVal = AX.stringValue(v[2]), rawVal.count <= 256 {
-            value = rawVal
-        }
+        let rawVal = (includeValue && values.count > 2) ? AX.stringValue(values[2]) : nil
+        let count = AX.number(values[1]).map { Int($0) } ?? rawVal?.utf16.count
+        let value = rawVal.map { String($0.prefix(512)) }
         guard range != nil || count != nil || value != nil else { return nil }
-        return PasteFocus(location: range?.location, length: range?.length, characters: count, value: value, element: el)
+        return PasteFocus(location: range?.location, length: range?.length, characters: count, value: value, element: element)
     }
 
     /// How typing is sent: the first character alone when the field can be read back (`probing`), then the rest; each

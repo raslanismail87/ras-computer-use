@@ -2970,9 +2970,11 @@ enum VisionPerception {
         }
 
         // Helper: measures how uniformly the surrounding pasteboard halo matches `(pbR, pbG, pbB)` across non-flush sides.
-        let haloInnerGap = max(2, n / 85)
-        let haloOuterBand = max(6, n / 21)
-        let haloMargin = max(3, n / 64)
+        // Skip at least 3 downscaled grid cells outside the candidate paper bbox so 1–4 px canvas borders and soft
+        // drop shadows (including adjacent 2×2 block-contrast cells) never contaminate the surrounding pasteboard halo.
+        let haloInnerGap = max(3, n / 42)
+        let haloOuterBand = max(haloInnerGap + 4, n / 18)
+        let haloMargin = max(haloInnerGap + 1, n / 32)
         func haloUniformity(
             minX: Int, maxX: Int, minY: Int, maxY: Int,
             pbR: Int, pbG: Int, pbB: Int, requireAllFourSides: Bool
