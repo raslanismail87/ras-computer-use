@@ -533,8 +533,18 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         // The region's own window: a dialog is a window of its own, which a capture of the app's input window (often the
         // main window behind it) does not show. Crop directly on the GPU via `sourceRect` and pass CGImage zero-copy to Vision.
         let shown = WindowServer.windows(pid: app.pid)
-        let holderId = Self.window(holding: region, among: shown)
-        let holderBounds = holderId.flatMap { id in shown.first { $0.id == id }?.bounds }
+        let (holderId, holderBounds): (CGWindowID?, CGRect?) = {
+            if let id = Self.window(holding: region, among: shown) {
+                return (id, shown.first { $0.id == id }?.bounds)
+            }
+            let popups = Background.onScreenWindows(pid: app.pid)
+                .filter { $0.layer >= 0 && $0.bounds.width >= 16 && $0.bounds.height >= 16 }
+                .map { WindowServer.Window(id: $0.id, title: "", layer: $0.layer, bounds: $0.bounds, placement: .onScreen) }
+            if let popupId = Self.window(holding: region, among: popups) {
+                return (popupId, popups.first { $0.id == popupId }?.bounds)
+            }
+            return (nil, nil)
+        }()
         let normRect: ScreenRect?
         if let b = holderBounds, b.width > 0, b.height > 0 {
             let wf = ScreenRect(x: b.minX, y: b.minY, width: b.width, height: b.height)
@@ -842,6 +852,13 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     public func verifyCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> Bool {
+        if let live = Background.window(CGWindowID(windowId)) {
+            if abs(Double(live.bounds.width) - frame.windowFrame.width) > 2.0
+                || abs(Double(live.bounds.height) - frame.windowFrame.height) > 2.0 {
+                return false
+            }
+            if VisionPerception.isUnborderedFallback(frame) { return true }
+        }
         guard (try? ensureScreenRecording()) != nil else { return true }
         return await VisionPerception.verifyCanvasBorder(windowId: windowId, frame: frame)
     }
@@ -1457,14 +1474,32 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             // A tab, or a line break outside a multi-line text, is a key a person presses to move on (the next cell, the
             // next field, commit): such text is typed, never written into the field as characters.
             let navigates = text.contains("\t") || (text.contains(where: \.isNewline) && focusedRole != "AXTextArea")
-            if Toolkit.of(pid: app.pid) == .appKit, !navigates {
-                try live()
-                switch try Self.insert(text, into: focusedEl) {
-                case .applied: return done(.accessibility, honored: true, note: "inserted at the caret through accessibility")
-                case .mismatch(let shown):
-                    // Something was written, but not the requested text: typing on top would duplicate it.
-                    throw DesktopError.failed("the text field shows \"\(shown.prefix(80))\" after inserting \"\(text.prefix(80))\"")
-                case .unavailable: break
+            if Toolkit.of(pid: app.pid) == .appKit {
+                if !navigates {
+                    try live()
+                    switch try Self.insert(text, into: focusedEl) {
+                    case .applied: return done(.accessibility, honored: true, note: "inserted at the caret through accessibility")
+                    case .mismatch(let shown):
+                        // Something was written, but not the requested text: typing on top would duplicate it.
+                        throw DesktopError.failed("the text field shows \"\(shown.prefix(80))\" after inserting \"\(text.prefix(80))\"")
+                    case .unavailable: break
+                    }
+                } else if focusedRole != "AXTextArea", let body = Self.singleLineReturnBody(text) {
+                    // Single-line AppKit field ending in a single Return: insert the body atomically through
+                    // accessibility, flush AppKit's event boundary, then send Return so chunked keystrokes cannot
+                    // trigger inline autocomplete (e.g. Safari Smart Search Field Top Hit) before commit.
+                    try live()
+                    switch try Self.insert(body, into: focusedEl) {
+                    case .applied:
+                        await endEvent(app.pid)
+                        return try await keyboard(app: app, preference: preference, window: window, start: start, aimedElement: focusedEl) { poster, target in
+                            try poster.key(KeyCombo(key: "return"), target: target)
+                        }
+                    case .mismatch(let shown):
+                        // Something was written, but not the requested text: never press Return or type on top.
+                        throw DesktopError.failed("the text field shows \"\(shown.prefix(80))\" after inserting \"\(body.prefix(80))\"")
+                    case .unavailable: break
+                    }
                 }
             }
             // Narrow auto-paste: transparently use atomic `PasteLoan` paste ONLY for non-ASCII/emoji or >= 120-char
@@ -2578,6 +2613,15 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         case mismatch(String)
         /// Accessibility insertion is not possible here (no settable text element, or the write changed nothing).
         case unavailable
+    }
+
+    /// Returns the non-empty body when `text` ends with a single Return (`\n`, `\r`, or `\r\n`) and the body contains
+    /// no tab or newline, allowing single-line AppKit fields to insert atomically via accessibility before pressing Return.
+    static func singleLineReturnBody(_ text: String) -> String? {
+        guard let tail = text.last, tail == "\n" || tail == "\r" || tail == "\r\n" else { return nil }
+        let body = String(text.dropLast())
+        guard !body.isEmpty, !body.contains("\t"), !body.contains(where: \.isNewline) else { return nil }
+        return body
     }
 
     /// Inserts text at the caret of an AppKit text element, the app's focused one (exact: no autocorrect, works in the

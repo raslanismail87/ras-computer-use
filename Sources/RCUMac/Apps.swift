@@ -31,15 +31,16 @@ enum Apps {
     }
 
     /// The running app the query names. A name is tried as the app shows it (the running app's localized name), then
-    /// as its bundle states it (CFBundleDisplayName and CFBundleName, in the user's languages), then through the
-    /// installed apps and Launch Services; only then does a name that merely contains the query count.
+    /// as its bundle states it (CFBundleDisplayName, CFBundleName, and CFBundleExecutable, in the user's languages),
+    /// then through the installed apps and Launch Services; only then does a name that merely contains the query count.
     static func running(_ query: String) -> NSRunningApplication? {
+        // Drain pending LaunchServices notifications on this thread's run loop so NSWorkspace refreshes in CLI daemons.
+        CFRunLoopRunInMode(.defaultMode, 0, false)
         if let pid = Int32(query), pid > 0, let byPid = NSRunningApplication(processIdentifier: pid),
            !byPid.isTerminated, byPid.activationPolicy != .prohibited {
             return byPid
         }
-        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
-            .sorted { $0.activationPolicy == .regular && $1.activationPolicy != .regular }
+        let apps = liveApplications()
         let shown = apps.map { AppIdentity(names: [$0.localizedName].compactMap { $0 }, bundleId: $0.bundleIdentifier) }
         if let i = AppMatch.best(query, in: shown) { return apps[i] }
         let stated = apps.map { app in AppIdentity(names: app.bundleURL.map(AppNames.of) ?? [], bundleId: app.bundleIdentifier) }
@@ -49,6 +50,43 @@ enum Apps {
         }
         let regular = apps.filter { $0.activationPolicy == .regular }
         return AppMatch.best(query, in: regular.map { AppIdentity(names: [$0.localizedName].compactMap { $0 }) }, partial: true).map { regular[$0] }
+    }
+
+    /// Live non-prohibited running applications combining `NSWorkspace.shared.runningApplications` with PIDs owned by
+    /// active WindowServer windows (`CGWindowListCopyWindowInfo`), so apps launched externally after a headless daemon
+    /// (`rcu mcp`) started are still discovered even when no AppKit main run loop is pumping `NSWorkspace`.
+    static func liveApplications(
+        workspace: [NSRunningApplication] = NSWorkspace.shared.runningApplications,
+        windowPids: [pid_t]? = nil
+    ) -> [NSRunningApplication] {
+        var seenPids = Set<pid_t>()
+        seenPids.reserveCapacity(workspace.count)
+        var apps: [NSRunningApplication] = []
+        apps.reserveCapacity(workspace.count)
+        for app in workspace where !app.isTerminated {
+            seenPids.insert(app.processIdentifier)
+            if app.activationPolicy != .prohibited {
+                apps.append(app)
+            }
+        }
+        for pid in (windowPids ?? windowOwnerPids()) where pid > 0 && seenPids.insert(pid).inserted {
+            if let app = NSRunningApplication(processIdentifier: pid),
+               !app.isTerminated, app.activationPolicy != .prohibited {
+                apps.append(app)
+            }
+        }
+        return apps.sorted { $0.activationPolicy == .regular && $1.activationPolicy != .regular }
+    }
+
+    static func windowOwnerPids() -> [pid_t] {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        var seen = Set<pid_t>()
+        var pids: [pid_t] = []
+        for info in list {
+            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid > 0 else { continue }
+            if seen.insert(pid).inserted { pids.append(pid) }
+        }
+        return pids
     }
 
     /// Where apps are installed. Folders directly inside the two Applications folders are searched too (suites keep
@@ -227,17 +265,18 @@ enum AppMatch {
 enum AppNames {
     nonisolated(unsafe) private static let cache = NSCache<NSString, NSArray>()
     static let keys = ["CFBundleDisplayName", "CFBundleName"]
+    private static let infoKeys = ["CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"]
 
-    /// The bundle's file name, its CFBundleDisplayName and CFBundleName, their forms in the user's languages, and the
-    /// name Launch Services shows for it. A command-line process has no localization of its own, so the system's
-    /// "display name" of an app comes back in English; the bundle's own tables are read instead.
+    /// The bundle's file name, its CFBundleDisplayName, CFBundleName, and CFBundleExecutable, their forms in the
+    /// user's languages, and the name Launch Services shows for it. A command-line process has no localization of its
+    /// own, so the system's "display name" of an app comes back in English; the bundle's own tables are read instead.
     static func of(_ url: URL) -> [String] {
         let key = url.path as NSString
         if let hit = cache.object(forKey: key) as? [String] { return hit }
         var names = [url.deletingPathExtension().lastPathComponent]
         let contents = url.appendingPathComponent("Contents")
         if let info = NSDictionary(contentsOf: contents.appendingPathComponent("Info.plist")) as? [String: Any] {
-            names += keys.compactMap { info[$0] as? String }
+            names += infoKeys.compactMap { info[$0] as? String }
         }
         let resources = contents.appendingPathComponent("Resources")
         if let table = NSDictionary(contentsOf: resources.appendingPathComponent("InfoPlist.loctable")) as? [String: [String: Any]] {

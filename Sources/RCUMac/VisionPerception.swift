@@ -129,7 +129,15 @@ enum VisionPerception {
                 ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
             }
         }
-        for i in stride(from: 3, to: buf.count, by: 4) { buf[i] = 255 }
+        buf.withUnsafeMutableBufferPointer { bBuf in
+            let ptr = bBuf.baseAddress!
+            let cnt = bBuf.count
+            var i = 3
+            while i < cnt {
+                ptr[i] = 255
+                i &+= 4
+            }
+        }
         return CapturedImage(width: w, height: h, pixels: buf, origin: origin, scale: Double(w) / (Double(cg.width) / scale))
     }
 
@@ -464,9 +472,9 @@ enum VisionPerception {
         let spanH = min(image.height - y0, Int((a.height * image.scale).rounded(.up)))
         guard spanW > 4, spanH > 4 else { return [] }
 
-        // Sample at 1–2 pt/cell (keeping max grid side <= 720) so 12..56 pt controls stay >= 6x6 cells
-        // while full-window scans run in < 2 ms.
-        let maxGrid = 720.0
+        // Sample at 1–3 pt/cell (keeping max grid side <= 480) so 12..56 pt controls stay >= 4x4 cells
+        // while full-window scans run in < 1 ms even in Debug builds.
+        let maxGrid = minSide >= 12.0 ? 480.0 : 720.0
         let pxStep = max(1, Int(max(image.scale.rounded(), (Double(max(spanW, spanH)) / maxGrid).rounded(.up))))
         let gw = spanW / pxStep
         let gh = spanH / pxStep
@@ -480,27 +488,36 @@ enum VisionPerception {
         var cGrid = [UInt8](repeating: 0, count: total)
 
         let imgW = image.width
-        image.pixels.withUnsafeBufferPointer { px in
-            rGrid.withUnsafeMutableBufferPointer { rBuf in
-                gGrid.withUnsafeMutableBufferPointer { gBuf in
-                    bGrid.withUnsafeMutableBufferPointer { bBuf in
-                        cGrid.withUnsafeMutableBufferPointer { cBuf in
-                            for gy in 0..<gh {
-                                let srcRow = (y0 + gy * pxStep) * imgW
-                                let dstRow = gy * gw
-                                for gx in 0..<gw {
-                                    let si = (srcRow + x0 + gx * pxStep) * 4
+        image.pixels.withUnsafeBufferPointer { pxBuf in
+            rGrid.withUnsafeMutableBufferPointer { rMBuf in
+                gGrid.withUnsafeMutableBufferPointer { gMBuf in
+                    bGrid.withUnsafeMutableBufferPointer { bMBuf in
+                        cGrid.withUnsafeMutableBufferPointer { cMBuf in
+                            let px = pxBuf.baseAddress!
+                            let rBuf = rMBuf.baseAddress!
+                            let gBuf = gMBuf.baseAddress!
+                            let bBuf = bMBuf.baseAddress!
+                            let cBuf = cMBuf.baseAddress!
+                            var gy = 0
+                            while gy < gh {
+                                let srcRow = (y0 &+ gy &* pxStep) &* imgW &+ x0
+                                let dstRow = gy &* gw
+                                var gx = 0
+                                while gx < gw {
+                                    let si = (srcRow &+ gx &* pxStep) &* 4
                                     let r = px[si]
-                                    let g = px[si + 1]
-                                    let b = px[si + 2]
-                                    let di = dstRow + gx
+                                    let g = px[si &+ 1]
+                                    let b = px[si &+ 2]
+                                    let di = dstRow &+ gx
                                     rBuf[di] = r
                                     gBuf[di] = g
                                     bBuf[di] = b
-                                    let mx = max(r, max(g, b))
-                                    let mn = min(r, min(g, b))
+                                    let mx = r >= g ? (r >= b ? r : b) : (g >= b ? g : b)
+                                    let mn = r <= g ? (r <= b ? r : b) : (g <= b ? g : b)
                                     cBuf[di] = mx &- mn
+                                    gx &+= 1
                                 }
+                                gy &+= 1
                             }
                         }
                     }
@@ -522,56 +539,75 @@ enum VisionPerception {
         var touchedBuckets: [Int] = []
         touchedBuckets.reserveCapacity(128)
 
-        for ty in 0..<tilesY {
-            let cy0 = ty * tileCells
-            let cy1 = min(gh, cy0 + tileCells)
-            for tx in 0..<tilesX {
-                let cx0 = tx * tileCells
-                let cx1 = min(gw, cx0 + tileCells)
-                var neuCount = 0
-                var neuR = 0, neuG = 0, neuB = 0
-                var sampled = 0
-                var y = cy0
-                while y < cy1 {
-                    let row = y * gw
-                    var x = cx0
-                    while x < cx1 {
-                        let i = row + x
-                        sampled += 1
-                        let r = Int(rGrid[i]), g = Int(gGrid[i]), b = Int(bGrid[i])
-                        if cGrid[i] < 24 {
-                            neuCount += 1
-                            neuR += r; neuG += g; neuB += b
+        rGrid.withUnsafeBufferPointer { rPBuf in
+            gGrid.withUnsafeBufferPointer { gPBuf in
+                bGrid.withUnsafeBufferPointer { bPBuf in
+                    cGrid.withUnsafeBufferPointer { cPBuf in
+                        modeCounts.withUnsafeMutableBufferPointer { mcBuf in
+                            let rBuf = rPBuf.baseAddress!
+                            let gBuf = gPBuf.baseAddress!
+                            let bBuf = bPBuf.baseAddress!
+                            let cBuf = cPBuf.baseAddress!
+                            let mc = mcBuf.baseAddress!
+                            var ty = 0
+                            while ty < tilesY {
+                                let cy0 = ty &* tileCells
+                                let cy1 = min(gh, cy0 &+ tileCells)
+                                var tx = 0
+                                while tx < tilesX {
+                                    let cx0 = tx &* tileCells
+                                    let cx1 = min(gw, cx0 &+ tileCells)
+                                    var neuCount = 0
+                                    var neuR = 0, neuG = 0, neuB = 0
+                                    var sampled = 0
+                                    var y = cy0
+                                    while y < cy1 {
+                                        let row = y &* gw
+                                        var x = cx0
+                                        while x < cx1 {
+                                            let i = row &+ x
+                                            sampled &+= 1
+                                            let r = Int(rBuf[i]), g = Int(gBuf[i]), b = Int(bBuf[i])
+                                            if cBuf[i] < 24 {
+                                                neuCount &+= 1
+                                                neuR &+= r; neuG &+= g; neuB &+= b
+                                            }
+                                            let key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+                                            if mc[key] == 0 { touchedBuckets.append(key) }
+                                            mc[key] &+= 1
+                                            x &+= 2
+                                        }
+                                        y &+= 2
+                                    }
+                                    let ti = ty &* tilesX &+ tx
+                                    if sampled > 0, neuCount &* 5 >= sampled {
+                                        let br = neuR / neuCount
+                                        let bg = neuG / neuCount
+                                        let bb = neuB / neuCount
+                                        tileBgR[ti] = br; tileBgG[ti] = bg; tileBgB[ti] = bb
+                                        tileBgC[ti] = max(br, max(bg, bb)) &- min(br, min(bg, bb))
+                                    } else if !touchedBuckets.isEmpty {
+                                        var bestKey = touchedBuckets[0]
+                                        var bestCount = 0
+                                        for key in touchedBuckets {
+                                            let cnt = mc[key]
+                                            if cnt > bestCount { bestCount = cnt; bestKey = key }
+                                        }
+                                        let br = ((bestKey >> 8) & 0xF) &* 17
+                                        let bg = ((bestKey >> 4) & 0xF) &* 17
+                                        let bb = (bestKey & 0xF) &* 17
+                                        tileBgR[ti] = br; tileBgG[ti] = bg; tileBgB[ti] = bb
+                                        tileBgC[ti] = max(br, max(bg, bb)) &- min(br, min(bg, bb))
+                                    }
+                                    for key in touchedBuckets { mc[key] = 0 }
+                                    touchedBuckets.removeAll(keepingCapacity: true)
+                                    tx &+= 1
+                                }
+                                ty &+= 1
+                            }
                         }
-                        let key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
-                        if modeCounts[key] == 0 { touchedBuckets.append(key) }
-                        modeCounts[key] += 1
-                        x += 2
                     }
-                    y += 2
                 }
-                let ti = ty * tilesX + tx
-                if sampled > 0, neuCount * 5 >= sampled {
-                    let br = neuR / neuCount
-                    let bg = neuG / neuCount
-                    let bb = neuB / neuCount
-                    tileBgR[ti] = br; tileBgG[ti] = bg; tileBgB[ti] = bb
-                    tileBgC[ti] = max(br, max(bg, bb)) - min(br, min(bg, bb))
-                } else if !touchedBuckets.isEmpty {
-                    var bestKey = touchedBuckets[0]
-                    var bestCount = 0
-                    for key in touchedBuckets {
-                        let cnt = modeCounts[key]
-                        if cnt > bestCount { bestCount = cnt; bestKey = key }
-                    }
-                    let br = ((bestKey >> 8) & 0xF) * 17
-                    let bg = ((bestKey >> 4) & 0xF) * 17
-                    let bb = (bestKey & 0xF) * 17
-                    tileBgR[ti] = br; tileBgG[ti] = bg; tileBgB[ti] = bb
-                    tileBgC[ti] = max(br, max(bg, bb)) - min(br, min(bg, bb))
-                }
-                for key in touchedBuckets { modeCounts[key] = 0 }
-                touchedBuckets.removeAll(keepingCapacity: true)
             }
         }
 
@@ -579,26 +615,46 @@ enum VisionPerception {
         // a tinted tile background (so mixed dark-toolbar/white-canvas tiles never hide mid-tone swatches).
         var mask = [UInt8](repeating: 0, count: total)
         var activeCount = 0
-        rGrid.withUnsafeBufferPointer { rBuf in
-            gGrid.withUnsafeBufferPointer { gBuf in
-                bGrid.withUnsafeBufferPointer { bBuf in
-                    cGrid.withUnsafeBufferPointer { cBuf in
-                        mask.withUnsafeMutableBufferPointer { mBuf in
-                            for gy in 0..<gh {
-                                let tileRow = (gy / tileCells) * tilesX
-                                let row = gy * gw
-                                for gx in 0..<gw {
-                                    let i = row + gx
-                                    let c = Int(cBuf[i])
-                                    let ti = tileRow + (gx / tileCells)
-                                    let bgC = tileBgC[ti]
-                                    if c < 26 && bgC < 26 { continue }
-                                    let l1 = abs(Int(rBuf[i]) - tileBgR[ti])
-                                           + abs(Int(gBuf[i]) - tileBgG[ti])
-                                           + abs(Int(bBuf[i]) - tileBgB[ti])
-                                    if (bgC < 20 && c >= 32) || (l1 >= 36 && (c >= 26 || (bgC >= 26 && l1 >= 54))) {
-                                        mBuf[i] = 1
-                                        activeCount += 1
+        rGrid.withUnsafeBufferPointer { rPBuf in
+            gGrid.withUnsafeBufferPointer { gPBuf in
+                bGrid.withUnsafeBufferPointer { bPBuf in
+                    cGrid.withUnsafeBufferPointer { cPBuf in
+                        mask.withUnsafeMutableBufferPointer { mMBuf in
+                            tileBgR.withUnsafeBufferPointer { trBuf in
+                                tileBgG.withUnsafeBufferPointer { tgBuf in
+                                    tileBgB.withUnsafeBufferPointer { tbBuf in
+                                        tileBgC.withUnsafeBufferPointer { tcBuf in
+                                            let rBuf = rPBuf.baseAddress!
+                                            let gBuf = gPBuf.baseAddress!
+                                            let bBuf = bPBuf.baseAddress!
+                                            let cBuf = cPBuf.baseAddress!
+                                            let mBuf = mMBuf.baseAddress!
+                                            let tR = trBuf.baseAddress!, tG = tgBuf.baseAddress!
+                                            let tB = tbBuf.baseAddress!, tC = tcBuf.baseAddress!
+                                            var gy = 0
+                                            while gy < gh {
+                                                let tileRow = (gy / tileCells) &* tilesX
+                                                let row = gy &* gw
+                                                var gx = 0
+                                                while gx < gw {
+                                                    let i = row &+ gx
+                                                    let c = Int(cBuf[i])
+                                                    let ti = tileRow &+ (gx / tileCells)
+                                                    let bgC = tC[ti]
+                                                    if c >= 26 || bgC >= 26 {
+                                                        let l1 = abs(Int(rBuf[i]) &- tR[ti])
+                                                               &+ abs(Int(gBuf[i]) &- tG[ti])
+                                                               &+ abs(Int(bBuf[i]) &- tB[ti])
+                                                        if (bgC < 20 && c >= 32) || (l1 >= 36 && (c >= 26 || (bgC >= 26 && l1 >= 54))) {
+                                                            mBuf[i] = 1
+                                                            activeCount &+= 1
+                                                        }
+                                                    }
+                                                    gx &+= 1
+                                                }
+                                                gy &+= 1
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -611,187 +667,265 @@ enum VisionPerception {
 
         let ringOffset = max(2, Int((2.0 / ptPerCell).rounded()))
         var out: [ScreenRect] = []
-        var stack: [Int] = []
-        stack.reserveCapacity(1024)
+        var stackBuf = [Int](repeating: 0, count: total)
 
         // Pass 1: Color-coherent flat swatches (4-connected within RGB L1 <= 30 of component seed).
         // Cleanly separates adjacent/touching different-colored swatches (e.g. FG/BG wells or palette strips).
         var visited1 = [UInt8](repeating: 0, count: total)
-        for start in 0..<total where mask[start] == 1 && visited1[start] == 0 {
-            visited1[start] = 1
-            stack.removeAll(keepingCapacity: true)
-            stack.append(start)
-            let sr = Int(rGrid[start]), sg = Int(gGrid[start]), sb = Int(bGrid[start])
-            var minX = start % gw, maxX = minX, minY = start / gw, maxY = minY
-            var count = 0
-            var sumR = 0, sumG = 0, sumB = 0
-            while let p = stack.popLast() {
-                let px = p % gw, py = p / gw
-                count += 1
-                sumR += Int(rGrid[p]); sumG += Int(gGrid[p]); sumB += Int(bGrid[p])
-                if px < minX { minX = px }; if px > maxX { maxX = px }
-                if py < minY { minY = py }; if py > maxY { maxY = py }
-                if px > 0 {
-                    let q = p - 1
-                    if mask[q] == 1 && visited1[q] == 0 &&
-                        (abs(Int(rGrid[q]) - sr) + abs(Int(gGrid[q]) - sg) + abs(Int(bGrid[q]) - sb) <= 30) {
-                        visited1[q] = 1; stack.append(q)
-                    }
-                }
-                if px + 1 < gw {
-                    let q = p + 1
-                    if mask[q] == 1 && visited1[q] == 0 &&
-                        (abs(Int(rGrid[q]) - sr) + abs(Int(gGrid[q]) - sg) + abs(Int(bGrid[q]) - sb) <= 30) {
-                        visited1[q] = 1; stack.append(q)
-                    }
-                }
-                if py > 0 {
-                    let q = p - gw
-                    if mask[q] == 1 && visited1[q] == 0 &&
-                        (abs(Int(rGrid[q]) - sr) + abs(Int(gGrid[q]) - sg) + abs(Int(bGrid[q]) - sb) <= 30) {
-                        visited1[q] = 1; stack.append(q)
-                    }
-                }
-                if py + 1 < gh {
-                    let q = p + gw
-                    if mask[q] == 1 && visited1[q] == 0 &&
-                        (abs(Int(rGrid[q]) - sr) + abs(Int(gGrid[q]) - sg) + abs(Int(bGrid[q]) - sb) <= 30) {
-                        visited1[q] = 1; stack.append(q)
-                    }
-                }
-            }
+        rGrid.withUnsafeBufferPointer { rPBuf in
+            gGrid.withUnsafeBufferPointer { gPBuf in
+                bGrid.withUnsafeBufferPointer { bPBuf in
+                    mask.withUnsafeBufferPointer { mPBuf in
+                        visited1.withUnsafeMutableBufferPointer { vMBuf in
+                            stackBuf.withUnsafeMutableBufferPointer { stkBuf in
+                                let rBuf = rPBuf.baseAddress!
+                                let gBuf = gPBuf.baseAddress!
+                                let bBuf = bPBuf.baseAddress!
+                                let mBuf = mPBuf.baseAddress!
+                                let vBuf = vMBuf.baseAddress!
+                                let stk = stkBuf.baseAddress!
+                                var start = 0
+                                while start < total {
+                                    if mBuf[start] == 1 && vBuf[start] == 0 {
+                                        vBuf[start] = 1
+                                        var sp = 0
+                                        stk[sp] = start; sp &+= 1
+                                        let sr = Int(rBuf[start]), sg = Int(gBuf[start]), sb = Int(bBuf[start])
+                                        let sy0 = start / gw
+                                        let sx0 = start &- sy0 &* gw
+                                        var minX = sx0, maxX = sx0, minY = sy0, maxY = sy0
+                                        var count = 0
+                                        var sumR = 0, sumG = 0, sumB = 0
+                                        while sp > 0 {
+                                            sp &-= 1
+                                            let p = stk[sp]
+                                            let py = p / gw
+                                            let px = p &- py &* gw
+                                            count &+= 1
+                                            sumR &+= Int(rBuf[p]); sumG &+= Int(gBuf[p]); sumB &+= Int(bBuf[p])
+                                            if px < minX { minX = px }; if px > maxX { maxX = px }
+                                            if py < minY { minY = py }; if py > maxY { maxY = py }
+                                            if px > 0 {
+                                                let q = p &- 1
+                                                if mBuf[q] == 1 && vBuf[q] == 0 &&
+                                                    (abs(Int(rBuf[q]) &- sr) &+ abs(Int(gBuf[q]) &- sg) &+ abs(Int(bBuf[q]) &- sb) <= 30) {
+                                                    vBuf[q] = 1; stk[sp] = q; sp &+= 1
+                                                }
+                                            }
+                                            if px &+ 1 < gw {
+                                                let q = p &+ 1
+                                                if mBuf[q] == 1 && vBuf[q] == 0 &&
+                                                    (abs(Int(rBuf[q]) &- sr) &+ abs(Int(gBuf[q]) &- sg) &+ abs(Int(bBuf[q]) &- sb) <= 30) {
+                                                    vBuf[q] = 1; stk[sp] = q; sp &+= 1
+                                                }
+                                            }
+                                            if py > 0 {
+                                                let q = p &- gw
+                                                if mBuf[q] == 1 && vBuf[q] == 0 &&
+                                                    (abs(Int(rBuf[q]) &- sr) &+ abs(Int(gBuf[q]) &- sg) &+ abs(Int(bBuf[q]) &- sb) <= 30) {
+                                                    vBuf[q] = 1; stk[sp] = q; sp &+= 1
+                                                }
+                                            }
+                                            if py &+ 1 < gh {
+                                                let q = p &+ gw
+                                                if mBuf[q] == 1 && vBuf[q] == 0 &&
+                                                    (abs(Int(rBuf[q]) &- sr) &+ abs(Int(gBuf[q]) &- sg) &+ abs(Int(bBuf[q]) &- sb) <= 30) {
+                                                    vBuf[q] = 1; stk[sp] = q; sp &+= 1
+                                                }
+                                            }
+                                        }
 
-            let bwCells = maxX - minX + 1
-            let bhCells = maxY - minY + 1
-            let rw = Double(bwCells) * ptPerCell
-            let rh = Double(bhCells) * ptPerCell
-            guard rw >= minSide - 0.5 && rh >= minSide - 0.5 && rw <= maxSide + 1.0 && rh <= maxSide + 1.0 else { continue }
-            let aspect = max(rw, rh) / max(1.0, min(rw, rh))
-            guard aspect <= 4.0 else { continue }
-            let fill = Double(count) / Double(max(1, bwCells * bhCells))
-            guard fill >= 0.40 else { continue }
+                                        let bwCells = maxX &- minX &+ 1
+                                        let bhCells = maxY &- minY &+ 1
+                                        let rw = Double(bwCells) * ptPerCell
+                                        let rh = Double(bhCells) * ptPerCell
+                                        if rw >= minSide - 0.5 && rh >= minSide - 0.5 && rw <= maxSide + 1.0 && rh <= maxSide + 1.0 {
+                                            let aspect = max(rw, rh) / max(1.0, min(rw, rh))
+                                            let fill = Double(count) / Double(max(1, bwCells &* bhCells))
+                                            if aspect <= 4.0 && fill >= 0.40 {
+                                                // Require a sharp RGB color step around the outer perimeter to reject slices of smooth gradients.
+                                                let meanR = sumR / count, meanG = sumG / count, meanB = sumB / count
+                                                var ringTotal = 0, ringStep = 0
+                                                let topRow = minY >= ringOffset ? (minY &- ringOffset) : -1
+                                                let botRow = maxY &+ ringOffset < gh ? (maxY &+ ringOffset) : -1
+                                                let leftCol = minX >= ringOffset ? (minX &- ringOffset) : -1
+                                                let rightCol = maxX &+ ringOffset < gw ? (maxX &+ ringOffset) : -1
 
-            // Require a sharp RGB color step around the outer perimeter to reject slices of smooth gradients.
-            let meanR = sumR / count, meanG = sumG / count, meanB = sumB / count
-            var ringTotal = 0, ringStep = 0
-            let topRow = minY >= ringOffset ? (minY - ringOffset) : -1
-            let botRow = maxY + ringOffset < gh ? (maxY + ringOffset) : -1
-            let leftCol = minX >= ringOffset ? (minX - ringOffset) : -1
-            let rightCol = maxX + ringOffset < gw ? (maxX + ringOffset) : -1
-
-            if topRow >= 0 {
-                let base = topRow * gw
-                for x in minX...maxX {
-                    let i = base + x
-                    ringTotal += 1
-                    if abs(Int(rGrid[i]) - meanR) + abs(Int(gGrid[i]) - meanG) + abs(Int(bGrid[i]) - meanB) >= 38 {
-                        ringStep += 1
-                    }
-                }
-            }
-            if botRow >= 0 {
-                let base = botRow * gw
-                for x in minX...maxX {
-                    let i = base + x
-                    ringTotal += 1
-                    if abs(Int(rGrid[i]) - meanR) + abs(Int(gGrid[i]) - meanG) + abs(Int(bGrid[i]) - meanB) >= 38 {
-                        ringStep += 1
-                    }
-                }
-            }
-            if leftCol >= 0 {
-                for y in minY...maxY {
-                    let i = y * gw + leftCol
-                    ringTotal += 1
-                    if abs(Int(rGrid[i]) - meanR) + abs(Int(gGrid[i]) - meanG) + abs(Int(bGrid[i]) - meanB) >= 38 {
-                        ringStep += 1
-                    }
-                }
-            }
-            if rightCol >= 0 {
-                for y in minY...maxY {
-                    let i = y * gw + rightCol
-                    ringTotal += 1
-                    if abs(Int(rGrid[i]) - meanR) + abs(Int(gGrid[i]) - meanG) + abs(Int(bGrid[i]) - meanB) >= 38 {
-                        ringStep += 1
-                    }
-                }
-            }
-            guard ringTotal > 0 && Double(ringStep) / Double(ringTotal) >= 0.55 else { continue }
-
-            out.append(ScreenRect(
-                x: image.origin.x + Double(x0 + minX * pxStep) / image.scale,
-                y: image.origin.y + Double(y0 + minY * pxStep) / image.scale,
-                width: rw,
-                height: rh
-            ))
-        }
-
-        // Pass 2: Multi-color borderless compact icons (8-connected chromatic foreground isolated on background).
-        var visited2 = [UInt8](repeating: 0, count: total)
-        for start in 0..<total where mask[start] == 1 && visited2[start] == 0 {
-            visited2[start] = 1
-            stack.removeAll(keepingCapacity: true)
-            stack.append(start)
-            var minX = start % gw, maxX = minX, minY = start / gw, maxY = minY
-            var count = 0
-            while let p = stack.popLast() {
-                let px = p % gw, py = p / gw
-                count += 1
-                if px < minX { minX = px }; if px > maxX { maxX = px }
-                if py < minY { minY = py }; if py > maxY { maxY = py }
-                let ny0 = max(0, py - 1), ny1 = min(gh - 1, py + 1)
-                let nx0 = max(0, px - 1), nx1 = min(gw - 1, px + 1)
-                for ny in ny0...ny1 {
-                    let row = ny * gw
-                    for nx in nx0...nx1 {
-                        let q = row + nx
-                        if mask[q] == 1 && visited2[q] == 0 {
-                            visited2[q] = 1
-                            stack.append(q)
+                                                if topRow >= 0 {
+                                                    let base = topRow &* gw
+                                                    var x = minX
+                                                    while x <= maxX {
+                                                        let i = base &+ x
+                                                        ringTotal &+= 1
+                                                        if abs(Int(rBuf[i]) &- meanR) &+ abs(Int(gBuf[i]) &- meanG) &+ abs(Int(bBuf[i]) &- meanB) >= 38 {
+                                                            ringStep &+= 1
+                                                        }
+                                                        x &+= 1
+                                                    }
+                                                }
+                                                if botRow >= 0 {
+                                                    let base = botRow &* gw
+                                                    var x = minX
+                                                    while x <= maxX {
+                                                        let i = base &+ x
+                                                        ringTotal &+= 1
+                                                        if abs(Int(rBuf[i]) &- meanR) &+ abs(Int(gBuf[i]) &- meanG) &+ abs(Int(bBuf[i]) &- meanB) >= 38 {
+                                                            ringStep &+= 1
+                                                        }
+                                                        x &+= 1
+                                                    }
+                                                }
+                                                if leftCol >= 0 {
+                                                    var y = minY
+                                                    while y <= maxY {
+                                                        let i = y &* gw &+ leftCol
+                                                        ringTotal &+= 1
+                                                        if abs(Int(rBuf[i]) &- meanR) &+ abs(Int(gBuf[i]) &- meanG) &+ abs(Int(bBuf[i]) &- meanB) >= 38 {
+                                                            ringStep &+= 1
+                                                        }
+                                                        y &+= 1
+                                                    }
+                                                }
+                                                if rightCol >= 0 {
+                                                    var y = minY
+                                                    while y <= maxY {
+                                                        let i = y &* gw &+ rightCol
+                                                        ringTotal &+= 1
+                                                        if abs(Int(rBuf[i]) &- meanR) &+ abs(Int(gBuf[i]) &- meanG) &+ abs(Int(bBuf[i]) &- meanB) >= 38 {
+                                                            ringStep &+= 1
+                                                        }
+                                                        y &+= 1
+                                                    }
+                                                }
+                                                if ringTotal > 0 && Double(ringStep) / Double(ringTotal) >= 0.55 {
+                                                    out.append(ScreenRect(
+                                                        x: image.origin.x + Double(x0 &+ minX &* pxStep) / image.scale,
+                                                        y: image.origin.y + Double(y0 &+ minY &* pxStep) / image.scale,
+                                                        width: rw,
+                                                        height: rh
+                                                    ))
+                                                }
+                                            }
+                                        }
+                                    }
+                                    start &+= 1
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
 
-            let bwCells = maxX - minX + 1
-            let bhCells = maxY - minY + 1
-            let rw = Double(bwCells) * ptPerCell
-            let rh = Double(bhCells) * ptPerCell
-            guard rw >= minSide - 0.5 && rh >= minSide - 0.5 && rw <= maxSide + 1.0 && rh <= maxSide + 1.0 else { continue }
-            let aspect = max(rw, rh) / max(1.0, min(rw, rh))
-            guard aspect <= 4.0 else { continue }
-            let fill = Double(count) / Double(max(1, bwCells * bhCells))
-            guard fill >= 0.18 else { continue }
+        // Pass 2: Multi-color borderless compact icons (8-connected chromatic foreground isolated on background).
+        var visited2 = [UInt8](repeating: 0, count: total)
+        mask.withUnsafeBufferPointer { mPBuf in
+            visited2.withUnsafeMutableBufferPointer { vMBuf in
+                stackBuf.withUnsafeMutableBufferPointer { stkBuf in
+                    let mBuf = mPBuf.baseAddress!
+                    let vBuf = vMBuf.baseAddress!
+                    let stk = stkBuf.baseAddress!
+                    var start = 0
+                    while start < total {
+                        if mBuf[start] == 1 && vBuf[start] == 0 {
+                            vBuf[start] = 1
+                            var sp = 0
+                            stk[sp] = start; sp &+= 1
+                            let sy0 = start / gw
+                            let sx0 = start &- sy0 &* gw
+                            var minX = sx0, maxX = sx0, minY = sy0, maxY = sy0
+                            var count = 0
+                            while sp > 0 {
+                                sp &-= 1
+                                let p = stk[sp]
+                                let py = p / gw
+                                let px = p &- py &* gw
+                                count &+= 1
+                                if px < minX { minX = px }; if px > maxX { maxX = px }
+                                if py < minY { minY = py }; if py > maxY { maxY = py }
+                                let hasL = px > 0, hasR = px &+ 1 < gw
+                                let hasU = py > 0, hasD = py &+ 1 < gh
+                                if hasL {
+                                    let q = p &- 1
+                                    if mBuf[q] == 1 && vBuf[q] == 0 { vBuf[q] = 1; stk[sp] = q; sp &+= 1 }
+                                }
+                                if hasR {
+                                    let q = p &+ 1
+                                    if mBuf[q] == 1 && vBuf[q] == 0 { vBuf[q] = 1; stk[sp] = q; sp &+= 1 }
+                                }
+                                if hasU {
+                                    let up = p &- gw
+                                    if mBuf[up] == 1 && vBuf[up] == 0 { vBuf[up] = 1; stk[sp] = up; sp &+= 1 }
+                                    if hasL {
+                                        let q = up &- 1
+                                        if mBuf[q] == 1 && vBuf[q] == 0 { vBuf[q] = 1; stk[sp] = q; sp &+= 1 }
+                                    }
+                                    if hasR {
+                                        let q = up &+ 1
+                                        if mBuf[q] == 1 && vBuf[q] == 0 { vBuf[q] = 1; stk[sp] = q; sp &+= 1 }
+                                    }
+                                }
+                                if hasD {
+                                    let dn = p &+ gw
+                                    if mBuf[dn] == 1 && vBuf[dn] == 0 { vBuf[dn] = 1; stk[sp] = dn; sp &+= 1 }
+                                    if hasL {
+                                        let q = dn &- 1
+                                        if mBuf[q] == 1 && vBuf[q] == 0 { vBuf[q] = 1; stk[sp] = q; sp &+= 1 }
+                                    }
+                                    if hasR {
+                                        let q = dn &+ 1
+                                        if mBuf[q] == 1 && vBuf[q] == 0 { vBuf[q] = 1; stk[sp] = q; sp &+= 1 }
+                                    }
+                                }
+                            }
 
-            // Require an isolated background perimeter so noisy canvas artwork does not spam control marks.
-            var ringTotal = 0, ringBg = 0
-            let topRow = minY >= ringOffset ? (minY - ringOffset) : -1
-            let botRow = maxY + ringOffset < gh ? (maxY + ringOffset) : -1
-            let leftCol = minX >= ringOffset ? (minX - ringOffset) : -1
-            let rightCol = maxX + ringOffset < gw ? (maxX + ringOffset) : -1
-            if topRow >= 0 {
-                let base = topRow * gw
-                for x in minX...maxX { ringTotal += 1; if mask[base + x] == 0 { ringBg += 1 } }
+                            let bwCells = maxX &- minX &+ 1
+                            let bhCells = maxY &- minY &+ 1
+                            let rw = Double(bwCells) * ptPerCell
+                            let rh = Double(bhCells) * ptPerCell
+                            if rw >= minSide - 0.5 && rh >= minSide - 0.5 && rw <= maxSide + 1.0 && rh <= maxSide + 1.0 {
+                                let aspect = max(rw, rh) / max(1.0, min(rw, rh))
+                                let fill = Double(count) / Double(max(1, bwCells &* bhCells))
+                                if aspect <= 4.0 && fill >= 0.18 {
+                                    // Require an isolated background perimeter so noisy canvas artwork does not spam control marks.
+                                    var ringTotal = 0, ringBg = 0
+                                    let topRow = minY >= ringOffset ? (minY &- ringOffset) : -1
+                                    let botRow = maxY &+ ringOffset < gh ? (maxY &+ ringOffset) : -1
+                                    let leftCol = minX >= ringOffset ? (minX &- ringOffset) : -1
+                                    let rightCol = maxX &+ ringOffset < gw ? (maxX &+ ringOffset) : -1
+                                    if topRow >= 0 {
+                                        let base = topRow &* gw
+                                        var x = minX
+                                        while x <= maxX { ringTotal &+= 1; if mBuf[base &+ x] == 0 { ringBg &+= 1 }; x &+= 1 }
+                                    }
+                                    if botRow >= 0 {
+                                        let base = botRow &* gw
+                                        var x = minX
+                                        while x <= maxX { ringTotal &+= 1; if mBuf[base &+ x] == 0 { ringBg &+= 1 }; x &+= 1 }
+                                    }
+                                    if leftCol >= 0 {
+                                        var y = minY
+                                        while y <= maxY { ringTotal &+= 1; if mBuf[y &* gw &+ leftCol] == 0 { ringBg &+= 1 }; y &+= 1 }
+                                    }
+                                    if rightCol >= 0 {
+                                        var y = minY
+                                        while y <= maxY { ringTotal &+= 1; if mBuf[y &* gw &+ rightCol] == 0 { ringBg &+= 1 }; y &+= 1 }
+                                    }
+                                    if ringTotal > 0 && Double(ringBg) / Double(ringTotal) >= 0.60 {
+                                        out.append(ScreenRect(
+                                            x: image.origin.x + Double(x0 &+ minX &* pxStep) / image.scale,
+                                            y: image.origin.y + Double(y0 &+ minY &* pxStep) / image.scale,
+                                            width: rw,
+                                            height: rh
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        start &+= 1
+                    }
+                }
             }
-            if botRow >= 0 {
-                let base = botRow * gw
-                for x in minX...maxX { ringTotal += 1; if mask[base + x] == 0 { ringBg += 1 } }
-            }
-            if leftCol >= 0 {
-                for y in minY...maxY { ringTotal += 1; if mask[y * gw + leftCol] == 0 { ringBg += 1 } }
-            }
-            if rightCol >= 0 {
-                for y in minY...maxY { ringTotal += 1; if mask[y * gw + rightCol] == 0 { ringBg += 1 } }
-            }
-            guard ringTotal > 0 && Double(ringBg) / Double(ringTotal) >= 0.60 else { continue }
-
-            out.append(ScreenRect(
-                x: image.origin.x + Double(x0 + minX * pxStep) / image.scale,
-                y: image.origin.y + Double(y0 + minY * pxStep) / image.scale,
-                width: rw,
-                height: rh
-            ))
         }
 
         return out
@@ -1822,12 +1956,6 @@ enum VisionPerception {
         }
     }
 
-    private final class SheetDetectBox: @unchecked Sendable {
-        let lock = NSLock()
-        var docCandidate: (rect: ScreenRect, score: Double)?
-        var projCandidate: (rect: ScreenRect, score: Double)?
-    }
-
     /// Two-stage general paper/artboard/viewport detector for any live macOS window:
     /// (1) subtracts live interactive `axFrames` to isolate the central passive viewport;
     /// (2) runs `VNDetectDocumentSegmentationRequest` (ANE) in parallel with a `256×256` luma/chroma
@@ -1836,20 +1964,25 @@ enum VisionPerception {
     ///     on borderless/zoomed infinite canvases.
     static func detectCanvasFrame(windowId: UInt32, axFrames: [ScreenRect] = [],
                                   explicitRect: ScreenRect? = nil) async throws -> CanvasFrame {
-        let native = try await Capture.windowCGImage(windowId: windowId, maxSide: 1280)
+        let native = try await Capture.windowCGImage(windowId: windowId, maxSide: 1280, compositePopups: false)
         let hostTime = WindowPulse.hostTimeNs()
         let epoch = await WindowStreamPool.shared.epoch(for: CGWindowID(windowId))
         let winRect = ScreenRect(
             x: Double(native.windowFrame.minX), y: Double(native.windowFrame.minY),
             width: Double(native.windowFrame.width), height: Double(native.windowFrame.height)
         )
-        let frame = detectCanvasFrame(
-            cgImage: native.cgImage,
-            windowId: native.windowId ?? windowId,
-            windowFrame: winRect,
-            axFrames: axFrames,
-            explicitRect: explicitRect
-        )
+        let targetId = native.windowId ?? windowId
+        let frame = await withCheckedContinuation { (continuation: CheckedContinuation<CanvasFrame, Never>) in
+            DispatchQueue.global(qos: .userInteractive).async {
+                continuation.resume(returning: detectCanvasFrame(
+                    cgImage: native.cgImage,
+                    windowId: targetId,
+                    windowFrame: winRect,
+                    axFrames: axFrames,
+                    explicitRect: explicitRect
+                ))
+            }
+        }
         CanvasBorderCache.shared.store(
             windowId: frame.windowId, rect: frame.normalizedRect, hash: frame.borderHash,
             hostTimeNs: hostTime, epoch: epoch
@@ -1887,46 +2020,42 @@ enum VisionPerception {
         let cropH = max(1, min(cg.height - cropY, Int((passiveViewport.height * Double(cg.height)).rounded())))
         let vpCG = cg.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) ?? cg
 
-        // Precompute `256×256` RGBA8 buffer once for both the border-projection detector and document-seg contrast verification.
-        let gridN = 256
+        // Precompute `128×128` RGBA8 buffer once for both the border-projection detector and document-seg contrast verification
+        // (16,384 cells = ±0.004 normalized precision, 4× faster than 256×256 while preserving 0.6% small-sheet detection).
+        let gridN = 128
         let vpRGBA = downsampleRGBA(vpCG, width: gridN, height: gridN)
 
-        // Stage 2: Run Vision `VNDetectDocumentSegmentationRequest` in parallel with `256×256` border-projection step detector.
-        let box = SheetDetectBox()
-        let group = DispatchGroup()
-        let queue = DispatchQueue.global(qos: .userInteractive)
-
-        group.enter()
-        queue.async {
-            defer { group.leave() }
-            let cand = detectSheetViaDocumentSegmentation(
-                cg: vpCG, vpRGBA: vpRGBA, gridN: gridN,
-                passiveViewport: passiveViewport, compactAX: compactAX
-            )
-            box.lock.withLock { box.docCandidate = cand }
-        }
-
-        group.enter()
-        queue.async {
-            defer { group.leave() }
-            let cand = detectSheetViaBorderProjection(
+        // Stage 2: Run `< 1 ms` border-projection step detector first. Skip Vision document segmentation when
+        // border-projection already bound a crisp sheet surrounded on its non-flush sides by uniform pasteboard
+        // (including `< 8%` small sheets that doc-seg ignores), or when the viewport has zero contrast.
+        let projCand: (rect: ScreenRect, score: Double, crispUniformHalo: Bool)?
+        let docCand: (rect: ScreenRect, score: Double)?
+        if !hasMinimumViewportContrast(vpRGBA, threshold: 22) {
+            projCand = nil
+            docCand = nil
+        } else {
+            projCand = detectSheetViaBorderProjection(
                 vpRGBA: vpRGBA, gridN: gridN,
+                windowFrame: windowFrame,
                 passiveViewport: passiveViewport, compactAX: compactAX
             )
-            box.lock.withLock { box.projCandidate = cand }
+            if let p = projCand, p.crispUniformHalo || p.rect.area < 0.08 {
+                docCand = nil
+            } else {
+                docCand = detectSheetViaDocumentSegmentation(
+                    cg: vpCG, vpRGBA: vpRGBA, gridN: gridN,
+                    passiveViewport: passiveViewport, compactAX: compactAX
+                )
+            }
         }
-
-        group.wait()
-
-        let (docCand, projCand) = box.lock.withLock { (box.docCandidate, box.projCandidate) }
         let winner: (rect: ScreenRect, score: Double)?
         switch (docCand, projCand) {
         case let (d?, p?):
-            winner = d.score >= p.score ? d : p
+            winner = d.score >= p.score ? d : (p.rect, p.score)
         case let (d?, nil):
             winner = d
         case let (nil, p?):
-            winner = p
+            winner = (p.rect, p.score)
         case (nil, nil):
             winner = nil
         }
@@ -1950,16 +2079,25 @@ enum VisionPerception {
             )
         }
 
-        // Borderless or zoomed-in infinite canvas: fall back cleanly to `.viewport` with `borderVisible: false`.
-        let hash = extractBorderHash(from: cg, normalizedRect: passiveViewport)
+        // Borderless or zoomed-in infinite canvas: fall back cleanly to `.viewport` with `borderVisible: false`
+        // and no corner border hash so toolbar/timeline spinbox edits never falsely invalidate the viewport frame.
         return CanvasFrame(
             kind: .viewport,
             windowId: windowId,
             windowFrame: windowFrame,
             normalizedRect: passiveViewport,
-            borderHash: hash,
+            borderHash: [],
             borderVisible: false
         )
+    }
+
+    /// True when `frame` is a viewport fallback without a crisp paper border (or carries an empty/all-zero border hash).
+    /// Such frames stay valid across toolbar/timeline spinbox edits as long as the window itself does not resize (`<= 2 pt`).
+    static func isUnborderedFallback(_ frame: CanvasFrame) -> Bool {
+        frame.kind == .viewport
+            || !frame.borderVisible
+            || frame.borderHash.isEmpty
+            || frame.borderHash.allSatisfy { $0 == 0 }
     }
 
     /// Live pan/zoom/resize guard for an active `CanvasFrame`: checks window size (±2 pt), fast 0-ms
@@ -1970,9 +2108,11 @@ enum VisionPerception {
                 || abs(Double(live.bounds.height) - frame.windowFrame.height) > 2.0 {
                 return false
             }
+            if isUnborderedFallback(frame) { return true }
         }
         // Fast 0-ms check when the window's warm monitoring stream confirms zero pixel diffs since detection.
-        if let cached = CanvasBorderCache.shared.entry(for: windowId),
+        if !isUnborderedFallback(frame),
+           let cached = CanvasBorderCache.shared.entry(for: windowId),
            cached.borderHash == frame.borderHash,
            abs(cached.normalizedRect.x - frame.normalizedRect.x) < 1e-4,
            abs(cached.normalizedRect.y - frame.normalizedRect.y) < 1e-4,
@@ -1987,19 +2127,26 @@ enum VisionPerception {
             if unchanged { return true }
         }
 
-        guard let native = try? await Capture.windowCGImage(windowId: windowId, maxSide: 1024) else {
+        guard let native = try? await Capture.windowCGImage(windowId: windowId, maxSide: 1024, compositePopups: false) else {
             return false
         }
-        if abs(Double(native.windowFrame.width) - frame.windowFrame.width) > 2.0
-            || abs(Double(native.windowFrame.height) - frame.windowFrame.height) > 2.0 {
-            return false
-        }
-        return verifyCanvasBorder(cgImage: native.cgImage, frame: frame)
+        let liveFrame = ScreenRect(
+            x: Double(native.windowFrame.minX), y: Double(native.windowFrame.minY),
+            width: Double(native.windowFrame.width), height: Double(native.windowFrame.height)
+        )
+        return verifyCanvasBorder(cgImage: native.cgImage, frame: frame, liveWindowFrame: liveFrame)
     }
 
     /// Pure deterministic 4-corner `borderHash` verification (NCC >= 0.80 average across corners, >= 3 corners >= 0.70).
-    static func verifyCanvasBorder(cgImage cg: CGImage, frame: CanvasFrame) -> Bool {
-        guard !frame.borderHash.isEmpty else { return true }
+    /// Viewport fallbacks without a crisp paper border (or empty/zero `borderHash`) fail only if `liveWindowFrame` resized by `> 2 pt`.
+    static func verifyCanvasBorder(cgImage cg: CGImage, frame: CanvasFrame, liveWindowFrame: ScreenRect? = nil) -> Bool {
+        if let live = liveWindowFrame {
+            if abs(live.width - frame.windowFrame.width) > 2.0
+                || abs(live.height - frame.windowFrame.height) > 2.0 {
+                return false
+            }
+        }
+        guard !isUnborderedFallback(frame) else { return true }
         let liveHash = extractBorderHash(from: cg, normalizedRect: frame.normalizedRect)
         guard liveHash.count == frame.borderHash.count else { return false }
         if frame.borderHash.count == 1024 {
@@ -2020,7 +2167,8 @@ enum VisionPerception {
 
     /// Refreshes `frame`'s `borderHash` and `CanvasBorderCache` from the live window if its size is unchanged (±2 pt).
     static func refreshCanvasBorder(windowId: UInt32, frame: CanvasFrame) async -> CanvasFrame {
-        guard let native = try? await Capture.windowCGImage(windowId: windowId, maxSide: 1024) else {
+        guard frame.kind != .viewport, frame.borderVisible else { return frame }
+        guard let native = try? await Capture.windowCGImage(windowId: windowId, maxSide: 1024, compositePopups: false) else {
             return frame
         }
         guard abs(Double(native.windowFrame.width) - frame.windowFrame.width) <= 2.0,
@@ -2152,10 +2300,22 @@ enum VisionPerception {
 
         var lumaA = [Double](repeating: 0, count: count)
         var lumaB = [Double](repeating: 0, count: count)
-        for i in 0..<count {
-            let o = i * 4
-            lumaA[i] = 0.299 * Double(a[o]) + 0.587 * Double(a[o + 1]) + 0.114 * Double(a[o + 2])
-            lumaB[i] = 0.299 * Double(b[o]) + 0.587 * Double(b[o + 1]) + 0.114 * Double(b[o + 2])
+        a.withUnsafeBufferPointer { aBuf in
+            b.withUnsafeBufferPointer { bBuf in
+                lumaA.withUnsafeMutableBufferPointer { laBuf in
+                    lumaB.withUnsafeMutableBufferPointer { lbBuf in
+                        let ap = aBuf.baseAddress!, bp = bBuf.baseAddress!
+                        let la = laBuf.baseAddress!, lb = lbBuf.baseAddress!
+                        var i = 0
+                        while i < count {
+                            let o = i &* 4
+                            la[i] = 0.299 * Double(ap[o]) + 0.587 * Double(ap[o &+ 1]) + 0.114 * Double(ap[o &+ 2])
+                            lb[i] = 0.299 * Double(bp[o]) + 0.587 * Double(bp[o &+ 1]) + 0.114 * Double(bp[o &+ 2])
+                            i &+= 1
+                        }
+                    }
+                }
+            }
         }
 
         // 1. 8x8 block luminance SSIM across the 16x16 block grid.
@@ -2163,37 +2323,54 @@ enum VisionPerception {
         let c2 = 58.5225
         var ssimSum = 0.0
         var blockCount = 0
-        for by in stride(from: 0, to: dim, by: 8) {
-            for bx in stride(from: 0, to: dim, by: 8) {
-                var meanA = 0.0, meanB = 0.0
-                for dy in 0..<8 {
-                    let row = (by + dy) * dim + bx
-                    for dx in 0..<8 {
-                        meanA += lumaA[row + dx]
-                        meanB += lumaB[row + dx]
+        lumaA.withUnsafeBufferPointer { laBuf in
+            lumaB.withUnsafeBufferPointer { lbBuf in
+                let la = laBuf.baseAddress!, lb = lbBuf.baseAddress!
+                var by = 0
+                while by < dim {
+                    var bx = 0
+                    while bx < dim {
+                        var meanA = 0.0, meanB = 0.0
+                        var dy = 0
+                        while dy < 8 {
+                            let row = (by &+ dy) &* dim &+ bx
+                            var dx = 0
+                            while dx < 8 {
+                                meanA += la[row &+ dx]
+                                meanB += lb[row &+ dx]
+                                dx &+= 1
+                            }
+                            dy &+= 1
+                        }
+                        meanA /= 64.0
+                        meanB /= 64.0
+                        var varA = 0.0, varB = 0.0, cov = 0.0
+                        dy = 0
+                        while dy < 8 {
+                            let row = (by &+ dy) &* dim &+ bx
+                            var dx = 0
+                            while dx < 8 {
+                                let da = la[row &+ dx] - meanA
+                                let db = lb[row &+ dx] - meanB
+                                varA += da * da
+                                varB += db * db
+                                cov += da * db
+                                dx &+= 1
+                            }
+                            dy &+= 1
+                        }
+                        varA /= 64.0
+                        varB /= 64.0
+                        cov /= 64.0
+                        let num = (2.0 * meanA * meanB + c1) * (2.0 * cov + c2)
+                        let den = (meanA * meanA + meanB * meanB + c1) * (varA + varB + c2)
+                        let s = den > 1e-12 ? (num / den) : 1.0
+                        ssimSum += max(0.0, min(1.0, s))
+                        blockCount &+= 1
+                        bx &+= 8
                     }
+                    by &+= 8
                 }
-                meanA /= 64.0
-                meanB /= 64.0
-                var varA = 0.0, varB = 0.0, cov = 0.0
-                for dy in 0..<8 {
-                    let row = (by + dy) * dim + bx
-                    for dx in 0..<8 {
-                        let da = lumaA[row + dx] - meanA
-                        let db = lumaB[row + dx] - meanB
-                        varA += da * da
-                        varB += db * db
-                        cov += da * db
-                    }
-                }
-                varA /= 64.0
-                varB /= 64.0
-                cov /= 64.0
-                let num = (2.0 * meanA * meanB + c1) * (2.0 * cov + c2)
-                let den = (meanA * meanA + meanB * meanB + c1) * (varA + varB + c2)
-                let s = den > 1e-12 ? (num / den) : 1.0
-                ssimSum += max(0.0, min(1.0, s))
-                blockCount += 1
             }
         }
         let ssim = blockCount > 0 ? ssimSum / Double(blockCount) : 1.0
@@ -2202,34 +2379,65 @@ enum VisionPerception {
         func edgeMask(_ luma: [Double]) -> [UInt8] {
             var mag = [Double](repeating: 0, count: count)
             var sum = 0.0
-            for y in 1..<(dim - 1) {
-                for x in 1..<(dim - 1) {
-                    let tl = luma[(y - 1) * dim + (x - 1)], tc = luma[(y - 1) * dim + x], tr = luma[(y - 1) * dim + (x + 1)]
-                    let ml = luma[y * dim + (x - 1)], mr = luma[y * dim + (x + 1)]
-                    let bl = luma[(y + 1) * dim + (x - 1)], bc = luma[(y + 1) * dim + x], br = luma[(y + 1) * dim + (x + 1)]
-                    let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br
-                    let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br
-                    let m = hypot(gx, gy) * 0.25
-                    mag[y * dim + x] = m
-                    sum += m
+            luma.withUnsafeBufferPointer { lBuf in
+                mag.withUnsafeMutableBufferPointer { mBuf in
+                    let lp = lBuf.baseAddress!, mp = mBuf.baseAddress!
+                    var y = 1
+                    while y < dim &- 1 {
+                        let upRow = (y &- 1) &* dim
+                        let midRow = y &* dim
+                        let dnRow = (y &+ 1) &* dim
+                        var x = 1
+                        while x < dim &- 1 {
+                            let tl = lp[upRow &+ x &- 1], tc = lp[upRow &+ x], tr = lp[upRow &+ x &+ 1]
+                            let ml = lp[midRow &+ x &- 1], mr = lp[midRow &+ x &+ 1]
+                            let bl = lp[dnRow &+ x &- 1], bc = lp[dnRow &+ x], br = lp[dnRow &+ x &+ 1]
+                            let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br
+                            let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br
+                            let m = hypot(gx, gy) * 0.25
+                            mp[midRow &+ x] = m
+                            sum += m
+                            x &+= 1
+                        }
+                        y &+= 1
+                    }
                 }
             }
             let mean = sum / Double((dim - 2) * (dim - 2))
             let thresh = max(18.0, mean * 1.35)
             var mask = [UInt8](repeating: 0, count: count)
-            for i in 0..<count where mag[i] >= thresh { mask[i] = 1 }
+            mag.withUnsafeBufferPointer { mBuf in
+                mask.withUnsafeMutableBufferPointer { mkBuf in
+                    let mp = mBuf.baseAddress!, mk = mkBuf.baseAddress!
+                    var i = 0
+                    while i < count {
+                        if mp[i] >= thresh { mk[i] = 1 }
+                        i &+= 1
+                    }
+                }
+            }
             return mask
         }
         func dilate1(_ mask: [UInt8]) -> [UInt8] {
             var out = [UInt8](repeating: 0, count: count)
-            for y in 1..<(dim - 1) {
-                for x in 1..<(dim - 1) {
-                    if mask[y * dim + x] == 1 {
-                        for dy in -1...1 {
-                            for dx in -1...1 {
-                                out[(y + dy) * dim + (x + dx)] = 1
+            mask.withUnsafeBufferPointer { mBuf in
+                out.withUnsafeMutableBufferPointer { oBuf in
+                    let mp = mBuf.baseAddress!, op = oBuf.baseAddress!
+                    var y = 1
+                    while y < dim &- 1 {
+                        let upRow = (y &- 1) &* dim
+                        let midRow = y &* dim
+                        let dnRow = (y &+ 1) &* dim
+                        var x = 1
+                        while x < dim &- 1 {
+                            if mp[midRow &+ x] == 1 {
+                                op[upRow &+ x &- 1] = 1; op[upRow &+ x] = 1; op[upRow &+ x &+ 1] = 1
+                                op[midRow &+ x &- 1] = 1; op[midRow &+ x] = 1; op[midRow &+ x &+ 1] = 1
+                                op[dnRow &+ x &- 1] = 1; op[dnRow &+ x] = 1; op[dnRow &+ x &+ 1] = 1
                             }
+                            x &+= 1
                         }
+                        y &+= 1
                     }
                 }
             }
@@ -2240,14 +2448,26 @@ enum VisionPerception {
         let dilA = dilate1(edgesA)
         let dilB = dilate1(edgesB)
         var countA = 0, countB = 0, hitA = 0, hitB = 0
-        for i in 0..<count {
-            if edgesA[i] == 1 {
-                countA += 1
-                if dilB[i] == 1 { hitA += 1 }
-            }
-            if edgesB[i] == 1 {
-                countB += 1
-                if dilA[i] == 1 { hitB += 1 }
+        edgesA.withUnsafeBufferPointer { eaBuf in
+            edgesB.withUnsafeBufferPointer { ebBuf in
+                dilA.withUnsafeBufferPointer { daBuf in
+                    dilB.withUnsafeBufferPointer { dbBuf in
+                        let ea = eaBuf.baseAddress!, eb = ebBuf.baseAddress!
+                        let da = daBuf.baseAddress!, db = dbBuf.baseAddress!
+                        var i = 0
+                        while i < count {
+                            if ea[i] == 1 {
+                                countA &+= 1
+                                if db[i] == 1 { hitA &+= 1 }
+                            }
+                            if eb[i] == 1 {
+                                countB &+= 1
+                                if da[i] == 1 { hitB &+= 1 }
+                            }
+                            i &+= 1
+                        }
+                    }
+                }
             }
         }
         let edgeF1: Double
@@ -2270,30 +2490,47 @@ enum VisionPerception {
         var regionErrors: [VisualComparison.RegionError] = []
         var totalDE = 0.0
         var totalSamples = 0
-        for gy in 0..<3 {
-            let y0 = gy * dim / 3
-            let y1 = (gy + 1) * dim / 3
-            for gx in 0..<3 {
-                let x0 = gx * dim / 3
-                let x1 = (gx + 1) * dim / 3
-                var cellDE = 0.0
-                var cellN = 0
-                for y in stride(from: y0, to: y1, by: 2) {
-                    for x in stride(from: x0, to: x1, by: 2) {
-                        let o = (y * dim + x) * 4
-                        let dE = ColourSample.deltaE2000(
-                            (r: Int(a[o]), g: Int(a[o + 1]), b: Int(a[o + 2])),
-                            (r: Int(b[o]), g: Int(b[o + 1]), b: Int(b[o + 2]))
-                        )
-                        cellDE += dE
-                        cellN += 1
+        a.withUnsafeBufferPointer { aBuf in
+            b.withUnsafeBufferPointer { bBuf in
+                let ap = aBuf.baseAddress!, bp = bBuf.baseAddress!
+                var gy = 0
+                while gy < 3 {
+                    let y0 = gy &* dim / 3
+                    let y1 = (gy &+ 1) &* dim / 3
+                    var gx = 0
+                    while gx < 3 {
+                        let x0 = gx &* dim / 3
+                        let x1 = (gx &+ 1) &* dim / 3
+                        var cellDE = 0.0
+                        var cellN = 0
+                        var y = y0
+                        while y < y1 {
+                            let row = y &* dim
+                            var x = x0
+                            while x < x1 {
+                                let o = (row &+ x) &* 4
+                                let ar = ap[o], ag = ap[o &+ 1], ab = ap[o &+ 2]
+                                let br = bp[o], bg = bp[o &+ 1], bb = bp[o &+ 2]
+                                if ar != br || ag != bg || ab != bb {
+                                    cellDE += ColourSample.deltaE2000(
+                                        (r: Int(ar), g: Int(ag), b: Int(ab)),
+                                        (r: Int(br), g: Int(bg), b: Int(bb))
+                                    )
+                                }
+                                cellN &+= 1
+                                x &+= 2
+                            }
+                            y &+= 2
+                        }
+                        let meanCell = cellN > 0 ? cellDE / Double(cellN) : 0.0
+                        totalDE += cellDE
+                        totalSamples &+= cellN
+                        if meanCell >= 3.0 {
+                            regionErrors.append(VisualComparison.RegionError(name: regionNames[gy &* 3 &+ gx], deltaE: meanCell))
+                        }
+                        gx &+= 1
                     }
-                }
-                let meanCell = cellN > 0 ? cellDE / Double(cellN) : 0.0
-                totalDE += cellDE
-                totalSamples += cellN
-                if meanCell >= 3.0 {
-                    regionErrors.append(VisualComparison.RegionError(name: regionNames[gy * 3 + gx], deltaE: meanCell))
+                    gy &+= 1
                 }
             }
         }
@@ -2394,6 +2631,21 @@ enum VisionPerception {
         return compactAX.reduce(0) { count, ax in count + (winRect.contains(ax.center) ? 1 : 0) }
     }
 
+    private static func hasMinimumViewportContrast(_ rgba: [UInt8], threshold: Int) -> Bool {
+        guard rgba.count >= 4 else { return false }
+        var minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0
+        var i = 0
+        while i + 2 < rgba.count {
+            let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
+            if r < minR { minR = r }; if r > maxR { maxR = r }
+            if g < minG { minG = g }; if g > maxG { maxG = g }
+            if b < minB { minB = b }; if b > maxB { maxB = b }
+            if (maxR - minR) + (maxG - minG) + (maxB - minB) >= threshold { return true }
+            i += 16 // sample every 4th pixel across 256×256 grid
+        }
+        return false
+    }
+
     private static func detectSheetViaDocumentSegmentation(
         cg: CGImage, vpRGBA: [UInt8], gridN: Int,
         passiveViewport: ScreenRect, compactAX: [ScreenRect]
@@ -2450,47 +2702,79 @@ enum VisionPerception {
         return true
     }
 
-    /// Fast `< 1 ms` `256×256` luma/chroma border-projection step detector handling dark artboards, Preview pages,
-    /// Keynote slides, and 2-color transparency checkerboards cleanly.
+    /// Fast `< 1 ms` `128×128` luma/chroma border-projection step detector handling dark artboards, Preview pages,
+    /// Keynote slides, 2-color transparency checkerboards, and small crisp paper rectangles down to `0.6%` of window
+    /// area when surrounded by uniform neutral pasteboard.
     private static func detectSheetViaBorderProjection(
         vpRGBA: [UInt8], gridN n: Int,
+        windowFrame: ScreenRect,
         passiveViewport: ScreenRect, compactAX: [ScreenRect]
-    ) -> (rect: ScreenRect, score: Double)? {
+    ) -> (rect: ScreenRect, score: Double, crispUniformHalo: Bool)? {
         guard vpRGBA.count >= n * n * 4, n >= 32 else { return nil }
 
-        // Precompute 4×4 block texture variance once (catches 2-color transparency checkerboards even when one check ~= pasteboard).
-        let bn = n / 4
+        // Precompute block texture variance once (2×2 blocks on 128×128, 4×4 on 256×256; catches 2-color checkerboards).
+        let blockSize = n >= 256 ? 4 : 2
+        let blockShift = blockSize == 4 ? 2 : 1
+        let bn = n / blockSize
         var blockContrast = [Int](repeating: 0, count: bn * bn)
         var pbBlockContrasts: [Int] = []
-        for by in 0..<bn {
-            for bx in 0..<bn {
-                var minL = 255, maxL = 0
-                for dy in 0..<4 {
-                    let row = (by * 4 + dy) * n
-                    for dx in 0..<4 {
-                        let i = (row + bx * 4 + dx) * 4
-                        let l = (Int(vpRGBA[i]) * 77 + Int(vpRGBA[i + 1]) * 150 + Int(vpRGBA[i + 2]) * 29) >> 8
-                        if l < minL { minL = l }
-                        if l > maxL { maxL = l }
+        pbBlockContrasts.reserveCapacity(bn * 4)
+        vpRGBA.withUnsafeBufferPointer { pxBuf in
+            blockContrast.withUnsafeMutableBufferPointer { bcBuf in
+                let px = pxBuf.baseAddress!
+                let bc = bcBuf.baseAddress!
+                var by = 0
+                while by < bn {
+                    let yBase = by &* blockSize
+                    let bcRow = by &* bn
+                    var bx = 0
+                    while bx < bn {
+                        let xBase = bx &* blockSize
+                        var minL = 255, maxL = 0
+                        var dy = 0
+                        while dy < blockSize {
+                            let row = (yBase &+ dy) &* n &+ xBase
+                            var dx = 0
+                            while dx < blockSize {
+                                let i = (row &+ dx) &* 4
+                                let l = (Int(px[i]) &* 77 &+ Int(px[i &+ 1]) &* 150 &+ Int(px[i &+ 2]) &* 29) >> 8
+                                if l < minL { minL = l }
+                                if l > maxL { maxL = l }
+                                dx &+= 1
+                            }
+                            dy &+= 1
+                        }
+                        let c = maxL &- minL
+                        bc[bcRow &+ bx] = c
+                        if bx == 0 || bx == bn &- 1 || by == 0 || by == bn &- 1 {
+                            pbBlockContrasts.append(c)
+                        }
+                        bx &+= 1
                     }
-                }
-                let c = maxL - minL
-                blockContrast[by * bn + bx] = c
-                if bx == 0 || bx == bn - 1 || by == 0 || by == bn - 1 {
-                    pbBlockContrasts.append(c)
+                    by &+= 1
                 }
             }
         }
         pbBlockContrasts.sort()
         let ringTexture = pbBlockContrasts.isEmpty ? 0 : pbBlockContrasts[pbBlockContrasts.count / 2]
 
-        func samplePasteboard(where pred: (Int, Int) -> Bool) -> (r: Int, g: Int, b: Int, thresh: Int)? {
+        func samplePasteboard(bands: [(x0: Int, x1: Int, y0: Int, y1: Int)]) -> (r: Int, g: Int, b: Int, thresh: Int)? {
             var br: [UInt8] = [], bg: [UInt8] = [], bb: [UInt8] = []
-            br.reserveCapacity(n * 12); bg.reserveCapacity(n * 12); bb.reserveCapacity(n * 12)
-            for y in 0..<n {
-                for x in 0..<n where pred(x, y) {
-                    let i = (y * n + x) * 4
-                    br.append(vpRGBA[i]); bg.append(vpRGBA[i + 1]); bb.append(vpRGBA[i + 2])
+            br.reserveCapacity(n * 8); bg.reserveCapacity(n * 8); bb.reserveCapacity(n * 8)
+            vpRGBA.withUnsafeBufferPointer { pxBuf in
+                let px = pxBuf.baseAddress!
+                for b in bands where b.x0 <= b.x1 && b.y0 <= b.y1 {
+                    var y = b.y0
+                    while y <= b.y1 {
+                        let row = y &* n
+                        var x = b.x0
+                        while x <= b.x1 {
+                            let i = (row &+ x) &* 4
+                            br.append(px[i]); bg.append(px[i &+ 1]); bb.append(px[i &+ 2])
+                            x &+= 1
+                        }
+                        y &+= 1
+                    }
                 }
             }
             guard !br.isEmpty else { return nil }
@@ -2501,10 +2785,20 @@ enum VisionPerception {
 
             var pbDists: [Int] = []
             pbDists.reserveCapacity(br.count)
-            for y in 0..<n {
-                for x in 0..<n where pred(x, y) {
-                    let i = (y * n + x) * 4
-                    pbDists.append(abs(Int(vpRGBA[i]) - pbR) + abs(Int(vpRGBA[i + 1]) - pbG) + abs(Int(vpRGBA[i + 2]) - pbB))
+            vpRGBA.withUnsafeBufferPointer { pxBuf in
+                let px = pxBuf.baseAddress!
+                for b in bands where b.x0 <= b.x1 && b.y0 <= b.y1 {
+                    var y = b.y0
+                    while y <= b.y1 {
+                        let row = y &* n
+                        var x = b.x0
+                        while x <= b.x1 {
+                            let i = (row &+ x) &* 4
+                            pbDists.append(abs(Int(px[i]) &- pbR) &+ abs(Int(px[i &+ 1]) &- pbG) &+ abs(Int(px[i &+ 2]) &- pbB))
+                            x &+= 1
+                        }
+                        y &+= 1
+                    }
                 }
             }
             pbDists.sort()
@@ -2515,82 +2809,119 @@ enum VisionPerception {
 
         func projectSheet(pbR: Int, pbG: Int, pbB: Int, distThresh: Int, pbTexture: Int,
                           maxRowFrac: Double, maxColFrac: Double) -> (rect: ScreenRect, score: Double)? {
-            var isSheet = [Bool](repeating: false, count: n * n)
-            for y in 0..<n {
-                let by = min(bn - 1, y >> 2)
-                let row = y * n
-                for x in 0..<n {
-                    let i = (row + x) * 4
-                    let d = abs(Int(vpRGBA[i]) - pbR) + abs(Int(vpRGBA[i + 1]) - pbG) + abs(Int(vpRGBA[i + 2]) - pbB)
-                    let tex = blockContrast[by * bn + min(bn - 1, x >> 2)]
-                    if d > distThresh || (tex >= 20 && pbTexture <= 8) {
-                        isSheet[row + x] = true
-                    }
-                }
-            }
-
-            // 3. Project foreground support along rows & cols to locate the contiguous inner sheet span
-            // (filtering full-width/full-height chrome bars when `maxRowFrac`/`maxColFrac < 1.0`).
+            var isSheet = [UInt8](repeating: 0, count: n * n)
             var rowFrac = [Double](repeating: 0, count: n)
             let fullSpan = Double(max(1, n))
-            for y in 0..<n {
-                var count = 0
-                let row = y * n
-                for x in 0..<n where isSheet[row + x] { count += 1 }
-                let frac = Double(count) / fullSpan
-                rowFrac[y] = frac <= maxRowFrac ? frac : 0.0
+            let allowTex = pbTexture <= 8
+            let bnMax = bn &- 1
+            vpRGBA.withUnsafeBufferPointer { pxBuf in
+                blockContrast.withUnsafeBufferPointer { bcBuf in
+                    isSheet.withUnsafeMutableBufferPointer { shBuf in
+                        let px = pxBuf.baseAddress!, bc = bcBuf.baseAddress!, sh = shBuf.baseAddress!
+                        var y = 0
+                        while y < n {
+                            let by = y >> blockShift
+                            let byRow = (by < bnMax ? by : bnMax) &* bn
+                            let row = y &* n
+                            var count = 0
+                            var x = 0
+                            while x < n {
+                                let i = (row &+ x) &* 4
+                                let d = abs(Int(px[i]) &- pbR) &+ abs(Int(px[i &+ 1]) &- pbG) &+ abs(Int(px[i &+ 2]) &- pbB)
+                                let bx = x >> blockShift
+                                if d > distThresh || (allowTex && bc[byRow &+ (bx < bnMax ? bx : bnMax)] >= 20) {
+                                    sh[row &+ x] = 1
+                                    count &+= 1
+                                }
+                                x &+= 1
+                            }
+                            let frac = Double(count) / fullSpan
+                            rowFrac[y] = frac <= maxRowFrac ? frac : 0.0
+                            y &+= 1
+                        }
+                    }
+                }
             }
             guard let (rawY0, rawY1) = longestRun(rowFrac, threshold: 0.16, range: 0..<n) else { return nil }
 
             var colFrac = [Double](repeating: 0, count: n)
             let ySpan = Double(max(1, rawY1 - rawY0 + 1))
-            for x in 0..<n {
-                var count = 0
-                for y in rawY0...rawY1 where isSheet[y * n + x] { count += 1 }
-                let frac = Double(count) / ySpan
-                colFrac[x] = frac <= maxColFrac ? frac : 0.0
+            isSheet.withUnsafeBufferPointer { shBuf in
+                let sh = shBuf.baseAddress!
+                var x = 0
+                while x < n {
+                    var count = 0
+                    var y = rawY0
+                    while y <= rawY1 {
+                        if sh[y &* n &+ x] == 1 { count &+= 1 }
+                        y &+= 1
+                    }
+                    let frac = Double(count) / ySpan
+                    colFrac[x] = frac <= maxColFrac ? frac : 0.0
+                    x &+= 1
+                }
             }
             guard let (rawX0, rawX1) = longestRun(colFrac, threshold: 0.16, range: 0..<n) else { return nil }
 
-            // 4. Snap each non-flush edge within ±4 px to the maximum 1D border gradient projection.
+            let snapRadius = max(2, n / 64)
+            let edgeMargin = max(2, n / 85)
+            // 4. Snap each non-flush edge within ±snapRadius to the maximum 1D border gradient projection.
             func snapX(_ xInit: Int) -> Int {
                 var bestX = xInit, bestVal = -1
-                let lo = max(2, xInit - 4), hi = min(n - 3, xInit + 4)
-                for x in lo...hi {
-                    var sum = 0
-                    for y in rawY0...rawY1 {
-                        let iL = (y * n + (x - 1)) * 4
-                        let iR = (y * n + (x + 1)) * 4
-                        sum += abs(Int(vpRGBA[iR]) - Int(vpRGBA[iL]))
-                            + abs(Int(vpRGBA[iR + 1]) - Int(vpRGBA[iL + 1]))
-                            + abs(Int(vpRGBA[iR + 2]) - Int(vpRGBA[iL + 2]))
+                let lo = max(1, xInit - snapRadius), hi = min(n - 2, xInit + snapRadius)
+                vpRGBA.withUnsafeBufferPointer { pxBuf in
+                    let px = pxBuf.baseAddress!
+                    var x = lo
+                    while x <= hi {
+                        var sum = 0
+                        var y = rawY0
+                        while y <= rawY1 {
+                            let row = y &* n
+                            let iL = (row &+ x &- 1) &* 4
+                            let iR = (row &+ x &+ 1) &* 4
+                            sum &+= abs(Int(px[iR]) &- Int(px[iL]))
+                                &+ abs(Int(px[iR &+ 1]) &- Int(px[iL &+ 1]))
+                                &+ abs(Int(px[iR &+ 2]) &- Int(px[iL &+ 2]))
+                            y &+= 1
+                        }
+                        if sum > bestVal { bestVal = sum; bestX = x }
+                        x &+= 1
                     }
-                    if sum > bestVal { bestVal = sum; bestX = x }
                 }
                 return bestX
             }
             func snapY(_ yInit: Int) -> Int {
                 var bestY = yInit, bestVal = -1
-                let lo = max(2, yInit - 4), hi = min(n - 3, yInit + 4)
-                for y in lo...hi {
-                    var sum = 0
-                    for x in rawX0...rawX1 {
-                        let iU = ((y - 1) * n + x) * 4
-                        let iD = ((y + 1) * n + x) * 4
-                        sum += abs(Int(vpRGBA[iD]) - Int(vpRGBA[iU]))
-                            + abs(Int(vpRGBA[iD + 1]) - Int(vpRGBA[iU + 1]))
-                            + abs(Int(vpRGBA[iD + 2]) - Int(vpRGBA[iU + 2]))
+                let lo = max(1, yInit - snapRadius), hi = min(n - 2, yInit + snapRadius)
+                vpRGBA.withUnsafeBufferPointer { pxBuf in
+                    let px = pxBuf.baseAddress!
+                    var y = lo
+                    while y <= hi {
+                        var sum = 0
+                        let uRow = (y &- 1) &* n
+                        let dRow = (y &+ 1) &* n
+                        var x = rawX0
+                        while x <= rawX1 {
+                            let iU = (uRow &+ x) &* 4
+                            let iD = (dRow &+ x) &* 4
+                            sum &+= abs(Int(px[iD]) &- Int(px[iU]))
+                                &+ abs(Int(px[iD &+ 1]) &- Int(px[iU &+ 1]))
+                                &+ abs(Int(px[iD &+ 2]) &- Int(px[iU &+ 2]))
+                            x &+= 1
+                        }
+                        if sum > bestVal { bestVal = sum; bestY = y }
+                        y &+= 1
                     }
-                    if sum > bestVal { bestVal = sum; bestY = y }
                 }
                 return bestY
             }
 
-            let x0 = rawX0 >= 3 ? snapX(rawX0) : 0
-            let x1 = rawX1 <= n - 4 ? snapX(rawX1) : (n - 1)
-            let y0 = rawY0 >= 3 ? snapY(rawY0) : 0
-            let y1 = rawY1 <= n - 4 ? snapY(rawY1) : (n - 1)
-            guard x1 > x0 + 24 && y1 > y0 + 24 else { return nil }
+            let x0 = rawX0 >= edgeMargin ? snapX(rawX0) : 0
+            let x1 = rawX1 <= n - 1 - edgeMargin ? snapX(rawX1) : (n - 1)
+            let y0 = rawY0 >= edgeMargin ? snapY(rawY0) : 0
+            let y1 = rawY1 <= n - 1 - edgeMargin ? snapY(rawY1) : (n - 1)
+            let minGridSpan = max(10, n / 10)
+            guard x1 > x0 + minGridSpan && y1 > y0 + minGridSpan else { return nil }
 
             let local = ScreenRect(
                 x: Double(x0) / Double(n),
@@ -2608,11 +2939,21 @@ enum VisionPerception {
             guard acceptsSheetBorder(step, rect: local, minConsistency3: 0.68) else { return nil }
 
             // Confirm interior occupancy is reasonably sheet-like (either filled or crisp 4-edge frame).
-            var insideCount = 0
             let totalInside = max(1, (x1 - x0 + 1) * (y1 - y0 + 1))
-            for y in y0...y1 {
-                let row = y * n
-                for x in x0...x1 where isSheet[row + x] { insideCount += 1 }
+            let insideCount: Int = isSheet.withUnsafeBufferPointer { shBuf in
+                let sh = shBuf.baseAddress!
+                var cnt = 0
+                var y = y0
+                while y <= y1 {
+                    let row = y &* n
+                    var x = x0
+                    while x <= x1 {
+                        if sh[row &+ x] == 1 { cnt &+= 1 }
+                        x &+= 1
+                    }
+                    y &+= 1
+                }
+                return cnt
             }
             let fillRatio = Double(insideCount) / Double(totalInside)
             guard fillRatio >= 0.65 || (step.strongEdges == 4 && step.consistency >= 0.80) else { return nil }
@@ -2628,27 +2969,416 @@ enum VisionPerception {
             if best == nil || cand.score > best!.score { best = cand }
         }
 
+        // Helper: measures how uniformly the surrounding pasteboard halo matches `(pbR, pbG, pbB)` across non-flush sides.
+        let haloInnerGap = max(2, n / 85)
+        let haloOuterBand = max(6, n / 21)
+        let haloMargin = max(3, n / 64)
+        func haloUniformity(
+            minX: Int, maxX: Int, minY: Int, maxY: Int,
+            pbR: Int, pbG: Int, pbB: Int, requireAllFourSides: Bool
+        ) -> (overall: Double, minSide: Double, sidesMeasured: Int) {
+            let innerGap = haloInnerGap
+            let outerBand = haloOuterBand
+            let bands: [(x0: Int, x1: Int, y0: Int, y1: Int, marginOK: Bool)] = [
+                (max(0, minX - innerGap), min(n - 1, maxX + innerGap), max(0, minY - outerBand), minY - innerGap - 1, minY >= haloMargin),
+                (max(0, minX - innerGap), min(n - 1, maxX + innerGap), maxY + innerGap + 1, min(n - 1, maxY + outerBand), maxY <= n - 1 - haloMargin),
+                (max(0, minX - outerBand), minX - innerGap - 1, max(0, minY - innerGap), min(n - 1, maxY + innerGap), minX >= haloMargin),
+                (maxX + innerGap + 1, min(n - 1, maxX + outerBand), max(0, minY - innerGap), min(n - 1, maxY + innerGap), maxX <= n - 1 - haloMargin),
+            ]
+            var allTotal = 0, allMatch = 0
+            var minSideFrac = 1.0
+            var measured = 0
+            let bnMax = bn &- 1
+            let earlyAbort: Bool = vpRGBA.withUnsafeBufferPointer { pxBuf in
+                blockContrast.withUnsafeBufferPointer { bcBuf in
+                    let px = pxBuf.baseAddress!, bc = bcBuf.baseAddress!
+                    for band in bands {
+                        guard band.marginOK, band.x0 <= band.x1, band.y0 <= band.y1 else {
+                            if requireAllFourSides { return true }
+                            continue
+                        }
+                        var sideTotal = 0, sideMatch = 0
+                        var y = band.y0
+                        while y <= band.y1 {
+                            let row = y &* n
+                            let by = y >> blockShift
+                            let byRow = (by < bnMax ? by : bnMax) &* bn
+                            var x = band.x0
+                            while x <= band.x1 {
+                                let i = (row &+ x) &* 4
+                                let d = abs(Int(px[i]) &- pbR) &+ abs(Int(px[i &+ 1]) &- pbG) &+ abs(Int(px[i &+ 2]) &- pbB)
+                                sideTotal &+= 1
+                                let bx = x >> blockShift
+                                if d <= 20 && bc[byRow &+ (bx < bnMax ? bx : bnMax)] <= 12 { sideMatch &+= 1 }
+                                x &+= 1
+                            }
+                            y &+= 1
+                        }
+                        guard sideTotal > 0 else {
+                            if requireAllFourSides { return true }
+                            continue
+                        }
+                        let frac = Double(sideMatch) / Double(sideTotal)
+                        if frac < minSideFrac { minSideFrac = frac }
+                        allTotal &+= sideTotal
+                        allMatch &+= sideMatch
+                        measured &+= 1
+                    }
+                    return false
+                }
+            }
+            if earlyAbort { return (0, 0, 0) }
+            guard measured > 0, allTotal > 0 else { return (0, 0, 0) }
+            if requireAllFourSides && measured < 4 { return (0, 0, measured) }
+            return (Double(allMatch) / Double(allTotal), minSideFrac, measured)
+        }
+
+        func hasUniformHalo(_ cand: (rect: ScreenRect, score: Double)?, requireAllFourSides: Bool = false) -> Bool {
+            guard let existing = cand else { return false }
+            let bx0 = max(0, min(n - 1, Int((existing.rect.minX * Double(n)).rounded())))
+            let by0 = max(0, min(n - 1, Int((existing.rect.minY * Double(n)).rounded())))
+            let bx1 = max(bx0 + 1, min(n - 1, Int((existing.rect.maxX * Double(n)).rounded()) - 1))
+            let by1 = max(by0 + 1, min(n - 1, Int((existing.rect.maxY * Double(n)).rounded()) - 1))
+            let haloBands: [(x0: Int, x1: Int, y0: Int, y1: Int)] = [
+                (bx0, bx1, max(0, by0 - haloOuterBand), by0 - haloInnerGap - 1),
+                (bx0, bx1, by1 + haloInnerGap + 1, min(n - 1, by1 + haloOuterBand)),
+                (max(0, bx0 - haloOuterBand), bx0 - haloInnerGap - 1, by0, by1),
+                (bx1 + haloInnerGap + 1, min(n - 1, bx1 + haloOuterBand), by0, by1),
+            ]
+            guard let pb = samplePasteboard(bands: haloBands) else { return false }
+            let h = haloUniformity(
+                minX: bx0, maxX: bx1, minY: by0, maxY: by1,
+                pbR: pb.r, pbG: pb.g, pbB: pb.b,
+                requireAllFourSides: requireAllFourSides
+            )
+            return h.sidesMeasured >= (requireAllFourSides ? 4 : 2) && h.overall >= 0.85 && h.minSide >= 0.78
+        }
+
         // Pass 1: standard 4-side outer ring median.
-        if let pb = samplePasteboard(where: { x, y in x < 3 || x >= n - 3 || y < 3 || y >= n - 3 }) {
+        let ringW = max(2, n / 85)
+        let outerRingBands: [(x0: Int, x1: Int, y0: Int, y1: Int)] = [
+            (0, n - 1, 0, ringW - 1),
+            (0, n - 1, n - ringW, n - 1),
+            (0, ringW - 1, ringW, n - 1 - ringW),
+            (n - ringW, n - 1, ringW, n - 1 - ringW),
+        ]
+        let outerPB = samplePasteboard(bands: outerRingBands)
+        if let pb = outerPB {
             consider(projectSheet(pbR: pb.r, pbG: pb.g, pbB: pb.b, distThresh: pb.thresh, pbTexture: ringTexture,
                                   maxRowFrac: 1.0, maxColFrac: 1.0))
         }
+        // Fast-exit when Pass 1 already bound a crisp 4-sided sheet surrounded cleanly by uniform pasteboard
+        // (2-sided flush strips still run Pass 2A/2B to detect sheets framed by full-width tab/status bars).
+        if let hit = best, hasUniformHalo(hit, requireAllFourSides: true) {
+            return (hit.rect, hit.score, true)
+        }
 
         // Pass 2A: portrait sheet flanked by left+right pasteboard with full-width top/bottom chrome bars (tab/status bars).
+        let sideW = max(2, n / 64)
         let yMargin = n / 6
-        if let pb = samplePasteboard(where: { x, y in (x < 4 || x >= n - 4) && y >= yMargin && y < (n - yMargin) }) {
+        if let pb = samplePasteboard(bands: [
+            (0, sideW - 1, yMargin, n - yMargin - 1),
+            (n - sideW, n - 1, yMargin, n - yMargin - 1),
+        ]) {
             consider(projectSheet(pbR: pb.r, pbG: pb.g, pbB: pb.b, distThresh: pb.thresh, pbTexture: ringTexture,
                                   maxRowFrac: 0.94, maxColFrac: 1.0))
         }
 
         // Pass 2B: landscape sheet flanked by top+bottom pasteboard with full-height left/right chrome bars.
         let xMargin = n / 6
-        if let pb = samplePasteboard(where: { x, y in (y < 4 || y >= n - 4) && x >= xMargin && x < (n - xMargin) }) {
+        if let pb = samplePasteboard(bands: [
+            (xMargin, n - xMargin - 1, 0, sideW - 1),
+            (xMargin, n - xMargin - 1, n - sideW, n - 1),
+        ]) {
             consider(projectSheet(pbR: pb.r, pbG: pb.g, pbB: pb.b, distThresh: pb.thresh, pbTexture: ringTexture,
                                   maxRowFrac: 1.0, maxColFrac: 0.94))
         }
 
-        return best
+        let bestHasUniformHalo = hasUniformHalo(best)
+
+        // Pass 3: Crisp small paper rectangles down to 0.6% of window area surrounded by uniform neutral pasteboard
+        // (e.g. 256×256 or 128×128 pt animation canvases centered inside a 1728×1020 workspace).
+        if best == nil || !bestHasUniformHalo {
+            let enclosingRect = best?.rect
+            let totalCells = n * n
+            let smallMargin = max(2, n / 64)
+            let smallMinSpan = max(6, n / 25)
+            var isSheet = [UInt8](repeating: 0, count: totalCells)
+            var visited = [UInt8](repeating: 0, count: totalCells)
+            var stackBuf = [Int](repeating: 0, count: totalCells)
+
+            func findSmallSheet(for pb: (r: Int, g: Int, b: Int)) -> (rect: ScreenRect, score: Double)? {
+                // Skip pure-white background so small dark drawings on a borderless white canvas never bind as sheets.
+                guard !(pb.r >= 248 && pb.g >= 248 && pb.b >= 248) else { return nil }
+                var sheetPx = 0
+                let bnMax = bn &- 1
+                vpRGBA.withUnsafeBufferPointer { pxBuf in
+                    blockContrast.withUnsafeBufferPointer { bcBuf in
+                        isSheet.withUnsafeMutableBufferPointer { shBuf in
+                            let px = pxBuf.baseAddress!, bc = bcBuf.baseAddress!, sh = shBuf.baseAddress!
+                            var y = 0
+                            while y < n {
+                                let by = y >> blockShift
+                                let byRow = (by < bnMax ? by : bnMax) &* bn
+                                let row = y &* n
+                                var x = 0
+                                while x < n {
+                                    let idx = row &+ x
+                                    let i = idx &* 4
+                                    let d = abs(Int(px[i]) &- pb.r) &+ abs(Int(px[i &+ 1]) &- pb.g) &+ abs(Int(px[i &+ 2]) &- pb.b)
+                                    let bx = x >> blockShift
+                                    if d > 24 || bc[byRow &+ (bx < bnMax ? bx : bnMax)] >= 20 {
+                                        sh[idx] = 1
+                                        sheetPx &+= 1
+                                    } else {
+                                        sh[idx] = 0
+                                    }
+                                    x &+= 1
+                                }
+                                y &+= 1
+                            }
+                        }
+                    }
+                }
+                guard sheetPx > 0, Double(sheetPx) / Double(totalCells) <= 0.85 else { return nil }
+
+                var candidateBoxes: [(minX: Int, maxX: Int, minY: Int, maxY: Int)] = []
+                visited.withUnsafeMutableBufferPointer { visBuf in
+                    visBuf.initialize(repeating: 0)
+                    isSheet.withUnsafeBufferPointer { shBuf in
+                        stackBuf.withUnsafeMutableBufferPointer { stkBuf in
+                            vpRGBA.withUnsafeBufferPointer { pxBuf in
+                                let vis = visBuf.baseAddress!, sh = shBuf.baseAddress!
+                                let stk = stkBuf.baseAddress!, px = pxBuf.baseAddress!
+                                let nMinusMargin = n &- smallMargin
+                                var start = 0
+                                while start < totalCells {
+                                    if sh[start] == 1 && vis[start] == 0 {
+                                        vis[start] = 1
+                                        var sp = 0
+                                        stk[sp] = start; sp &+= 1
+                                        let sy0 = start / n
+                                        let sx0 = start &- sy0 &* n
+                                        var minX = sx0, maxX = sx0, minY = sy0, maxY = sy0
+                                        var touchesEdge = false
+                                        while sp > 0 {
+                                            sp &-= 1
+                                            let p = stk[sp]
+                                            let cy = p / n
+                                            let cx = p &- cy &* n
+                                            if cx < minX { minX = cx }; if cx > maxX { maxX = cx }
+                                            if cy < minY { minY = cy }; if cy > maxY { maxY = cy }
+                                            if cx < smallMargin || cx >= nMinusMargin || cy < smallMargin || cy >= nMinusMargin { touchesEdge = true }
+                                            if cx > 0 {
+                                                let q = p &- 1
+                                                if sh[q] == 1 && vis[q] == 0 { vis[q] = 1; stk[sp] = q; sp &+= 1 }
+                                            }
+                                            if cx &+ 1 < n {
+                                                let q = p &+ 1
+                                                if sh[q] == 1 && vis[q] == 0 { vis[q] = 1; stk[sp] = q; sp &+= 1 }
+                                            }
+                                            if cy > 0 {
+                                                let q = p &- n
+                                                if sh[q] == 1 && vis[q] == 0 { vis[q] = 1; stk[sp] = q; sp &+= 1 }
+                                            }
+                                            if cy &+ 1 < n {
+                                                let q = p &+ n
+                                                if sh[q] == 1 && vis[q] == 0 { vis[q] = 1; stk[sp] = q; sp &+= 1 }
+                                            }
+                                        }
+                                        if !touchesEdge {
+                                            // Trim block-contrast bleed on outer edges so bounds snap to exact pixel edges
+                                            // (a 2-color transparency checkerboard still has ~50% contrasting pixels per row/col).
+                                            func rowColorFrac(_ y: Int, _ x0: Int, _ x1: Int) -> Double {
+                                                var hits = 0
+                                                let row = y &* n
+                                                var x = x0
+                                                while x <= x1 {
+                                                    let i = (row &+ x) &* 4
+                                                    let d = abs(Int(px[i]) &- pb.r) &+ abs(Int(px[i &+ 1]) &- pb.g) &+ abs(Int(px[i &+ 2]) &- pb.b)
+                                                    if d > 24 { hits &+= 1 }
+                                                    x &+= 1
+                                                }
+                                                return Double(hits) / Double(max(1, x1 &- x0 &+ 1))
+                                            }
+                                            func colColorFrac(_ x: Int, _ y0: Int, _ y1: Int) -> Double {
+                                                var hits = 0
+                                                var y = y0
+                                                while y <= y1 {
+                                                    let i = (y &* n &+ x) &* 4
+                                                    let d = abs(Int(px[i]) &- pb.r) &+ abs(Int(px[i &+ 1]) &- pb.g) &+ abs(Int(px[i &+ 2]) &- pb.b)
+                                                    if d > 24 { hits &+= 1 }
+                                                    y &+= 1
+                                                }
+                                                return Double(hits) / Double(max(1, y1 &- y0 &+ 1))
+                                            }
+                                            while minY < maxY && rowColorFrac(minY, minX, maxX) < 0.35 { minY &+= 1 }
+                                            while maxY > minY && rowColorFrac(maxY, minX, maxX) < 0.35 { maxY &-= 1 }
+                                            while minX < maxX && colColorFrac(minX, minY, maxY) < 0.35 { minX &+= 1 }
+                                            while maxX > minX && colColorFrac(maxX, minY, maxY) < 0.35 { maxX &-= 1 }
+                                            if (maxX &- minX &+ 1) >= smallMinSpan && (maxY &- minY &+ 1) >= smallMinSpan {
+                                                candidateBoxes.append((minX, maxX, minY, maxY))
+                                            }
+                                        }
+                                    }
+                                    start &+= 1
+                                }
+                            }
+                        }
+                    }
+                }
+
+                var found: (rect: ScreenRect, score: Double)?
+                for box in candidateBoxes {
+                    let minX = box.minX, maxX = box.maxX, minY = box.minY, maxY = box.maxY
+                    let bw = maxX - minX + 1
+                    let bh = maxY - minY + 1
+                    let local = ScreenRect(
+                        x: Double(minX) / Double(n),
+                        y: Double(minY) / Double(n),
+                        width: Double(bw) / Double(n),
+                        height: Double(bh) / Double(n)
+                    )
+                    if let enclosing = enclosingRect {
+                        // When refining a cluttered-exterior pasteboard rect, require the crisp paper to sit inside it.
+                        guard local.minX >= enclosing.minX - 0.01 && local.maxX <= enclosing.maxX + 0.01
+                            && local.minY >= enclosing.minY - 0.01 && local.maxY <= enclosing.maxY + 0.01
+                            && local.area < enclosing.area * 0.9 else { continue }
+                    }
+                    let winAreaFrac = local.area * passiveViewport.area
+                    guard winAreaFrac >= 0.006 && local.area <= 0.92 else { continue }
+                    let physW = local.width * passiveViewport.width * max(1.0, windowFrame.width)
+                    let physH = local.height * passiveViewport.height * max(1.0, windowFrame.height)
+                    let aspect = max(physW, physH) / max(1.0, min(physW, physH))
+                    guard aspect <= 5.0 else { continue }
+                    guard coveredAXCount(local, in: passiveViewport, compactAX: compactAX) == 0 else { continue }
+
+                    // Require filled axis-aligned rectangle (corners filled, rejecting circles/diagonal strokes).
+                    let cornerInset = max(1, min(2, min(bw, bh) / 4))
+                    let (insideCount, cornersFilled): (Int, Bool) = isSheet.withUnsafeBufferPointer { shBuf in
+                        let sh = shBuf.baseAddress!
+                        let cOK = sh[(minY &+ cornerInset) &* n &+ (minX &+ cornerInset)] == 1
+                            && sh[(minY &+ cornerInset) &* n &+ (maxX &- cornerInset)] == 1
+                            && sh[(maxY &- cornerInset) &* n &+ (minX &+ cornerInset)] == 1
+                            && sh[(maxY &- cornerInset) &* n &+ (maxX &- cornerInset)] == 1
+                        guard cOK else { return (0, false) }
+                        var cnt = 0
+                        var y = minY
+                        while y <= maxY {
+                            let row = y &* n
+                            var x = minX
+                            while x <= maxX {
+                                if sh[row &+ x] == 1 { cnt &+= 1 }
+                                x &+= 1
+                            }
+                            y &+= 1
+                        }
+                        return (cnt, true)
+                    }
+                    let fillRatio = Double(insideCount) / Double(max(1, bw * bh))
+                    guard cornersFilled, fillRatio >= 0.78 else { continue }
+
+                    let step = evaluateRectBorderStep(local, rgba: vpRGBA, n: n)
+                    guard step.measuredEdges == 4 && step.strongEdges == 4
+                        && step.consistency >= 0.85 && step.meanStep >= 28 else { continue }
+
+                    let halo = haloUniformity(
+                        minX: minX, maxX: maxX, minY: minY, maxY: maxY,
+                        pbR: pb.r, pbG: pb.g, pbB: pb.b, requireAllFourSides: true
+                    )
+                    guard halo.overall >= 0.88 && halo.minSide >= 0.80 else { continue }
+
+                    let score = step.consistency * min(1.0, step.meanStep / 50.0) * halo.overall
+                        * (0.45 + 0.55 * min(1.0, local.area)) * (0.7 + 0.3 * fillRatio)
+                    if found == nil || score > found!.score {
+                        found = (local, score)
+                    }
+                }
+                return found
+            }
+
+            // Try outer-ring pasteboard first; if it already yields a strong crisp sheet, skip central histogram.
+            var smallBest: (rect: ScreenRect, score: Double)?
+            var triedOuter: (r: Int, g: Int, b: Int)?
+            if let outerPB,
+               ringTexture <= 8,
+               max(outerPB.r, max(outerPB.g, outerPB.b)) - min(outerPB.r, min(outerPB.g, outerPB.b)) <= 32 {
+                triedOuter = (outerPB.r, outerPB.g, outerPB.b)
+                smallBest = findSmallSheet(for: (outerPB.r, outerPB.g, outerPB.b))
+            }
+
+            // Fallback: dominant flat neutral color in central viewport (handles unsubtracted dark docks/toolbars).
+            if smallBest == nil {
+                var bucketCount = [Int](repeating: 0, count: 4096)
+                var bucketSumR = [Int](repeating: 0, count: 4096)
+                var bucketSumG = [Int](repeating: 0, count: 4096)
+                var bucketSumB = [Int](repeating: 0, count: 4096)
+                var bestBucket = -1, bestBucketCount = 0
+                let yLo = n / 8, yHi = n - yLo
+                let xLo = n / 8, xHi = n - xLo
+                let sampleStride = n >= 256 ? 2 : 1
+                let minBucketSamples = n >= 256 ? 256 : 192
+                let bnMax = bn &- 1
+                vpRGBA.withUnsafeBufferPointer { pxBuf in
+                    blockContrast.withUnsafeBufferPointer { bcBuf in
+                        bucketCount.withUnsafeMutableBufferPointer { cntBuf in
+                            bucketSumR.withUnsafeMutableBufferPointer { sRBuf in
+                                bucketSumG.withUnsafeMutableBufferPointer { sGBuf in
+                                    bucketSumB.withUnsafeMutableBufferPointer { sBBuf in
+                                        let px = pxBuf.baseAddress!, bc = bcBuf.baseAddress!
+                                        let cnt = cntBuf.baseAddress!, sR = sRBuf.baseAddress!
+                                        let sG = sGBuf.baseAddress!, sB = sBBuf.baseAddress!
+                                        var sy = yLo
+                                        while sy < yHi {
+                                            let by = sy >> blockShift
+                                            let byRow = (by < bnMax ? by : bnMax) &* bn
+                                            let row = sy &* n
+                                            var sx = xLo
+                                            while sx < xHi {
+                                                let bx = sx >> blockShift
+                                                if bc[byRow &+ (bx < bnMax ? bx : bnMax)] <= 8 {
+                                                    let i = (row &+ sx) &* 4
+                                                    let r = Int(px[i]), g = Int(px[i &+ 1]), b = Int(px[i &+ 2])
+                                                    let mx = r >= g ? (r >= b ? r : b) : (g >= b ? g : b)
+                                                    let mn = r <= g ? (r <= b ? r : b) : (g <= b ? g : b)
+                                                    if mx &- mn <= 32 {
+                                                        let key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+                                                        let c = cnt[key] &+ 1
+                                                        cnt[key] = c
+                                                        sR[key] &+= r; sG[key] &+= g; sB[key] &+= b
+                                                        if c > bestBucketCount {
+                                                            bestBucketCount = c
+                                                            bestBucket = key
+                                                        }
+                                                    }
+                                                }
+                                                sx &+= sampleStride
+                                            }
+                                            sy &+= sampleStride
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if bestBucket >= 0, bestBucketCount >= minBucketSamples {
+                    let cr = bucketSumR[bestBucket] / bestBucketCount
+                    let cg = bucketSumG[bestBucket] / bestBucketCount
+                    let cb = bucketSumB[bestBucket] / bestBucketCount
+                    let isDup = triedOuter.map { abs($0.r - cr) + abs($0.g - cg) + abs($0.b - cb) <= 12 } ?? false
+                    if !isDup {
+                        smallBest = findSmallSheet(for: (cr, cg, cb))
+                    }
+                }
+            }
+
+            if let smallBest {
+                return (smallBest.rect, smallBest.score, true)
+            }
+        }
+
+        return best.map { ($0.rect, $0.score, bestHasUniformHalo) }
     }
 
     private static func longestRun(_ values: [Double], threshold: Double, range: Range<Int>) -> (Int, Int)? {
@@ -2694,119 +3424,124 @@ enum VisionPerception {
         let y0 = max(0, min(n - 1, Int((rect.minY * Double(n)).rounded())))
         let x1 = max(x0 + 1, min(n - 1, Int((rect.maxX * Double(n)).rounded()) - 1))
         let y1 = max(y0 + 1, min(n - 1, Int((rect.maxY * Double(n)).rounded()) - 1))
+        let probeOffset = n >= 256 ? 3 : 2
+        let opposingMargin = n >= 256 ? 8 : 4
 
-        func pixelDiff(_ ax: Int, _ ay: Int, _ bx: Int, _ by: Int) -> Int {
-            let cx0 = max(0, min(n - 1, ax)), cy0 = max(0, min(n - 1, ay))
-            let cx1 = max(0, min(n - 1, bx)), cy1 = max(0, min(n - 1, by))
-            let i0 = (cy0 * n + cx0) * 4, i1 = (cy1 * n + cx1) * 4
-            return abs(Int(rgba[i1]) - Int(rgba[i0]))
-                + abs(Int(rgba[i1 + 1]) - Int(rgba[i0 + 1]))
-                + abs(Int(rgba[i1 + 2]) - Int(rgba[i0 + 2]))
-        }
+        return rgba.withUnsafeBufferPointer { px in
+            func pixelDiff(_ ax: Int, _ ay: Int, _ bx: Int, _ by: Int) -> Int {
+                let cx0 = max(0, min(n - 1, ax)), cy0 = max(0, min(n - 1, ay))
+                let cx1 = max(0, min(n - 1, bx)), cy1 = max(0, min(n - 1, by))
+                let i0 = (cy0 * n + cx0) * 4, i1 = (cy1 * n + cx1) * 4
+                return abs(Int(px[i1]) - Int(px[i0]))
+                    + abs(Int(px[i1 + 1]) - Int(px[i0 + 1]))
+                    + abs(Int(px[i1 + 2]) - Int(px[i0 + 2]))
+            }
 
-        // Also check 3×3 local luma spread jump (catches checkerboard sheet borders).
-        func localSpread(_ cx: Int, _ cy: Int) -> Int {
-            var minL = 255, maxL = 0
-            for dy in -1...1 {
-                let y = max(0, min(n - 1, cy + dy))
-                for dx in -1...1 {
-                    let x = max(0, min(n - 1, cx + dx))
-                    let i = (y * n + x) * 4
-                    let l = (Int(rgba[i]) * 77 + Int(rgba[i + 1]) * 150 + Int(rgba[i + 2]) * 29) >> 8
-                    if l < minL { minL = l }
-                    if l > maxL { maxL = l }
+            // Also check 3×3 local luma spread jump (catches checkerboard sheet borders).
+            func localSpread(_ cx: Int, _ cy: Int) -> Int {
+                var minL = 255, maxL = 0
+                for dy in -1...1 {
+                    let y = max(0, min(n - 1, cy + dy))
+                    let row = y * n
+                    for dx in -1...1 {
+                        let x = max(0, min(n - 1, cx + dx))
+                        let i = (row + x) * 4
+                        let l = (Int(px[i]) * 77 + Int(px[i + 1]) * 150 + Int(px[i + 2]) * 29) >> 8
+                        if l < minL { minL = l }
+                        if l > maxL { maxL = l }
+                    }
+                }
+                return maxL - minL
+            }
+
+            var strongEdges = 0
+            var consistencySum = 0.0
+            var stepSum = 0.0
+            var measuredEdges = 0
+            var topStrong = false, bottomStrong = false, leftStrong = false, rightStrong = false
+
+            // Top edge
+            if y0 >= probeOffset {
+                var hits = 0, total = 0, sumD = 0
+                let inset = max(1, (x1 - x0) / 10)
+                for x in (x0 + inset)...max(x0 + inset, x1 - inset) {
+                    let d = pixelDiff(x, y0 - probeOffset, x, min(n - 1, y0 + probeOffset))
+                    let texJump = abs(localSpread(x, min(n - 1, y0 + probeOffset)) - localSpread(x, y0 - probeOffset))
+                    let eff = max(d, texJump * 2)
+                    if eff >= 22 { hits += 1 }
+                    sumD += eff; total += 1
+                }
+                if total > 0 {
+                    let c = Double(hits) / Double(total)
+                    consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
+                    if c >= 0.65 { strongEdges += 1; topStrong = true }
                 }
             }
-            return maxL - minL
-        }
+            // Bottom edge
+            if y1 <= n - 1 - probeOffset {
+                var hits = 0, total = 0, sumD = 0
+                let inset = max(1, (x1 - x0) / 10)
+                for x in (x0 + inset)...max(x0 + inset, x1 - inset) {
+                    let d = pixelDiff(x, y1 + probeOffset, x, max(0, y1 - probeOffset))
+                    let texJump = abs(localSpread(x, max(0, y1 - probeOffset)) - localSpread(x, y1 + probeOffset))
+                    let eff = max(d, texJump * 2)
+                    if eff >= 22 { hits += 1 }
+                    sumD += eff; total += 1
+                }
+                if total > 0 {
+                    let c = Double(hits) / Double(total)
+                    consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
+                    if c >= 0.65 { strongEdges += 1; bottomStrong = true }
+                }
+            }
+            // Left edge
+            if x0 >= probeOffset {
+                var hits = 0, total = 0, sumD = 0
+                let inset = max(1, (y1 - y0) / 10)
+                for y in (y0 + inset)...max(y0 + inset, y1 - inset) {
+                    let d = pixelDiff(x0 - probeOffset, y, min(n - 1, x0 + probeOffset), y)
+                    let texJump = abs(localSpread(min(n - 1, x0 + probeOffset), y) - localSpread(x0 - probeOffset, y))
+                    let eff = max(d, texJump * 2)
+                    if eff >= 22 { hits += 1 }
+                    sumD += eff; total += 1
+                }
+                if total > 0 {
+                    let c = Double(hits) / Double(total)
+                    consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
+                    if c >= 0.65 { strongEdges += 1; leftStrong = true }
+                }
+            }
+            // Right edge
+            if x1 <= n - 1 - probeOffset {
+                var hits = 0, total = 0, sumD = 0
+                let inset = max(1, (y1 - y0) / 10)
+                for y in (y0 + inset)...max(y0 + inset, y1 - inset) {
+                    let d = pixelDiff(x1 + probeOffset, y, max(0, x1 - probeOffset), y)
+                    let texJump = abs(localSpread(max(0, x1 - probeOffset), y) - localSpread(x1 + probeOffset, y))
+                    let eff = max(d, texJump * 2)
+                    if eff >= 22 { hits += 1 }
+                    sumD += eff; total += 1
+                }
+                if total > 0 {
+                    let c = Double(hits) / Double(total)
+                    consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
+                    if c >= 0.65 { strongEdges += 1; rightStrong = true }
+                }
+            }
 
-        var strongEdges = 0
-        var consistencySum = 0.0
-        var stepSum = 0.0
-        var measuredEdges = 0
-        var topStrong = false, bottomStrong = false, leftStrong = false, rightStrong = false
-
-        // Top edge
-        if y0 >= 3 {
-            var hits = 0, total = 0, sumD = 0
-            let inset = max(1, (x1 - x0) / 10)
-            for x in (x0 + inset)...max(x0 + inset, x1 - inset) {
-                let d = pixelDiff(x, y0 - 3, x, min(n - 1, y0 + 3))
-                let texJump = abs(localSpread(x, min(n - 1, y0 + 3)) - localSpread(x, y0 - 3))
-                let eff = max(d, texJump * 2)
-                if eff >= 22 { hits += 1 }
-                sumD += eff; total += 1
+            guard measuredEdges > 0 else {
+                return RectBorderStep(strongEdges: 0, measuredEdges: 0, opposingPair: false, consistency: 0, meanStep: 0)
             }
-            if total > 0 {
-                let c = Double(hits) / Double(total)
-                consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
-                if c >= 0.65 { strongEdges += 1; topStrong = true }
-            }
+            let opposing = (leftStrong && rightStrong && x0 >= opposingMargin && x1 <= n - 1 - opposingMargin)
+                || (topStrong && bottomStrong && y0 >= opposingMargin && y1 <= n - 1 - opposingMargin)
+            return RectBorderStep(
+                strongEdges: strongEdges,
+                measuredEdges: measuredEdges,
+                opposingPair: opposing,
+                consistency: consistencySum / Double(measuredEdges),
+                meanStep: stepSum / Double(measuredEdges)
+            )
         }
-        // Bottom edge
-        if y1 <= n - 4 {
-            var hits = 0, total = 0, sumD = 0
-            let inset = max(1, (x1 - x0) / 10)
-            for x in (x0 + inset)...max(x0 + inset, x1 - inset) {
-                let d = pixelDiff(x, y1 + 3, x, max(0, y1 - 3))
-                let texJump = abs(localSpread(x, max(0, y1 - 3)) - localSpread(x, y1 + 3))
-                let eff = max(d, texJump * 2)
-                if eff >= 22 { hits += 1 }
-                sumD += eff; total += 1
-            }
-            if total > 0 {
-                let c = Double(hits) / Double(total)
-                consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
-                if c >= 0.65 { strongEdges += 1; bottomStrong = true }
-            }
-        }
-        // Left edge
-        if x0 >= 3 {
-            var hits = 0, total = 0, sumD = 0
-            let inset = max(1, (y1 - y0) / 10)
-            for y in (y0 + inset)...max(y0 + inset, y1 - inset) {
-                let d = pixelDiff(x0 - 3, y, min(n - 1, x0 + 3), y)
-                let texJump = abs(localSpread(min(n - 1, x0 + 3), y) - localSpread(x0 - 3, y))
-                let eff = max(d, texJump * 2)
-                if eff >= 22 { hits += 1 }
-                sumD += eff; total += 1
-            }
-            if total > 0 {
-                let c = Double(hits) / Double(total)
-                consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
-                if c >= 0.65 { strongEdges += 1; leftStrong = true }
-            }
-        }
-        // Right edge
-        if x1 <= n - 4 {
-            var hits = 0, total = 0, sumD = 0
-            let inset = max(1, (y1 - y0) / 10)
-            for y in (y0 + inset)...max(y0 + inset, y1 - inset) {
-                let d = pixelDiff(x1 + 3, y, max(0, x1 - 3), y)
-                let texJump = abs(localSpread(max(0, x1 - 3), y) - localSpread(x1 + 3, y))
-                let eff = max(d, texJump * 2)
-                if eff >= 22 { hits += 1 }
-                sumD += eff; total += 1
-            }
-            if total > 0 {
-                let c = Double(hits) / Double(total)
-                consistencySum += c; stepSum += Double(sumD) / Double(total); measuredEdges += 1
-                if c >= 0.65 { strongEdges += 1; rightStrong = true }
-            }
-        }
-
-        guard measuredEdges > 0 else {
-            return RectBorderStep(strongEdges: 0, measuredEdges: 0, opposingPair: false, consistency: 0, meanStep: 0)
-        }
-        let opposing = (leftStrong && rightStrong && x0 >= 8 && x1 <= n - 9)
-            || (topStrong && bottomStrong && y0 >= 8 && y1 <= n - 9)
-        return RectBorderStep(
-            strongEdges: strongEdges,
-            measuredEdges: measuredEdges,
-            opposingPair: opposing,
-            consistency: consistencySum / Double(measuredEdges),
-            meanStep: stepSum / Double(measuredEdges)
-        )
     }
 
     // MARK: - Wave 2: ~50 ms `CanvasTopology` Gap/Leak Analyzer + Felzenszwalb DT Seeds

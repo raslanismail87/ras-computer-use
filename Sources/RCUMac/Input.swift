@@ -637,6 +637,12 @@ final class EventPoster: @unchecked Sendable {
             try mouse(.mouseMoved, first, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
             try mouse(.leftMouseDown, first, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                       pressure: pressure(0), tiltX: tiltX(0), tiltY: tiltY(0), rotation: rotation(0))
+            if strokeIdx == 0, strokeFloorMicros > 0, !isRevoked {
+                // Give a freshly background-activated window time to finish first-responder setup on mouseDown
+                // before the first drag point arrives (avoids dropping initial stroke points on cold windows).
+                usleep(UInt32(min(36_000, max(24_000, strokeFloorMicros * 3))))
+                deadline = DispatchTime.now().uptimeNanoseconds
+            }
             let stroke1StartNs = DispatchTime.now().uptimeNanoseconds
             var last = first, previous = first
             var lastIdx = 0

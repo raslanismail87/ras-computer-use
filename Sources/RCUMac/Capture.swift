@@ -44,23 +44,162 @@ enum Capture {
     /// Captures a window (or GPU-cropped `normalizedRect` inside it) directly to a native `CGImage` at the exact
     /// backing scale of the display containing that window — even while covered, hidden behind others, or inactive.
     /// When `maxSide` is provided, ScreenCaptureKit downscales directly on the GPU before transfer.
+    /// When `compositePopups` is true (default), any on-screen sibling floating popups/menus of the same PID above
+    /// the target window are composited back-to-front at their screen offset onto the captured image.
     static func windowCGImage(pid: pid_t, windowId: UInt32?, maxWidth: Int? = nil, maxSide: Int? = nil,
-                              normalizedRect: ScreenRect? = nil, minScale: Double? = nil) async throws -> NativeCapture {
+                              normalizedRect: ScreenRect? = nil, minScale: Double? = nil,
+                              compositePopups: Bool = true) async throws -> NativeCapture {
         let win = try await ShareableContentCache.shared.window(pid: pid, windowId: windowId)
-        return try await captureWindow(win, maxWidth: maxWidth, maxSide: maxSide, normalizedRect: normalizedRect, minScale: minScale)
+        return try await captureWindow(win, maxWidth: maxWidth, maxSide: maxSide, normalizedRect: normalizedRect,
+                                       minScale: minScale, compositePopups: compositePopups)
     }
 
     /// Captures a specific `windowId` directly without needing its owning PID.
     static func windowCGImage(windowId: UInt32, maxWidth: Int? = nil, maxSide: Int? = nil,
-                              normalizedRect: ScreenRect? = nil, minScale: Double? = nil) async throws -> NativeCapture {
+                              normalizedRect: ScreenRect? = nil, minScale: Double? = nil,
+                              compositePopups: Bool = true) async throws -> NativeCapture {
         guard let win = try await ShareableContentCache.shared.window(id: CGWindowID(windowId)) else {
             throw DesktopError.failed("window \(windowId) not found for capture")
         }
-        return try await captureWindow(win, maxWidth: maxWidth, maxSide: maxSide, normalizedRect: normalizedRect, minScale: minScale)
+        return try await captureWindow(win, maxWidth: maxWidth, maxSide: maxSide, normalizedRect: normalizedRect,
+                                       minScale: minScale, compositePopups: compositePopups)
+    }
+
+    struct FloatingPopupCandidate: Equatable, Sendable {
+        var id: CGWindowID
+        var pid: pid_t
+        var layer: Int
+        var alpha: Double
+        var bounds: CGRect
+    }
+
+    /// Filters front-to-back window records above `targetWindowId` for compact same-PID floating popups/panels
+    /// (`16...900 pt` per side, intersecting or within `40 pt` of `targetWindowFrame`), returning them **back-to-front**.
+    static func filterFloatingPopups(
+        _ candidates: [FloatingPopupCandidate],
+        ownerPid: pid_t,
+        targetWindowId: CGWindowID,
+        targetWindowFrame: CGRect,
+        captureRect: CGRect? = nil,
+        limit: Int = 8
+    ) -> [FloatingPopupCandidate] {
+        let expandedTarget = targetWindowFrame.insetBy(dx: -40, dy: -40)
+        var matched: [FloatingPopupCandidate] = []
+        for c in candidates {
+            guard c.id != targetWindowId,
+                  c.pid == ownerPid,
+                  c.layer >= 0,
+                  c.alpha >= 0.05,
+                  c.bounds.width >= 16, c.bounds.width <= 900,
+                  c.bounds.height >= 16, c.bounds.height <= 900,
+                  c.bounds.intersects(expandedTarget) else { continue }
+            if let captureRect, !c.bounds.intersects(captureRect) { continue }
+            matched.append(c)
+            if matched.count >= limit { break }
+        }
+        // CGWindowListCopyWindowInfo returns front-to-back; reverse to composite back-to-front.
+        return matched.reversed()
+    }
+
+    /// Queries WindowServer for same-PID compact on-screen popups/panels ordered above `windowId` (returned back-to-front).
+    static func floatingPopupsAbove(
+        windowId: CGWindowID,
+        ownerPid: pid_t,
+        windowFrame: CGRect,
+        captureRect: CGRect
+    ) -> [FloatingPopupCandidate] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], windowId) as? [[String: Any]] else {
+            return []
+        }
+        let candidates: [FloatingPopupCandidate] = list.compactMap { info in
+            guard let id = info[kCGWindowNumber as String] as? CGWindowID,
+                  let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dict) else { return nil }
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+            return FloatingPopupCandidate(id: id, pid: pid, layer: layer, alpha: alpha, bounds: bounds)
+        }
+        return filterFloatingPopups(candidates, ownerPid: ownerPid, targetWindowId: windowId,
+                                    targetWindowFrame: windowFrame, captureRect: captureRect)
+    }
+
+    /// Composites floating popup `overlays` (back-to-front) at their screen-space offsets onto `base`.
+    static func compositeOverlays(
+        base: CGImage,
+        baseOrigin: ScreenPoint,
+        captureSize: CGSize,
+        overlays: [(image: CGImage, frame: CGRect)]
+    ) -> CGImage {
+        guard !overlays.isEmpty, base.width > 0, base.height > 0,
+              captureSize.width > 0, captureSize.height > 0 else { return base }
+        let w = base.width, h = base.height
+        guard let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return base }
+        ctx.interpolationQuality = .high
+        ctx.draw(base, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let scaleX = Double(w) / Double(captureSize.width)
+        let scaleY = Double(h) / Double(captureSize.height)
+        for overlay in overlays {
+            let dx = (Double(overlay.frame.minX) - baseOrigin.x) * scaleX
+            let dyTop = (Double(overlay.frame.minY) - baseOrigin.y) * scaleY
+            let pw = Double(overlay.frame.width) * scaleX
+            let ph = Double(overlay.frame.height) * scaleY
+            // CoreGraphics origin is bottom-left while screen coordinates are top-left.
+            let dyCG = Double(h) - (dyTop + ph)
+            ctx.draw(overlay.image, in: CGRect(x: dx, y: dyCG, width: pw, height: ph))
+        }
+        return ctx.makeImage() ?? base
+    }
+
+    private static func compositeFloatingPopups(
+        onto baseCG: CGImage,
+        baseOrigin: ScreenPoint,
+        captureRect: CGRect,
+        targetWindowId: CGWindowID,
+        targetWindowFrame: CGRect,
+        ownerPid: pid_t
+    ) async -> CGImage {
+        let popups = floatingPopupsAbove(
+            windowId: targetWindowId,
+            ownerPid: ownerPid,
+            windowFrame: targetWindowFrame,
+            captureRect: captureRect
+        )
+        guard !popups.isEmpty else { return baseCG }
+        guard let scWindows = try? await ShareableContentCache.shared.windows(ids: popups.map(\.id)),
+              !scWindows.isEmpty else { return baseCG }
+        let scaleX = Double(baseCG.width) / max(1.0, Double(captureRect.width))
+        let scaleY = Double(baseCG.height) / max(1.0, Double(captureRect.height))
+        var overlays: [(image: CGImage, frame: CGRect)] = []
+        overlays.reserveCapacity(popups.count)
+        for popup in popups {
+            guard let popupWin = scWindows[popup.id],
+                  popupWin.frame.width > 0, popupWin.frame.height > 0,
+                  popupWin.frame.intersects(captureRect) else { continue }
+            let cfg = SCStreamConfiguration()
+            cfg.colorSpaceName = CGColorSpace.sRGB
+            cfg.width = max(1, Int((Double(popupWin.frame.width) * scaleX).rounded()))
+            cfg.height = max(1, Int((Double(popupWin.frame.height) * scaleY).rounded()))
+            cfg.showsCursor = false
+            cfg.ignoreShadowsSingleWindow = true
+            if let cg = try? await SCScreenshotManager.captureImage(
+                contentFilter: SCContentFilter(desktopIndependentWindow: popupWin),
+                configuration: cfg
+            ) {
+                overlays.append((cg, popupWin.frame))
+            }
+        }
+        guard !overlays.isEmpty else { return baseCG }
+        return compositeOverlays(base: baseCG, baseOrigin: baseOrigin, captureSize: captureRect.size, overlays: overlays)
     }
 
     private static func captureWindow(_ win: SCWindow, maxWidth: Int?, maxSide: Int?,
-                                      normalizedRect: ScreenRect?, minScale: Double?) async throws -> NativeCapture {
+                                      normalizedRect: ScreenRect?, minScale: Double?,
+                                      compositePopups: Bool) async throws -> NativeCapture {
         let config = SCStreamConfiguration()
         // Pixels are compared with sRGB images (plans, references), so the capture is converted to sRGB on the GPU.
         config.colorSpaceName = CGColorSpace.sRGB
@@ -97,9 +236,24 @@ enum Capture {
         config.height = max(1, Int((captureHeight * scale).rounded()))
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
-        let cg = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: win), configuration: config)
-        let actualScale = captureWidth > 0 ? Double(cg.width) / captureWidth : scale
-        return NativeCapture(cgImage: cg, origin: origin, scale: actualScale, windowId: win.windowID, windowFrame: win.frame)
+        let baseCG = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: win), configuration: config)
+        let actualScale = captureWidth > 0 ? Double(baseCG.width) / captureWidth : scale
+        let finalCG: CGImage
+        if compositePopups, win.isOnScreen,
+           let ownerPid = win.owningApplication?.processID ?? Background.window(win.windowID)?.pid {
+            let captureRect = CGRect(x: origin.x, y: origin.y, width: captureWidth, height: captureHeight)
+            finalCG = await compositeFloatingPopups(
+                onto: baseCG,
+                baseOrigin: origin,
+                captureRect: captureRect,
+                targetWindowId: win.windowID,
+                targetWindowFrame: win.frame,
+                ownerPid: ownerPid
+            )
+        } else {
+            finalCG = baseCG
+        }
+        return NativeCapture(cgImage: finalCG, origin: origin, scale: actualScale, windowId: win.windowID, windowFrame: win.frame)
     }
 
     /// GPU-cropped color probe (~6 ms) for a window-normalized `0..1` rectangle: computes median sRGB `#RRGGBB`,
@@ -576,6 +730,24 @@ final class ShareableContentCache: @unchecked Sendable {
         return nil
     }
 
+    /// Looks up multiple window IDs with at most one forced `SCShareableContent` refresh if any are missing or outdated.
+    func windows(ids: [CGWindowID]) async throws -> [CGWindowID: SCWindow] {
+        guard !ids.isEmpty else { return [:] }
+        let wanted = Set(ids)
+        var found: [CGWindowID: SCWindow] = [:]
+        for attempt in 0..<2 {
+            let content = try await current(forceRefresh: attempt == 1)
+            found.removeAll(keepingCapacity: true)
+            var needsRefresh = false
+            for w in content.windows where wanted.contains(w.windowID) {
+                if attempt == 0, Self.outdated(w) { needsRefresh = true }
+                found[w.windowID] = w
+            }
+            if found.count == wanted.count && !needsRefresh { return found }
+        }
+        return found
+    }
+
     /// The app's smallest regular window on screen that contains the point. Apps keep windows they no longer show (a
     /// dialog that closed, a panel), and a stream on one of those delivers nothing.
     func window(pid: pid_t, containing point: CGPoint) async throws -> SCWindow? {
@@ -701,19 +873,52 @@ public enum VisualDiffEngine {
         let totalPixels = w * h
         var diffMask = [UInt8](repeating: 0, count: totalPixels)
         var rawChanged = 0
+        var rawMinX = w, rawMinY = h, rawMaxX = -1, rawMaxY = -1
 
-        before.pixels.withUnsafeBufferPointer { bPx in
-            afterMatched.pixels.withUnsafeBufferPointer { aPx in
-                let maxIdx = min(bPx.count, aPx.count) / 4
-                let limit = min(totalPixels, maxIdx)
-                for p in 0..<limit {
-                    let i = p * 4
-                    let dr = abs(Int(aPx[i]) - Int(bPx[i]))
-                    let dg = abs(Int(aPx[i + 1]) - Int(bPx[i + 1]))
-                    let db = abs(Int(aPx[i + 2]) - Int(bPx[i + 2]))
-                    if dr + dg + db > diffThreshold {
-                        diffMask[p] = 1
-                        rawChanged += 1
+        // Fast-path byte equality check when buffers are identical (e.g. unchanged screens).
+        let byteCount = min(totalPixels * 4, min(before.pixels.count, afterMatched.pixels.count))
+        let bytesIdentical: Bool = before.pixels.withUnsafeBytes { bRaw in
+            afterMatched.pixels.withUnsafeBytes { aRaw in
+                guard byteCount > 0, let bp = bRaw.baseAddress, let ap = aRaw.baseAddress else { return true }
+                return memcmp(bp, ap, byteCount) == 0
+            }
+        }
+        if !bytesIdentical {
+            let limit = byteCount / 4
+            let thresh = diffThreshold
+            before.pixels.withUnsafeBufferPointer { bBuf in
+                afterMatched.pixels.withUnsafeBufferPointer { aBuf in
+                    diffMask.withUnsafeMutableBufferPointer { dmBuf in
+                        let bPx = bBuf.baseAddress!
+                        let aPx = aBuf.baseAddress!
+                        let dm = dmBuf.baseAddress!
+                        var y = 0
+                        var p = 0
+                        while y < h && p < limit {
+                            var x = 0
+                            while x < w && p < limit {
+                                let i = p &* 4
+                                let br = bPx[i], ar = aPx[i]
+                                let bg = bPx[i &+ 1], ag = aPx[i &+ 1]
+                                let bb = bPx[i &+ 2], ab = aPx[i &+ 2]
+                                if br != ar || bg != ag || bb != ab {
+                                    let dr = abs(Int(ar) &- Int(br))
+                                    let dg = abs(Int(ag) &- Int(bg))
+                                    let db = abs(Int(ab) &- Int(bb))
+                                    if dr &+ dg &+ db > thresh {
+                                        dm[p] = 1
+                                        rawChanged &+= 1
+                                        if x < rawMinX { rawMinX = x }
+                                        if x > rawMaxX { rawMaxX = x }
+                                        if y < rawMinY { rawMinY = y }
+                                        if y > rawMaxY { rawMaxY = y }
+                                    }
+                                }
+                                x &+= 1
+                                p &+= 1
+                            }
+                            y &+= 1
+                        }
                     }
                 }
             }
@@ -721,43 +926,94 @@ public enum VisualDiffEngine {
 
         // Filter out isolated tiny single-caret blink components (<= 3×24 px or <= 24×3 px) so cursor blinks
         // never trigger false diffs or inflate the diff bounding box.
-        if rawChanged > 0 && rawChanged <= 32_768 {
+        if rawChanged > 0 && rawChanged <= 32_768 && rawMaxX >= rawMinX && rawMaxY >= rawMinY {
             var visited = [UInt8](repeating: 0, count: totalPixels)
-            var stack: [Int] = []
-            var comp: [Int] = []
-            stack.reserveCapacity(128)
-            comp.reserveCapacity(128)
-            for p in 0..<totalPixels where diffMask[p] == 1 && visited[p] == 0 {
-                visited[p] = 1
-                stack.removeAll(keepingCapacity: true)
-                comp.removeAll(keepingCapacity: true)
-                stack.append(p)
-                var minX = w, minY = h, maxX = -1, maxY = -1
-                while let cur = stack.popLast() {
-                    comp.append(cur)
-                    let cx = cur % w, cy = cur / w
-                    if cx < minX { minX = cx }
-                    if cx > maxX { maxX = cx }
-                    if cy < minY { minY = cy }
-                    if cy > maxY { maxY = cy }
-                    let y0 = max(0, cy - 1), y1 = min(h - 1, cy + 1)
-                    let x0 = max(0, cx - 1), x1 = min(w - 1, cx + 1)
-                    for ny in y0...y1 {
-                        let row = ny * w
-                        for nx in x0...x1 {
-                            let q = row + nx
-                            if diffMask[q] == 1 && visited[q] == 0 {
-                                visited[q] = 1
-                                stack.append(q)
+            var stackBuf = [Int](repeating: 0, count: min(totalPixels, rawChanged + 1))
+            var comp = [Int](repeating: 0, count: 72)
+            diffMask.withUnsafeMutableBufferPointer { dmBuf in
+                visited.withUnsafeMutableBufferPointer { visBuf in
+                    stackBuf.withUnsafeMutableBufferPointer { stkBuf in
+                        comp.withUnsafeMutableBufferPointer { cmpBuf in
+                            let dm = dmBuf.baseAddress!
+                            let vis = visBuf.baseAddress!
+                            let stk = stkBuf.baseAddress!
+                            let cmp = cmpBuf.baseAddress!
+                            var sy = rawMinY
+                            while sy <= rawMaxY {
+                                let sRow = sy &* w
+                                var sx = rawMinX
+                                while sx <= rawMaxX {
+                                    let p0 = sRow &+ sx
+                                    if dm[p0] == 1 && vis[p0] == 0 {
+                                        vis[p0] = 1
+                                        var sp = 0
+                                        stk[sp] = p0; sp &+= 1
+                                        var compCount = 0
+                                        var cMinX = sx, cMinY = sy, cMaxX = sx, cMaxY = sy
+                                        while sp > 0 {
+                                            sp &-= 1
+                                            let cur = stk[sp]
+                                            if compCount < 72 { cmp[compCount] = cur }
+                                            compCount &+= 1
+                                            let cy = cur / w
+                                            let cx = cur &- cy &* w
+                                            if cx < cMinX { cMinX = cx }
+                                            if cx > cMaxX { cMaxX = cx }
+                                            if cy < cMinY { cMinY = cy }
+                                            if cy > cMaxY { cMaxY = cy }
+                                            let hasL = cx > 0, hasR = cx &+ 1 < w
+                                            let hasU = cy > 0, hasD = cy &+ 1 < h
+                                            if hasL {
+                                                let q = cur &- 1
+                                                if dm[q] == 1 && vis[q] == 0 { vis[q] = 1; stk[sp] = q; sp &+= 1 }
+                                            }
+                                            if hasR {
+                                                let q = cur &+ 1
+                                                if dm[q] == 1 && vis[q] == 0 { vis[q] = 1; stk[sp] = q; sp &+= 1 }
+                                            }
+                                            if hasU {
+                                                let up = cur &- w
+                                                if dm[up] == 1 && vis[up] == 0 { vis[up] = 1; stk[sp] = up; sp &+= 1 }
+                                                if hasL {
+                                                    let q = up &- 1
+                                                    if dm[q] == 1 && vis[q] == 0 { vis[q] = 1; stk[sp] = q; sp &+= 1 }
+                                                }
+                                                if hasR {
+                                                    let q = up &+ 1
+                                                    if dm[q] == 1 && vis[q] == 0 { vis[q] = 1; stk[sp] = q; sp &+= 1 }
+                                                }
+                                            }
+                                            if hasD {
+                                                let dn = cur &+ w
+                                                if dm[dn] == 1 && vis[dn] == 0 { vis[dn] = 1; stk[sp] = dn; sp &+= 1 }
+                                                if hasL {
+                                                    let q = dn &- 1
+                                                    if dm[q] == 1 && vis[q] == 0 { vis[q] = 1; stk[sp] = q; sp &+= 1 }
+                                                }
+                                                if hasR {
+                                                    let q = dn &+ 1
+                                                    if dm[q] == 1 && vis[q] == 0 { vis[q] = 1; stk[sp] = q; sp &+= 1 }
+                                                }
+                                            }
+                                        }
+                                        if compCount <= 72 {
+                                            let bw = cMaxX &- cMinX &+ 1
+                                            let bh = cMaxY &- cMinY &+ 1
+                                            if (bw <= 3 && bh <= 24) || (bw <= 24 && bh <= 3) {
+                                                var k = 0
+                                                while k < compCount {
+                                                    dm[cmp[k]] = 0
+                                                    k &+= 1
+                                                }
+                                            }
+                                        }
+                                    }
+                                    sx &+= 1
+                                }
+                                sy &+= 1
                             }
                         }
                     }
-                }
-                let bw = maxX - minX + 1
-                let bh = maxY - minY + 1
-                let isCaretBlink = (bw <= 3 && bh <= 24) || (bw <= 24 && bh <= 3)
-                if isCaretBlink {
-                    for q in comp { diffMask[q] = 0 }
                 }
             }
         }
@@ -765,35 +1021,61 @@ public enum VisualDiffEngine {
         // Aggregate surviving changed pixels, tight bbox, and sampled perceptual CIEDE2000.
         var changedPixels = 0
         var minX = w, minY = h, maxX = -1, maxY = -1
-        for y in 0..<h {
-            let row = y * w
-            for x in 0..<w where diffMask[row + x] == 1 {
-                changedPixels += 1
-                if x < minX { minX = x }
-                if x > maxX { maxX = x }
-                if y < minY { minY = y }
-                if y > maxY { maxY = y }
+        if rawChanged > 0 && rawMaxX >= rawMinX && rawMaxY >= rawMinY {
+            diffMask.withUnsafeBufferPointer { dmBuf in
+                let dm = dmBuf.baseAddress!
+                var y = rawMinY
+                while y <= rawMaxY {
+                    let row = y &* w
+                    var x = rawMinX
+                    while x <= rawMaxX {
+                        if dm[row &+ x] == 1 {
+                            changedPixels &+= 1
+                            if x < minX { minX = x }
+                            if x > maxX { maxX = x }
+                            if y < minY { minY = y }
+                            if y > maxY { maxY = y }
+                        }
+                        x &+= 1
+                    }
+                    y &+= 1
+                }
             }
         }
 
         let changedFraction = Double(changedPixels) / Double(max(1, totalPixels))
         var meanDeltaE = 0.0
-        if changedPixels > 0 {
+        if changedPixels > 0 && maxX >= minX && maxY >= minY {
             let sampleStride = max(1, changedPixels / 512)
             var seen = 0
             var samples = 0
             var sumDE = 0.0
-            before.pixels.withUnsafeBufferPointer { bPx in
-                afterMatched.pixels.withUnsafeBufferPointer { aPx in
-                    for p in 0..<totalPixels where diffMask[p] == 1 {
-                        if seen % sampleStride == 0 {
-                            let i = p * 4
-                            let lab1 = ColourSample.srgbToLab(r: bPx[i], g: bPx[i + 1], b: bPx[i + 2])
-                            let lab2 = ColourSample.srgbToLab(r: aPx[i], g: aPx[i + 1], b: aPx[i + 2])
-                            sumDE += ColourSample.deltaE2000(lab1, lab2)
-                            samples += 1
+            before.pixels.withUnsafeBufferPointer { bBuf in
+                afterMatched.pixels.withUnsafeBufferPointer { aBuf in
+                    diffMask.withUnsafeBufferPointer { dmBuf in
+                        let bPx = bBuf.baseAddress!
+                        let aPx = aBuf.baseAddress!
+                        let dm = dmBuf.baseAddress!
+                        var y = minY
+                        while y <= maxY {
+                            let row = y &* w
+                            var x = minX
+                            while x <= maxX {
+                                let p = row &+ x
+                                if dm[p] == 1 {
+                                    if seen % sampleStride == 0 {
+                                        let i = p &* 4
+                                        let lab1 = ColourSample.srgbToLab(r: bPx[i], g: bPx[i &+ 1], b: bPx[i &+ 2])
+                                        let lab2 = ColourSample.srgbToLab(r: aPx[i], g: aPx[i &+ 1], b: aPx[i &+ 2])
+                                        sumDE += ColourSample.deltaE2000(lab1, lab2)
+                                        samples &+= 1
+                                    }
+                                    seen &+= 1
+                                }
+                                x &+= 1
+                            }
+                            y &+= 1
                         }
-                        seen += 1
                     }
                 }
             }
@@ -1038,7 +1320,14 @@ public enum VisualDiffEngine {
                     drawTickLabel(String(format: "%.2f", wy), at: CGPoint(x: tickLen + 2, y: pyCG - 5))
                 }
             }
-            for i in stride(from: 3, to: raw.count, by: 4) { raw[i] = 255 }
+            if let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                var i = 3
+                let nBytes = raw.count
+                while i < nBytes {
+                    ptr[i] = 255
+                    i &+= 4
+                }
+            }
             return true
         }
         guard drew else { return image }
