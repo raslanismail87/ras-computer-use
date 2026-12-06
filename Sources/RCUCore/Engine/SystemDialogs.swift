@@ -243,6 +243,39 @@ enum SystemDialogs {
         // The sheet may be open already (the caller opened it): its field is the one to fill, and the key that opens
         // it would do nothing to find.
         if let open = panel.elements.first(where: isGoToField) { return (open, panel) }
+        // Raise the save/open panel window and focus its name field before sending Cmd+Shift+G so the shortcut cannot
+        // leak to a background document window (e.g. a Qt main window) when a standalone panel isn't key yet.
+        let panelNameField: (element: UIElement, snapshotId: UInt64)? =
+            panel.elements.first(where: { $0.identifier == "saveAsNameTextField" }).map { ($0, panel.id) }
+            ?? before.elements.first(where: { $0.identifier == "saveAsNameTextField" }).map { ($0, before.id) }
+        let panelWindow: (ref: String, snapshotId: UInt64, isFocused: Bool)? = {
+            if let nf = panelNameField, let wRef = nf.element.windowRef {
+                let win = (nf.snapshotId == panel.id ? panel.window(wRef) : before.window(wRef))
+                    ?? panel.window(wRef) ?? before.window(wRef)
+                return (wRef, nf.snapshotId, win?.isFocused == true)
+            }
+            if let wRef = openPanelWindow(in: panel) {
+                return (wRef, panel.id, panel.window(wRef)?.isFocused == true)
+            }
+            if let wRef = openPanelWindow(in: before) {
+                return (wRef, before.id, before.window(wRef)?.isFocused == true)
+            }
+            if let wRef = panel.elements.first(where: { $0.identifier.map(savePanelIdentifiers.contains) == true })?.windowRef {
+                return (wRef, panel.id, panel.window(wRef)?.isFocused == true)
+            }
+            if let wRef = before.elements.first(where: { $0.identifier.map(savePanelIdentifiers.contains) == true })?.windowRef {
+                return (wRef, before.id, before.window(wRef)?.isFocused == true)
+            }
+            return nil
+        }()
+        // `.focus` on `saveAsNameTextField` already raises and makes its window key/main in `MacDesktop`; also emit an
+        // explicit `.raise` whenever the panel window is not yet reported as focused or has no name field (Open panel).
+        if let pw = panelWindow, !pw.isFocused || panelNameField == nil {
+            _ = try? await desktop.perform(.raise(ElementHandle(snapshotId: pw.snapshotId, ref: pw.ref)), on: app, preference: .foreground)
+        }
+        if let nf = panelNameField {
+            _ = try? await desktop.perform(.focus(ElementHandle(snapshotId: nf.snapshotId, ref: nf.element.ref)), on: app, preference: .foreground)
+        }
         let known = (before.elements + panel.elements).filter { $0.role == "AXTextField" }
         let frames = Set(known.compactMap(\.frame))
         // AppKit numbers the views of each nib ("_NS:8"), so a sheet's field can carry the number of a field of the

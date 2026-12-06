@@ -10,6 +10,9 @@ extension TaskEngine {
 
     /// The longest text waits for a field to take the keyboard after a step that may open one.
     static let textFocusMs = 700.0
+    /// Bounded event-driven settle cap (ms) after `key cmd+t` / `key cmd+n` so a newly opened tab or window mounts
+    /// and transfers focus before the next step takes its snapshot.
+    static let newTabOrWindowSettleMs = 300.0
     /// How long an app must stay silent after an action before its input counts as dropped.
     static let dropEvidenceMs = 2000.0
     /// How long a remembered procedure's element may take to appear before its step fails.
@@ -31,6 +34,54 @@ extension TaskEngine {
     static let overtakesInput: Set<StepAction> = [.press, .menu, .set, .focus, .type, .select, .paste, .scrollTo]
     /// Acts that reach the app as events in its queue.
     static let queuedInput: Set<StepAction> = [.key, .keydown, .keyup, .click, .dclick, .rclick, .drag, .draw, .scroll]
+
+    /// True for bare `key cmd+t` or `key cmd+n`: shortcuts that open a new tab or window whose address bar / editor
+    /// mounts asynchronously after key delivery.
+    static func opensTabOrWindow(_ step: Step) -> Bool {
+        guard step.action == .key, let combo = step.text.flatMap(KeyCombo.init(parsing:)),
+              combo.modifiers == [.command] else { return false }
+        let k = combo.key.lowercased()
+        return k == "t" || k == "n"
+    }
+
+    /// Waits event-driven up to `newTabOrWindowSettleMs` for a window, title, layout or focus transition after
+    /// `key cmd+t` / `key cmd+n` before snapshotting the next step.
+    func settleNewTabOrWindow(_ run: Run, since mark: Int) async {
+        let budget = min(Self.newTabOrWindowSettleMs, Double(max(0, run.remainingMs)))
+        guard budget > 0 else { return }
+        await waits.listen(run.app)
+        let wakeKinds = WaitHub.windowKinds.union(WaitHub.focusKinds).union([.titleChanged, .layoutChanged])
+        let start = DispatchTime.now()
+        var reacted = waits.windowsChanged(run.app, since: mark)
+            || waits.focusChanged(run.app, since: mark)
+            || waits.contentChanged(run.app, since: mark)
+        while !reacted, Self.cancellationReason() == nil {
+            let left = budget - ms(start)
+            if left <= 0 { break }
+            let seen = waits.events(run.app)
+            _ = await run.measure(\.waitMs) {
+                await self.waits.wake(run.app, after: seen, withinMs: left, kinds: wakeKinds)
+            }
+            if waits.events(run.app) > seen
+                || waits.windowsChanged(run.app, since: mark)
+                || waits.focusChanged(run.app, since: mark)
+                || waits.contentChanged(run.app, since: mark) {
+                reacted = true
+            } else {
+                break
+            }
+        }
+        if reacted, Self.cancellationReason() == nil {
+            let left = budget - ms(start)
+            if left > 10 {
+                let afterReact = waits.events(run.app)
+                _ = await run.measure(\.waitMs) {
+                    await self.waits.quiet(run.app, since: afterReact, quietMs: 40, minMs: 15,
+                                           firstEventMs: min(left, 60), maxMs: left)
+                }
+            }
+        }
+    }
 
     /// A command, Return or Escape may open the field the next text is meant for (a new folder's name, a find bar, a
     /// cell's editor), and apps open it a moment after they report the command's first effect.

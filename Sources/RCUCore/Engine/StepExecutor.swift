@@ -1302,8 +1302,9 @@ extension TaskEngine {
             return .failure("\(error)", retryForeground: false)
         }
         run.stale = true
+        let waitEventMark = run.app.pid == app.pid ? eventMark : 0
         run.lastActionAt = .now()
-        run.lastActionEventMark = eventMark
+        run.lastActionEventMark = waitEventMark
         run.lastActionMode = mode
         if step.target?.canvasTarget != nil, [.draw, .click, .drag].contains(step.action),
            let active = run.activeCanvas ?? shown.canvas(for: app) {
@@ -1317,7 +1318,7 @@ extension TaskEngine {
         let inputStillPending = (mode == .foreground || mode == .background) && !menuShortcutApplied
         run.lastActionVerified = menuShortcutApplied
         run.lastActionEffectApplied = menuShortcutApplied
-        run.target?.noteLastAction(mark: eventMark, inputPending: inputStillPending,
+        run.target?.noteLastAction(mark: waitEventMark, inputPending: inputStillPending,
                                    mode: mode, verified: menuShortcutApplied, effectApplied: menuShortcutApplied, app: run.app)
         run.fieldMayOpen = Self.mayOpenField(step)
         run.lastStepMayOpenSheet = {
@@ -1342,7 +1343,7 @@ extension TaskEngine {
         }
         if inputStillPending {
             run.pendingInput = true
-            run.inputEventMark = eventMark
+            run.inputEventMark = waitEventMark
             run.keyboardMayMove = Self.mayMoveKeyboard(step)
             run.pendingInputWasBurst = [.type, .paste, .drag, .draw, .scroll, .click, .dclick, .rclick].contains(step.action) || run.keyboardMayMove
         } else if menuShortcutApplied {
@@ -1413,9 +1414,9 @@ extension TaskEngine {
 
             let o = await run.measureWait {
                 await waits.wait(e, app: run.app, timeoutMs: timeout, regionWatch: watch, unwatched: unwatched,
-                                 settleMs: step.action == .launch && !wasRunning || Self.awaitsWindow(e) || step.timeoutMs != nil ? nil : 1200,
-                                 since: eventMark, from: step.action == .launch ? nil : snap,
-                                 otherWindowSettleMs: step.timeoutMs == nil ? Self.otherWindowSettleMs : nil,
+                                 settleMs: (step.action == .launch && !wasRunning) || Self.awaitsWindow(e) || step.timeoutMs != nil ? nil : 1200,
+                                 since: waitEventMark, from: [.launch, .activate].contains(step.action) ? nil : snap,
+                                 otherWindowSettleMs: step.timeoutMs == nil && ![.launch, .activate].contains(step.action) ? Self.otherWindowSettleMs : nil,
                                  everyWindow: Self.actedElsewhere(resolved, in: snap),
                                  silentDropMs: silentDropMs,
                                  canvas: run.activeCanvas ?? shown.canvas(for: run.app))
@@ -1446,14 +1447,14 @@ extension TaskEngine {
             }
             // The expectation holds after the app reacted to this step's input, and holds by that input's effect: the input
             // has been handled, so the next accessibility action cannot overtake it and needs no barrier.
-            if o.satisfied, run.pendingInput, waits.events(app) > eventMark,
+            if o.satisfied, run.pendingInput, waits.events(run.app) > waitEventMark,
                Self.showsInputHandled(e, step: step, before: snap, filesBefore: filesBefore, stamp: desktop.fileStamp) {
                 run.pendingInput = false
                 run.pendingInputWasBurst = false
             }
             if expectationMet && run.stepEffectShown {
                 run.lastActionVerified = true
-                run.target?.noteLastAction(mark: eventMark, inputPending: run.pendingInput,
+                run.target?.noteLastAction(mark: waitEventMark, inputPending: run.pendingInput,
                                            mode: mode, verified: true, app: run.app)
             }
             if !o.satisfied, deferrable {
@@ -1468,14 +1469,14 @@ extension TaskEngine {
                     record("unverified: \(detail)", mode)
                     return .failure("the action was performed, but its expectation could not be observed: \(detail)", retryForeground: false)
                 }
-                if waits.contentChanged(app, since: eventMark) || receipt == .applied {
+                if waits.contentChanged(run.app, since: waitEventMark) || receipt == .applied {
                     record("unverified: the UI changed but \(detail)", mode)
                     return .failure("the action was performed and the UI changed, but \(detail); the expectation may be wrong"
                                     + (step.action == .drag && mode == .background ? Self.dropHint : ""), retryForeground: false)
                 }
                 let silentMs = ms(tAct)
                 if silentMs < Self.dropEvidenceMs,
-                   await run.measure(\.waitMs, { await waits.contentReaction(app, since: eventMark, timeoutMs: min(Self.dropEvidenceMs - silentMs, Double(run.remainingMs))) }) {
+                   await run.measure(\.waitMs, { await waits.contentReaction(run.app, since: waitEventMark, timeoutMs: min(Self.dropEvidenceMs - silentMs, Double(run.remainingMs))) }) {
                     record("unverified: the app reacted late and \(detail)", mode)
                     return .failure("the action was performed and the app reacted late, but \(detail); the expectation may be wrong", retryForeground: false)
                 }
@@ -1509,6 +1510,11 @@ extension TaskEngine {
                 record("no effect: the app shows no change", mode)
                 return .failure("the background \(step.action.rawValue) had no visible effect", retryForeground: true)
             }
+        }
+        // After `key cmd+t` / `key cmd+n` without an explicit expectation, give the new tab/window an event-driven
+        // moment (bounded to `newTabOrWindowSettleMs`) to mount and shift focus before the next step snapshots.
+        if step.expect == nil, Self.opensTabOrWindow(step), (run.nextStep != nil || hasFollowingBarrier) {
+            await settleNewTabOrWindow(run, since: waitEventMark)
         }
         // A step whose own check held is not one that showed nothing.
         let readSuffix = run.lastReadPreview.map { " (= \"\($0)\")" } ?? ""
@@ -1586,8 +1592,9 @@ extension TaskEngine {
             }
             return (focused, false)
         }
-        /// Opens a non-editable `AXComboBox` popup (Qt `QComboBox`, AppKit menu/list popup) and chooses the item matching
-        /// `targetValue`, verifying the live readback. Returns nil if no popup opened (letting callers fall back).
+        /// Opens a popup control (`AXComboBox`, `AXPopUpButton`, `AXMenuButton` — Qt `QComboBox`, AppKit/WebKit/Chromium
+        /// menus and `<select>` popups) and chooses the item matching `targetValue`, verifying live readback. Returns nil
+        /// if no popup opened (letting callers fall back).
         func choosePopupItem(_ r: ResolvedTarget, value targetValue: String, fingerprint: Fingerprint?) async throws -> DeliveryMode? {
             guard let el = r.element else { return nil }
             let beforeSnap = run.snapshot
@@ -1595,46 +1602,68 @@ extension TaskEngine {
             let beforeWinIds = Set((beforeSnap?.windows ?? []).compactMap(\.windowId))
             let beforeWinRefs = Set((beforeSnap?.windows ?? []).map(\.ref))
             let want = Resolver.fold(targetValue).trimmingCharacters(in: .whitespacesAndNewlines)
-            let popupContainerRoles: Set<String> = ["AXMenu", "AXList", "AXTable", "AXOutline", "AXPopover", "AXScrollArea"]
-            let itemRoles: Set<String> = ["AXMenuItem", "AXRow", "AXCell", "AXStaticText", "AXButton", "AXTextField"]
+            let popupContainerRoles: Set<String> = ["AXMenu", "AXMenuListPopup", "AXList", "AXTable", "AXOutline", "AXPopover", "AXScrollArea"]
+            let itemRoles: Set<String> = ["AXMenuItem", "AXMenuListOption", "AXRow", "AXCell", "AXStaticText", "AXButton", "AXTextField"]
 
-            func popupStatus(in s: Snapshot) -> (opened: Bool, match: UIElement?, popupWindow: WindowInfo?) {
+            func popupStatus(in s: Snapshot) -> (opened: Bool, freshlyOpened: Bool, match: UIElement?, popupWindow: WindowInfo?) {
                 let newWins = s.windows.filter { w in
                     if let wid = w.windowId, !beforeWinIds.isEmpty { return !beforeWinIds.contains(wid) }
                     return !beforeWinRefs.contains(w.ref)
                 }
                 let newWinRefs = Set(newWins.map(\.ref))
                 var opened = !newWinRefs.isEmpty
+                var freshlyOpened = !newWinRefs.isEmpty
                 var prefixHit: UIElement?
+                var wordHit: UIElement?
                 for e in s.elements where e.ref != el.ref {
-                    if !beforeRefs.contains(e.ref) && popupContainerRoles.contains(e.role) { opened = true }
+                    let isNew = !beforeRefs.contains(e.ref)
+                    if isNew && popupContainerRoles.contains(e.role) {
+                        opened = true
+                        freshlyOpened = true
+                    }
                     guard e.enabled, itemRoles.contains(e.role) else { continue }
+                    let inNewWindow = e.windowRef.map(newWinRefs.contains) ?? false
+                    var underEl = false
+                    var underNewContainer = false
+                    var underMenuContainer = false
+                    var seen: Set<String> = [e.ref]
+                    var p = e.parentRef
+                    while let ref = p, seen.insert(ref).inserted {
+                        if ref == el.ref {
+                            underEl = true
+                            break
+                        }
+                        guard let parent = s.element(ref) else { break }
+                        if popupContainerRoles.contains(parent.role) {
+                            if isNew || !beforeRefs.contains(ref) { underNewContainer = true }
+                            if parent.role == "AXMenu" || parent.role == "AXMenuListPopup" { underMenuContainer = true }
+                        }
+                        p = parent.parentRef
+                    }
                     let isPopupItem: Bool = {
-                        if e.role == "AXMenuItem" { return true }
-                        if let w = e.windowRef, newWinRefs.contains(w) { return true }
-                        let isNew = !beforeRefs.contains(e.ref)
+                        if e.role == "AXMenuItem" || e.role == "AXMenuListOption" {
+                            return isNew || underEl || underNewContainer || inNewWindow
+                        }
+                        if inNewWindow { return true }
                         // Qt QComboBox keeps option AXStaticText children under the combo element even before opening;
                         // once a sibling popup dialog window opens, those children belong to the open popup list.
-                        guard isNew || !newWinRefs.isEmpty else { return false }
-                        var seen: Set<String> = [e.ref]
-                        var p = e.parentRef
-                        while let ref = p, seen.insert(ref).inserted {
-                            if ref == el.ref { return true }
-                            guard let parent = s.element(ref) else { break }
-                            if isNew && popupContainerRoles.contains(parent.role) { return true }
-                            p = parent.parentRef
+                        if isNew || !newWinRefs.isEmpty {
+                            return underEl || underNewContainer
                         }
-                        return false
+                        return underEl && underMenuContainer
                     }()
                     guard isPopupItem else { continue }
-                    opened = true
-                    let texts = [e.title, e.value, e.description, e.visibleText].compactMap { $0 }
+                    let rawTexts = [e.title, e.value, e.description, e.visibleText].compactMap { $0 }
+                    let texts = rawTexts
                         .map { Resolver.fold($0).trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
-                    if texts.contains(want) { return (true, e, newWins.first) }
+                    if isNew || inNewWindow || underNewContainer || !texts.isEmpty { opened = true }
+                    if isNew || inNewWindow || underNewContainer { freshlyOpened = true }
+                    if texts.contains(want) { return (true, freshlyOpened, e, newWins.first) }
                     if prefixHit == nil, texts.contains(where: { $0.hasPrefix(want) }) { prefixHit = e }
+                    if wordHit == nil, !want.isEmpty, rawTexts.contains(where: { WaitHub.mentions($0, targetValue) }) { wordHit = e }
                 }
-                return (opened, prefixHit, newWins.first)
+                return (opened, freshlyOpened, prefixHit ?? wordHit, newWins.first)
             }
 
             let preferClick = app.toolkit == "qt" || (el.frame != nil && !el.actions.contains("AXPress"))
@@ -1666,9 +1695,12 @@ extension TaskEngine {
                 }
             }
             guard let ((item, popupWindow), popSnap) = found else {
-                if let latest = try? await desktop.snapshot(app, options: SnapshotOptions()), popupStatus(in: latest).opened {
-                    _ = try? await perform(.key(KeyCombo(key: "escape")))
-                    throw DesktopError.failed("no option matching \"\(Self.quoted(targetValue))\" found in \(step.target?.description ?? el.role)")
+                if let latest = try? await desktop.snapshot(app, options: SnapshotOptions()) {
+                    let st = popupStatus(in: latest)
+                    if st.opened {
+                        if st.freshlyOpened { _ = try? await perform(.key(KeyCombo(key: "escape"))) }
+                        throw DesktopError.failed("no option matching \"\(Self.quoted(targetValue))\" found in \(step.target?.description ?? el.role)")
+                    }
                 }
                 return nil
             }
@@ -1710,17 +1742,47 @@ extension TaskEngine {
             }
             if app.toolkit == "qt", let pt = popupClickPoint {
                 chooseMode = try await perform(.click(pt), window: popupWindow?.windowId).mode
-            } else if item.role == "AXMenuItem" || item.actions.contains("AXPress") {
-                chooseMode = try await perform(.press(ElementHandle(snapshotId: popSnap.id, ref: item.ref))).mode
+            } else if item.role == "AXMenuItem" || item.role == "AXMenuListOption" || item.actions.contains("AXPress") {
+                let pressOutcome = try await perform(.press(ElementHandle(snapshotId: popSnap.id, ref: item.ref)))
+                if pressOutcome.honored == false, let pt = popupClickPoint {
+                    chooseMode = try await perform(.click(pt), window: popupWindow?.windowId).mode
+                } else {
+                    chooseMode = pressOutcome.mode
+                }
             } else if let pt = popupClickPoint {
                 chooseMode = try await perform(.click(pt), window: popupWindow?.windowId).mode
             } else {
                 chooseMode = try await perform(.press(ElementHandle(snapshotId: popSnap.id, ref: item.ref))).mode
             }
             run.stale = true
-            if let shownVal = try await valueTook(fingerprint, targetValue, handle: r.handle, run: run, since: chooseMark, readbackMs: 250)
-                .flatMap({ $0 ? nil : run.lastShownValue ?? "" }) {
-                throw DesktopError.failed("\(step.target?.description ?? "the combo box") shows \"\(Self.quoted(shownVal))\" after selecting \"\(Self.quoted(targetValue))\"")
+            let took = try await valueTook(fingerprint, targetValue, handle: r.handle, run: run, since: chooseMark, readbackMs: 250)
+            if took == false {
+                if el.role == "AXMenuButton" {
+                    // Some AXMenuButtons reflect their active choice in `title` (leaving `value` nil) or carry a static
+                    // action label whose popup simply closes once the chosen menu item fires.
+                    let liveEl: UIElement?
+                    if let h = r.handle, let refreshed = await desktop.refresh(h, app: app) {
+                        liveEl = refreshed
+                    } else if let fingerprint, let latest = try? await freshSnapshot(run) {
+                        liveEl = Resolver.find(fingerprint, in: latest)
+                    } else {
+                        liveEl = nil
+                    }
+                    if let liveEl {
+                        if WaitHub.shows(liveEl.title, targetValue) || WaitHub.shows(liveEl.description, targetValue) {
+                            return chooseMode
+                        }
+                        if (liveEl.value == nil || liveEl.value?.isEmpty == true) && (el.value == nil || el.value?.isEmpty == true)
+                            && liveEl.title == el.title {
+                            if let latest = try? await desktop.snapshot(app, options: SnapshotOptions()),
+                               !popupStatus(in: latest).freshlyOpened {
+                                return chooseMode
+                            }
+                        }
+                    }
+                }
+                let shownVal = run.lastShownValue ?? ""
+                throw DesktopError.failed("\(step.target?.description ?? el.role) shows \"\(Self.quoted(shownVal))\" after selecting \"\(Self.quoted(targetValue))\"")
             }
             return chooseMode
         }
@@ -2033,6 +2095,76 @@ extension TaskEngine {
                 value = TextEntryController.localizeNumericValue(value, fieldValue: el.value, role: el.role)
             }
             let typedOnly = step.action == .set && resolved?.element.map { el in run.snapshot.map { Self.mustBeTyped(el, app: app, in: $0) } ?? false } == true
+            if step.action == .set, let r = resolved, let el = r.element,
+               ["AXPopUpButton", "AXMenuButton"].contains(el.role) {
+                if let mode = try await choosePopupItem(r, value: value, fingerprint: fingerprint) {
+                    return mode
+                }
+                let web = run.snapshot.map { Self.inWebArea(el, $0) } ?? false
+                if let h = r.handle {
+                    let mark = waits.events(app)
+                    let o = try await perform(.setValue(h, value))
+                    if o.honored == true,
+                       try await valueTook(fingerprint, value, handle: h, run: run, since: mark, readbackMs: 250) != false {
+                        return o.mode
+                    }
+                    if o.honored != true,
+                       try await valueTook(fingerprint, value, handle: h, run: run, since: mark, readbackMs: 250) == true {
+                        return o.mode
+                    }
+                }
+                if el.role == "AXPopUpButton", web {
+                    // Web `<select>` popups whose native menu renders outside the app's AX tree: focus/click the
+                    // popup button, type the target value prefix + Return, and verify via `valueTook`.
+                    let typePrefix = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
+                    var openedByFocus = false
+                    var mode: DeliveryMode = .background
+                    if let h = r.handle, try await perform(.focus(h)).honored == true {
+                        openedByFocus = true
+                        mode = .accessibility
+                    } else if el.frame != nil {
+                        mode = try await perform(.click(try point())).mode
+                    } else if let h = r.handle {
+                        mode = try await perform(.press(h)).mode
+                    }
+                    await settleInput(run)
+                    let typeMark = waits.events(app)
+                    if !typePrefix.isEmpty {
+                        mode = try await perform(.type(typePrefix)).mode
+                    }
+                    run.stale = true
+                    if openedByFocus,
+                       try await valueTook(fingerprint, value, handle: r.handle, run: run, since: typeMark, readbackMs: 120) == true {
+                        return mode
+                    }
+                    let retMark = waits.events(app)
+                    mode = try await perform(.key(KeyCombo(key: "return"))).mode
+                    run.stale = true
+                    if try await valueTook(fingerprint, value, handle: r.handle, run: run, since: retMark, readbackMs: 300) == true {
+                        return mode
+                    }
+                    if openedByFocus, el.frame != nil {
+                        _ = try await perform(.click(try point()))
+                        await settleInput(run)
+                        if !typePrefix.isEmpty {
+                            _ = try await perform(.type(typePrefix))
+                        }
+                        let ret2Mark = waits.events(app)
+                        mode = try await perform(.key(KeyCombo(key: "return"))).mode
+                        run.stale = true
+                        if try await valueTook(fingerprint, value, handle: r.handle, run: run, since: ret2Mark, readbackMs: 300) == true {
+                            return mode
+                        }
+                    }
+                    let shown = run.lastShownValue ?? ""
+                    throw DesktopError.failed("\(step.target?.description ?? "the popup button") shows \"\(Self.quoted(shown))\" after selecting \"\(Self.quoted(value))\"")
+                }
+                if let shown = run.lastShownValue, !shown.isEmpty, !WaitHub.shows(shown, value) {
+                    throw DesktopError.failed("\(step.target?.description ?? el.role) shows \"\(Self.quoted(shown))\" after selecting \"\(Self.quoted(value))\"")
+                }
+                let hint = run.snapshot.flatMap { s in step.target.flatMap { TargetHints.focusHint(for: $0, in: s) } } ?? ""
+                throw DesktopError.failed("\(step.target?.description ?? el.role) did not open a selectable menu for \"\(Self.quoted(value))\"\(hint)")
+            }
             var comboAlreadyFocused = false
             if step.action == .set, let r = resolved, let el = r.element, el.role == "AXComboBox" {
                 let web = run.snapshot.map { Self.inWebArea(el, $0) } ?? false
@@ -2068,10 +2200,128 @@ extension TaskEngine {
                 if o.honored == true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark, probeFirst: true) != false { return o.mode }
                 if o.honored != true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark, probeFirst: true) == true { return o.mode }
             }
+            if step.action == .set, let r = resolved, let el = r.element, el.role == "AXSlider" {
+                guard let target = Self.parseSliderNumber(value) else {
+                    throw DesktopError.failed("\(step.target?.description ?? "the slider") requires a numeric value, got \"\(Self.quoted(value))\"")
+                }
+                _ = try point()
+                guard let frame = el.frame, !frame.isEmpty else {
+                    throw DesktopError.failed("\(step.target?.description ?? "the slider") has no readable frame for proportional adjustment")
+                }
+                let bounds = Self.sliderBounds(target: target, currentValue: el.value)
+                let frac = max(0.0, min(1.0, (target - bounds.min) / max(1e-9, bounds.max - bounds.min)))
+                let clickPt = Self.sliderClickPoint(frame: frame, fraction: frac)
+                let clickMark = waits.events(app)
+                var mode = try await perform(.click(clickPt)).mode
+                run.stale = true
+                let initialTook = try await valueTook(fingerprint, value, handle: r.handle, run: run, since: clickMark, readbackMs: 150)
+                if initialTook != false { return mode }
+                var shownStr = run.lastShownValue
+                if shownStr == nil, let h = r.handle, let live = await desktop.refresh(h, app: app) {
+                    shownStr = TextEntryController.effectiveControlValue(live)
+                }
+                if var cur = Self.parseSliderNumber(shownStr), !WaitHub.shows(shownStr, value) {
+                    var prevVal: Double?
+                    var focusedForArrows = false
+                    for _ in 0..<8 {
+                        try OperationContext.checkLive()
+                        let diff = target - cur
+                        if abs(diff) < 1e-9 || WaitHub.shows(shownStr, value) { return mode }
+                        let arrow = diff > 0 ? "right" : "left"
+                        let keyMark = waits.events(app)
+                        mode = try await perform(.key(KeyCombo(key: arrow))).mode
+                        run.stale = true
+                        if try await valueTook(fingerprint, value, handle: r.handle, run: run, since: keyMark, readbackMs: 0) == true {
+                            return mode
+                        }
+                        let nextShown = run.lastShownValue
+                        guard let nextVal = Self.parseSliderNumber(nextShown) else { break }
+                        if nextVal == cur {
+                            if !focusedForArrows, let h = r.handle {
+                                focusedForArrows = true
+                                _ = try? await perform(.focus(h))
+                                continue
+                            }
+                            break
+                        }
+                        // Avoid thrashing back and forth if the slider's step granularity cannot represent `target`.
+                        if let prev = prevVal, nextVal == prev { break }
+                        prevVal = cur
+                        cur = nextVal
+                        shownStr = nextShown
+                    }
+                }
+                let finalShown = run.lastShownValue ?? shownStr ?? ""
+                throw DesktopError.failed("\(step.target?.description ?? "the slider") shows \"\(Self.quoted(finalShown))\" after setting \"\(Self.quoted(value))\"")
+            }
+            var typePreference = preference
             if let r = resolved, !comboAlreadyFocused, step.action == .set || !(r.element?.focused ?? false) {
-                let (focused, cell) = try await takeKeyboard(r, fingerprint: fingerprint)
+                var (focused, cell) = try await takeKeyboard(r, fingerprint: fingerprint)
                 selectedCell = cell
                 await settleInput(run)
+                if step.action == .type, let el = r.element, el.role == "AXTextField", !el.focused, Self.isNavigableURLInput(value) {
+                    func matchesURLField(_ live: UIElement) -> Bool {
+                        if live.ref == el.ref || Self.sameField(live, el) { return true }
+                        guard Self.isTextInput(live), live.windowRef == nil || el.windowRef == nil || live.windowRef == el.windowRef else { return false }
+                        if let id = el.identifier, !id.isEmpty, live.identifier == id { return true }
+                        let elNames = Set(el.names.map(Resolver.fold).filter { !$0.isEmpty })
+                        return !elNames.isEmpty && live.names.contains(where: { elNames.contains(Resolver.fold($0)) })
+                    }
+                    func fieldHasLiveFocus() async -> Bool {
+                        if let h = r.handle, let live = await desktop.refresh(h, app: app), live.focused { return true }
+                        if let liveFocused = await desktop.focusedElement(app), matchesURLField(liveFocused) { return true }
+                        return false
+                    }
+                    var liveFocused = await fieldHasLiveFocus()
+                    if !focused || !liveFocused {
+                        focused = false
+                        // Retry 1: browser standard address-bar shortcut (`cmd+l`) under current delivery preference.
+                        let bgMark = waits.events(app)
+                        _ = try? await perform(.key(KeyCombo(key: "l", modifiers: [.command])))
+                        _ = await waits.quiet(app, since: bgMark, quietMs: 40, minMs: 15, firstEventMs: 150, maxMs: 250)
+                        liveFocused = await fieldHasLiveFocus()
+                        if liveFocused {
+                            focused = true
+                            run.stale = true
+                        }
+                        // Retry 2: foreground `cmd+l` brings the browser key and selects the address bar cleanly.
+                        if !focused, preference != .foreground {
+                            let fgKeyMark = waits.events(app)
+                            _ = try? await perform(.key(KeyCombo(key: "l", modifiers: [.command])), .foreground)
+                            _ = await waits.quiet(app, since: fgKeyMark, quietMs: 40, minMs: 15, firstEventMs: 150, maxMs: 250)
+                            liveFocused = await fieldHasLiveFocus()
+                            if liveFocused {
+                                focused = true
+                                typePreference = .foreground
+                                run.stale = true
+                            }
+                        }
+                        // Retry 3: foreground AX focus on the target address field.
+                        if !focused, let h = r.handle {
+                            let fgFocusMark = waits.events(app)
+                            let fgFocus = try await perform(.focus(h), .foreground)
+                            _ = await waits.quiet(app, since: fgFocusMark, quietMs: 30, minMs: 15, firstEventMs: 120, maxMs: 200)
+                            liveFocused = await fieldHasLiveFocus()
+                            if fgFocus.honored == true || liveFocused {
+                                focused = true
+                                typePreference = .foreground
+                                run.stale = true
+                            }
+                        }
+                        // Retry 4: foreground pointer click on the address field.
+                        if !focused, el.frame != nil {
+                            let fgClickMark = waits.events(app)
+                            _ = try? await perform(.click(try point()), .foreground)
+                            _ = await waits.quiet(app, since: fgClickMark, quietMs: 40, minMs: 15, firstEventMs: 150, maxMs: 250)
+                            liveFocused = await fieldHasLiveFocus()
+                            if liveFocused {
+                                focused = true
+                                typePreference = .foreground
+                                run.stale = true
+                            }
+                        }
+                    }
+                }
                 if !focused, step.action == .set, r.element?.role == "AXComboBox",
                    let mode = try await choosePopupItem(r, value: value, fingerprint: fingerprint) {
                     return mode
@@ -2129,7 +2379,7 @@ extension TaskEngine {
             let typed = waits.events(app)
             let mode: DeliveryMode
             do {
-                mode = try await perform(.type(value)).mode
+                mode = try await perform(.type(value), typePreference).mode
             } catch DesktopError.notDelivered(let reason) where replacing != nil {
                 throw DesktopError.failed(reason)
             }
@@ -2370,6 +2620,60 @@ extension TaskEngine {
         case .escalate, .call, .app, .conditional:
             return nil
         }
+    }
+
+    /// Parses a finite numeric target or readback for an `AXSlider`, accepting plain numbers and single-unit strings
+    /// (e.g. `"75"`, `"75%"`, `"0.5"`, `"75,5"`).
+    static func parseSliderNumber(_ raw: String?) -> Double? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let direct = Double(trimmed), direct.isFinite { return direct }
+        let readings = WaitHub.unitNumberReadings(trimmed).readings
+        guard !readings.isEmpty else { return nil }
+        if readings.count == 1, let only = readings.first {
+            let d = NSDecimalNumber(decimal: only).doubleValue
+            return d.isFinite ? d : nil
+        }
+        let dotStripped = trimmed.replacingOccurrences(of: ",", with: ".")
+        if let direct = Double(dotStripped), direct.isFinite { return direct }
+        if let first = readings.first {
+            let d = NSDecimalNumber(decimal: first).doubleValue
+            return d.isFinite ? d : nil
+        }
+        return nil
+    }
+
+    /// Infers slider `[min, max]` bounds: uses `0...1` only when `0 <= target <= 1` with `target != 0 && target != 1`
+    /// and the current value shows a decimal in `0...1`; otherwise defaults to `0...100`.
+    static func sliderBounds(target: Double, currentValue: String?) -> (min: Double, max: Double) {
+        if target > 0, target < 1,
+           let curRaw = currentValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           curRaw.contains(".") || curRaw.contains(","),
+           let cur = parseSliderNumber(curRaw), cur >= 0, cur <= 1 {
+            return (0.0, 1.0)
+        }
+        return (0.0, 100.0)
+    }
+
+    /// Proportional click point inside a slider track (`horizontal` when `width >= height`, `vertical` when `height > width`).
+    static func sliderClickPoint(frame: ScreenRect, fraction: Double) -> ScreenPoint {
+        let clamped = max(0.0, min(1.0, fraction))
+        if frame.height > frame.width {
+            let inset = min(6.0, frame.height * 0.05)
+            let span = max(0.0, frame.height - 2.0 * inset)
+            return ScreenPoint(x: frame.center.x, y: frame.maxY - inset - clamped * span)
+        }
+        let inset = min(6.0, frame.width * 0.05)
+        let span = max(0.0, frame.width - 2.0 * inset)
+        return ScreenPoint(x: frame.minX + inset + clamped * span, y: frame.center.y)
+    }
+
+    /// True when typed text ends with a newline and begins with an HTTP(S) URL (browser address bar navigation).
+    static func isNavigableURLInput(_ value: String) -> Bool {
+        guard value.hasSuffix("\n") || value.hasSuffix("\r") else { return false }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
     }
 
     /// Resolves a `hover` step's dwell duration in milliseconds (default `300` ms, clamped to `0...10_000` ms).

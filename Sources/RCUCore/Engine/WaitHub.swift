@@ -789,10 +789,24 @@ public final class WaitHub: @unchecked Sendable {
         }
     }
 
+    /// Matches a window against `pattern`, falling back to a direct unanchored case-insensitive regex match when
+    /// `Resolver.foldPattern(pattern)` drops every character (e.g. a bare `"."` regex wildcard stripped by `edgeMarks`).
+    static func windowMatches(_ pattern: String, _ w: WindowInfo) -> Bool {
+        if Resolver.windowMatches(pattern, w) { return true }
+        guard !pattern.isEmpty, Resolver.foldPattern(pattern).isEmpty,
+              let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return false
+        }
+        let names = [w.title, w.subrole ?? "", w.role]
+        return names.contains { name in
+            !name.isEmpty && re.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil
+        }
+    }
+
     static func windowListed(_ c: Condition, _ snap: Snapshot) -> Bool {
         switch c {
         case .windowAppears(let pattern), .windowGone(let pattern):
-            return snap.windows.contains { Resolver.windowMatches(pattern, $0) }
+            return snap.windows.contains { Self.windowMatches(pattern, $0) }
         case .exists(let t), .gone(let t):
             return windowRef(t).map { ref in snap.windows.contains { $0.ref == ref } } ?? false
         default:
@@ -813,7 +827,7 @@ public final class WaitHub: @unchecked Sendable {
         switch part {
         case .windowGone(let pattern):
             guard let seed else { return nil }
-            let matched = seed.windows.filter { Resolver.windowMatches(pattern, $0) }
+            let matched = seed.windows.filter { Self.windowMatches(pattern, $0) }
             guard !matched.isEmpty else { return nil }
             let ids = matched.compactMap(\.windowId)
             return ids.count == matched.count ? ids : nil
