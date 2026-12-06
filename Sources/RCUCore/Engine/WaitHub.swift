@@ -30,6 +30,10 @@ public final class WaitHub: @unchecked Sendable {
     var decorate: (@Sendable (inout Snapshot) -> Void)?
     /// Optional lookup for the active persisted `CanvasFrame` of an app (for `canvas`/`r#` color & OCR checks).
     var activeCanvas: (@Sendable (AppRef) -> CanvasFrame?)?
+    /// Called once a watched file's fresh write (`FileStamp.written(before:now:)`) has settled.
+    var onFileWriteVerified: (@Sendable (String, FileStamp) -> Void)?
+    /// Lookup returning the last `FileStamp` proven written earlier on the same `TaskEngine` session (used only in `act` mode).
+    var sessionWrittenFile: (@Sendable (String) -> FileStamp?)?
     private let lock = NSLock()
     private var eventCounts: [Int32: Int] = [:]
     /// Each app's notification count at its last notification of changed content, focus, and of a window coming or going.
@@ -435,17 +439,18 @@ public final class WaitHub: @unchecked Sendable {
     /// One evaluation of a deterministic condition against the current UI. A window missing from a window list that
     /// was cut short counts as absent only after a full snapshot confirmed it, when that absence would make the
     /// condition hold.
-    public func evaluate(_ c: Condition, app: AppRef, canvas: CanvasFrame? = nil) async -> Bool {
+    public func evaluate(_ c: Condition, app: AppRef, canvas: CanvasFrame? = nil, allowSessionWrittenFiles: Bool = false) async -> Bool {
         guard c.isDeterministic else { return false }
         var bound: [Int: ElementHandle] = [:]
-        return await look(c.parts, app: app, bound: &bound, quick: true, everyWindow: false, canvas: canvas).met
+        return await look(c.parts, app: app, bound: &bound, quick: true, everyWindow: false, canvas: canvas,
+                          allowSessionWrittenFiles: allowSessionWrittenFiles).met
     }
 
     /// Evaluates all parts at one instant on at most one snapshot. File and frontmost parts need no UI and go first.
     /// With `quick`, a part bound to an element reads that element alone and window parts read the window list alone;
     /// whatever that leaves undecided is settled on one full snapshot, which also binds the elements it finds.
     func look(_ parts: [Condition], app: AppRef, bound: inout [Int: ElementHandle], quick: Bool, everyWindow: Bool = false,
-              goneWindowIds: [Int: [UInt32]] = [:], canvas: CanvasFrame? = nil) async -> Verdict {
+              goneWindowIds: [Int: [UInt32]] = [:], canvas: CanvasFrame? = nil, allowSessionWrittenFiles: Bool = false) async -> Verdict {
         var open: [Int] = []
         var notYet: Condition?
         var unreadablePart: (Condition, String)?
@@ -455,7 +460,7 @@ public final class WaitHub: @unchecked Sendable {
         for (i, part) in parts.enumerated() {
             switch part {
             case .fileExists, .fileContains, .frontmost:
-                let file = await holdsWithoutUI(part)
+                let file = await holdsWithoutUI(part, allowSessionWrittenFiles: allowSessionWrittenFiles)
                 if !file.holds { return Verdict(met: false, unmet: part, note: file.note) }
             case .styled(.none, let text, let traits):
                 let style = try? await desktop.textStyle(app, element: nil, text: text)
@@ -547,7 +552,8 @@ public final class WaitHub: @unchecked Sendable {
         var unproven: Condition?
         for i in open {
             let part = parts[i]
-            let outcome = await evaluatePart(part, in: snap, front: front, app: app, list: &list, canvas: canvas)
+            let outcome = await evaluatePart(part, in: snap, front: front, app: app, list: &list, canvas: canvas,
+                                             allowSessionWrittenFiles: allowSessionWrittenFiles)
             if outcome.holds { continue }
             if let why = outcome.unreadable {
                 if outcome.deferUnreadable {
@@ -577,7 +583,7 @@ public final class WaitHub: @unchecked Sendable {
     }
 
     private func evaluatePart(_ part: Condition, in snap: Snapshot, front: Snapshot?, app: AppRef,
-                              list: inout Snapshot??, canvas: CanvasFrame? = nil) async -> PartOutcome {
+                              list: inout Snapshot??, canvas: CanvasFrame? = nil, allowSessionWrittenFiles: Bool = false) async -> PartOutcome {
         if (snap.truncated || snap.unanswered), Self.holdsByAbsence(part, snap) {
             // A window list read by itself is complete even when the element walk was cut.
             if Self.isWindowPart(part) {
@@ -594,7 +600,7 @@ public final class WaitHub: @unchecked Sendable {
         }
         switch part {
         case .fileExists, .fileContains, .frontmost:
-            let file = await holdsWithoutUI(part)
+            let file = await holdsWithoutUI(part, allowSessionWrittenFiles: allowSessionWrittenFiles)
             return PartOutcome(holds: file.holds, note: file.note)
         case .windowAppears, .windowGone:
             return PartOutcome(holds: Self.windowHolds(part, snap))
@@ -624,7 +630,8 @@ public final class WaitHub: @unchecked Sendable {
             }
         case .all(let cs):
             for sub in cs {
-                let r = await evaluatePart(sub, in: snap, front: front, app: app, list: &list, canvas: canvas)
+                let r = await evaluatePart(sub, in: snap, front: front, app: app, list: &list, canvas: canvas,
+                                           allowSessionWrittenFiles: allowSessionWrittenFiles)
                 if !r.holds { return r }
             }
             return PartOutcome(holds: true)
@@ -632,7 +639,8 @@ public final class WaitHub: @unchecked Sendable {
             var firstUnproven: PartOutcome?
             var firstUnreadable: PartOutcome?
             for sub in cs {
-                let r = await evaluatePart(sub, in: snap, front: front, app: app, list: &list, canvas: canvas)
+                let r = await evaluatePart(sub, in: snap, front: front, app: app, list: &list, canvas: canvas,
+                                           allowSessionWrittenFiles: allowSessionWrittenFiles)
                 if r.holds { return PartOutcome(holds: true) }
                 if r.unreadable != nil, firstUnreadable == nil { firstUnreadable = r }
                 if r.unproven, firstUnproven == nil { firstUnproven = r }
@@ -656,7 +664,8 @@ public final class WaitHub: @unchecked Sendable {
                 }
                 return PartOutcome(holds: !Self.windowHolds(inner, snap))
             }
-            let r = await evaluatePart(inner, in: snap, front: front, app: app, list: &list, canvas: canvas)
+            let r = await evaluatePart(inner, in: snap, front: front, app: app, list: &list, canvas: canvas,
+                                       allowSessionWrittenFiles: allowSessionWrittenFiles)
             if r.unproven { return PartOutcome(holds: false, unproven: true, firm: false) }
             if let why = r.unreadable { return PartOutcome(holds: false, unreadable: why, firm: false) }
             return PartOutcome(holds: !r.holds)
@@ -718,23 +727,33 @@ public final class WaitHub: @unchecked Sendable {
         return (whole, unread)
     }
 
-    private func holdsWithoutUI(_ c: Condition) async -> (holds: Bool, note: String?) {
+    private func holdsWithoutUI(_ c: Condition, allowSessionWrittenFiles: Bool = false) async -> (holds: Bool, note: String?) {
         switch c {
         case .fileExists(let path):
             // A file the operation watches must have been written since it started; an older copy proves nothing. An
             // app that writes in place shows the file long before it is whole, so a write counts once it has stopped.
             if let before = OperationContext.current?.files.baseline(path) {
                 guard let now = desktop.fileStamp(path) else { return (false, nil) }
+                if FileStamp.written(before: before, now: now) {
+                    if Self.writeSettled(now, quietMs: quietMs(path, now)) {
+                        if (now.size ?? 0) > 0 { onFileWriteVerified?(path, now) }
+                        return (true, nil)
+                    }
+                    return (false, "the file was still being written")
+                }
+                // Explicit `act` idempotence on no-op re-saves: only files whose fresh write was proven earlier on
+                // this same `TaskEngine` instance (non-empty and matching exact stamp) may satisfy `fileExists`.
+                if allowSessionWrittenFiles, let prior = sessionWrittenFile?(path), (now.size ?? 0) > 0, now == prior {
+                    return (true, nil)
+                }
                 // An older copy is there: said so, since "no such file" is what the wait would otherwise seem to mean.
-                guard FileStamp.written(before: before, now: now) else { return (false, "the file exists, but this call has not written it") }
-                if Self.writeSettled(now, quietMs: quietMs(path, now)) { return (true, nil) }
-                return (false, "the file was still being written")
+                return (false, "the file exists, but this call has not written it")
             }
             return (desktop.fileExists(path), nil)
         case .fileContains(let path, let text):
             // What an older copy holds proves nothing either: the file is read once the operation has written it.
             if OperationContext.current?.files.baseline(path) != nil {
-                let written = await holdsWithoutUI(.fileExists(path))
+                let written = await holdsWithoutUI(.fileExists(path), allowSessionWrittenFiles: allowSessionWrittenFiles)
                 guard written.holds else { return written }
             }
             return (desktop.fileText(path).map { GoalContract.contains($0, text) } ?? false, nil)
@@ -1302,7 +1321,7 @@ public final class WaitHub: @unchecked Sendable {
         case .check: return .visual
         case .exists(let t), .gone(let t), .colorIs(let t, _), .regionColor(let t, _): return t.hasNoVisualQuery ? .state : .visual
         case .ocrContains(let t, _), .visualMatch(let t, _, _): return (t?.hasNoVisualQuery ?? true) ? .state : .visual
-        case .any(let cs):
+        case .all(let cs), .any(let cs):
             if cs.contains(where: { stage($0) == .visual }) { return .visual }
             if cs.contains(where: { stage($0) == .pixels }) { return .pixels }
             return .state
@@ -1334,7 +1353,7 @@ public final class WaitHub: @unchecked Sendable {
     public func wait(_ c: Condition, app: AppRef, timeoutMs: Int, regionWatch: (any RegionWatch)? = nil, unwatched: Unwatched? = nil,
                      gatesIrreversible: Bool = false, settleMs: Double? = nil, since mark: Int? = nil,
                      from seed: Snapshot? = nil, otherWindowSettleMs: Double? = nil, everyWindow: Bool = false,
-                     silentDropMs: Double? = nil, canvas: CanvasFrame? = nil) async -> Outcome {
+                     silentDropMs: Double? = nil, canvas: CanvasFrame? = nil, allowSessionWrittenFiles: Bool = false) async -> Outcome {
         let start = DispatchTime.now()
         func elapsed() -> Double { Self.ms(since: start) }
         let parts = c.parts
@@ -1347,7 +1366,8 @@ public final class WaitHub: @unchecked Sendable {
         var snapshot: Snapshot?
         if !state.isEmpty {
             let o = await awaitState(state, of: c, app: app, timeoutMs: timeoutMs, settleMs: settleMs, mark: mark, seed: seed, start: start,
-                                     otherWindowSettleMs: otherWindowSettleMs, everyWindow: everyWindow, silentDropMs: silentDropMs, canvas: canvas)
+                                     otherWindowSettleMs: otherWindowSettleMs, everyWindow: everyWindow, silentDropMs: silentDropMs,
+                                     canvas: canvas, allowSessionWrittenFiles: allowSessionWrittenFiles)
             guard o.satisfied else { return o }
             snapshot = later.isEmpty ? o.snapshot : nil
         }
@@ -1393,7 +1413,7 @@ public final class WaitHub: @unchecked Sendable {
 
     private func awaitState(_ parts: [Condition], of c: Condition, app: AppRef, timeoutMs: Int, settleMs: Double?, mark: Int?,
                             seed: Snapshot?, start: DispatchTime, otherWindowSettleMs: Double? = nil, everyWindow: Bool = false,
-                            silentDropMs: Double? = nil, canvas: CanvasFrame? = nil) async -> Outcome {
+                            silentDropMs: Double? = nil, canvas: CanvasFrame? = nil, allowSessionWrittenFiles: Bool = false) async -> Outcome {
         func elapsed() -> Double { Self.ms(since: start) }
         func met(_ v: Verdict) -> Outcome { Outcome(satisfied: true, ms: elapsed(), usage: [], detail: nil, snapshot: v.snapshot) }
         await listen(app)
@@ -1412,7 +1432,8 @@ public final class WaitHub: @unchecked Sendable {
         // The settle clock runs from changed content only: activation and focus follow from delivering the input.
         var content = contentEvents(app)
         var lastChange: Double? = mark.map { content > $0 } == true ? 0 : nil
-        var verdict = await look(parts, app: app, bound: &bound, quick: true, everyWindow: everyWindow, goneWindowIds: goneWindowIds, canvas: canvas)
+        var verdict = await look(parts, app: app, bound: &bound, quick: true, everyWindow: everyWindow, goneWindowIds: goneWindowIds,
+                                 canvas: canvas, allowSessionWrittenFiles: allowSessionWrittenFiles)
         if verdict.met { return met(verdict) }
         var lastLook = elapsed()
         var lastFirm = verdict.firm ? lastLook : 0
@@ -1423,7 +1444,8 @@ public final class WaitHub: @unchecked Sendable {
         // A "not yet" that rests on cheap evidence alone is confirmed on a full snapshot before the wait gives up.
         func gaveUp(attachFreshSnapshot: Bool = false, _ why: (Condition) -> String) async -> Outcome {
             if !verdict.firm {
-                verdict = await look(parts, app: app, bound: &bound, quick: false, everyWindow: everyWindow, canvas: canvas)
+                verdict = await look(parts, app: app, bound: &bound, quick: false, everyWindow: everyWindow,
+                                     canvas: canvas, allowSessionWrittenFiles: allowSessionWrittenFiles)
                 if verdict.met { return met(verdict) }
             }
             var detail = why(verdict.unmet ?? c)
@@ -1478,7 +1500,8 @@ public final class WaitHub: @unchecked Sendable {
             if windowNews || (eventDriven && sinceLook >= gapMs) || sinceLook >= pollMs {
                 judged = events(app)
                 if eventDriven || windowNews { walkPollIndex = 0 } else if walked { walkPollIndex = min(walkPollIndex + 1, Self.walkPollSchedule.count - 1) }
-                verdict = await look(parts, app: app, bound: &bound, quick: !windowNews && elapsed() - lastFirm < Self.confirmAfterMs, everyWindow: everyWindow, goneWindowIds: goneWindowIds, canvas: canvas)
+                verdict = await look(parts, app: app, bound: &bound, quick: !windowNews && elapsed() - lastFirm < Self.confirmAfterMs, everyWindow: everyWindow,
+                                     goneWindowIds: goneWindowIds, canvas: canvas, allowSessionWrittenFiles: allowSessionWrittenFiles)
                 if verdict.met { return met(verdict) }
                 lastLook = elapsed()
                 if verdict.firm {
@@ -1495,7 +1518,8 @@ public final class WaitHub: @unchecked Sendable {
             }
             if let silentDropMs, let mark, seen == mark, lastChange == nil, !Self.isFilePart(verdict.unmet), elapsed() >= silentDropMs {
                 // Take a fresh complete snapshot at/after tAct + 2000 ms for background-drop reuse.
-                verdict = await look(parts, app: app, bound: &bound, quick: false, everyWindow: everyWindow, canvas: canvas)
+                verdict = await look(parts, app: app, bound: &bound, quick: false, everyWindow: everyWindow,
+                                     canvas: canvas, allowSessionWrittenFiles: allowSessionWrittenFiles)
                 if verdict.met { return met(verdict) }
                 return await gaveUp(attachFreshSnapshot: true) { "the app stayed silent for \(Int(silentDropMs)) ms without \($0)" }
             }

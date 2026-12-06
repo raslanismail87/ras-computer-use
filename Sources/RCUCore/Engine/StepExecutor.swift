@@ -869,11 +869,13 @@ extension TaskEngine {
             run.typingTarget = nil
             run.replacing = nil
             run.replacingHandle = nil
+            clearExplicitCoordClick(for: run)
             run.lastActionEventMark = waits.events(nextApp)
             run.target?.noteLastAction(mark: run.lastActionEventMark, inputPending: false, mode: nil, verified: false, app: nextApp)
             if let e = rawStep.expect {
                 let o = await run.measureWait {
-                    await waits.wait(e, app: nextApp, timeoutMs: min(rawStep.timeoutMs ?? 3000, max(200, run.remainingMs)))
+                    await waits.wait(e, app: nextApp, timeoutMs: min(rawStep.timeoutMs ?? 3000, max(200, run.remainingMs)),
+                                     allowSessionWrittenFiles: run.explicit)
                 }
                 if !o.satisfied {
                     let detail = o.detail ?? "\(e) not met"
@@ -1419,7 +1421,8 @@ extension TaskEngine {
                                  otherWindowSettleMs: step.timeoutMs == nil && ![.launch, .activate].contains(step.action) ? Self.otherWindowSettleMs : nil,
                                  everyWindow: Self.actedElsewhere(resolved, in: snap),
                                  silentDropMs: silentDropMs,
-                                 canvas: run.activeCanvas ?? shown.canvas(for: run.app))
+                                 canvas: run.activeCanvas ?? shown.canvas(for: run.app),
+                                 allowSessionWrittenFiles: run.explicit)
             }
             if o.judgeUnavailable { run.visualUnavailable = true }
             if o.satisfied, o.unobserved { unobservedNote = o.detail }
@@ -1517,6 +1520,19 @@ extension TaskEngine {
             await settleNewTabOrWindow(run, since: waitEventMark)
         }
         // A step whose own check held is not one that showed nothing.
+        if run.explicit {
+            if [.click, .dclick].contains(step.action), let target = step.target,
+               target.relative != nil || target.mark != nil || target.point != nil || Self.isVisualMarkRef(target.ref),
+               let pt = resolved?.point {
+                let winRef = resolved?.element?.windowRef
+                    ?? resolved?.containerWindow
+                    ?? Self.targetWindow(target, resolved: resolved, in: snap, planning: run.planningSnapshot)?.ref
+                    ?? snap.windows.first(where: { $0.frame?.contains(pt) == true })?.ref
+                noteExplicitCoordClick(for: run, point: pt, windowRef: winRef)
+            } else if [.click, .dclick, .focus, .press, .launch, .openFile].contains(step.action) {
+                clearExplicitCoordClick(for: run)
+            }
+        }
         let readSuffix = run.lastReadPreview.map { " (= \"\($0)\")" } ?? ""
         run.lastReadPreview = nil
         record(unobservedNote.map { "ok (not observable: \($0))" } ?? (receipt == .uncertain && !expectationMet ? "ok (no effect seen yet)" : "ok" + readSuffix), mode)
@@ -2438,7 +2454,8 @@ extension TaskEngine {
                 await settleInput(run)
                 let snap = try? await freshSnapshot(run)
                 guard let snap, let editor = Self.focusedElement(snap), Self.isTextInput(editor) else {
-                    if run.explicit, let snap, let w = snap.windows.first(where: \.isFocused)?.ref, ObservationRenderer.drawnWindows(snap).contains(w) {
+                    if run.explicit, let snap,
+                       Self.allowsExplicitSelectAllBeforeType(in: snap, lastCoordClick: explicitCoordClick(for: run)) {
                         return try await perform(.key(combo)).mode
                     }
                     throw DesktopError.refused("cmd+a before typing needs a text field with keyboard focus, and none has it")
@@ -2620,6 +2637,67 @@ extension TaskEngine {
         case .escalate, .call, .app, .conditional:
             return nil
         }
+    }
+
+    /// Roles of standard AX text fields that normally expose keyboard focus.
+    private static let standardTextFieldRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField"]
+
+    /// Standard non-text interactive controls whose focus indicates a regular widget rather than an opaque container.
+    private static let standardNonContainerFocusedRoles: Set<String> = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton",
+        "AXTab", "AXSlider", "AXLink", "AXDisclosureTriangle", "AXSwitch",
+    ]
+
+    /// True when `w` is an open, walked, on-screen non-main popup, floating panel, or dialog window.
+    static func isOpenNonMainPopupOrDialog(_ w: WindowInfo, in snap: Snapshot) -> Bool {
+        guard !w.isMain, w.walked, w.placement == nil else { return false }
+        if ["AXPopover", "AXSheet", "AXMenu", "AXDialog"].contains(w.role) { return true }
+        if let sub = w.subrole,
+           ["AXDialog", "AXSystemDialog", "AXFloatingWindow", "AXSystemFloatingWindow", "AXUnknown", "AXPopover"].contains(sub) {
+            return true
+        }
+        if w.subrole != "AXStandardWindow" {
+            if w.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+            if snap.elements.contains(where: { $0.windowRef == w.ref && ["AXMenu", "AXMenuItem", "AXPopover"].contains($0.role) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Explicit `act` allowance for `cmd+a` before untargeted `type` when AX reports no focused text input:
+    /// (a) the focused window is custom-drawn (`ObservationRenderer.drawnWindows`),
+    /// (b) an open non-main popup/floating/dialog window has zero `AXTextField`/`AXTextArea`/`AXSearchField` elements, or
+    /// (c) an earlier step in this explicit run clicked a coordinate/mark target, focus is nil or a non-standard container,
+    ///     and no `AXTextField`/`AXTextArea`/`AXSearchField` sits at that clicked point.
+    static func allowsExplicitSelectAllBeforeType(
+        in snap: Snapshot,
+        lastCoordClick: (point: ScreenPoint, windowRef: String?)?
+    ) -> Bool {
+        if let w = snap.windows.first(where: \.isFocused)?.ref, ObservationRenderer.drawnWindows(snap).contains(w) {
+            return true
+        }
+        guard !snap.truncated, !snap.unanswered else { return false }
+        let hasOpaquePopup = snap.windows.contains { w in
+            guard isOpenNonMainPopupOrDialog(w, in: snap) else { return false }
+            return !snap.elements.contains { $0.windowRef == w.ref && standardTextFieldRoles.contains($0.role) }
+        }
+        if hasOpaquePopup { return true }
+        if let click = lastCoordClick {
+            let focused = focusedElement(snap)
+            let focusIsNilOrNonStandardContainer = focused.map {
+                !standardNonContainerFocusedRoles.contains($0.role) && !isTextInput($0)
+            } ?? true
+            if focusIsNilOrNonStandardContainer {
+                let textFieldAtPoint = snap.elements.contains { el in
+                    guard standardTextFieldRoles.contains(el.role), let frame = el.frame, frame.contains(click.point) else { return false }
+                    if let wRef = click.windowRef, let elW = el.windowRef, elW != wRef { return false }
+                    return true
+                }
+                if !textFieldAtPoint { return true }
+            }
+        }
+        return false
     }
 
     /// Parses a finite numeric target or readback for an `AXSlider`, accepting plain numbers and single-unit strings

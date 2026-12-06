@@ -1077,44 +1077,116 @@ public enum PlanDSL {
 
     // MARK: Expectations
 
+    private static let maxConditionDepth = 8
+
     public static func parseCondition(_ raw: String) throws -> Condition? {
+        try parseCondition(raw, depth: 0)
+    }
+
+    private static func parseCondition(_ raw: String, depth: Int) throws -> Condition? {
+        guard depth <= maxConditionDepth else {
+            throw LineError("condition parentheses nested too deeply (max \(maxConditionDepth))")
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty { return nil }
-        let orParts = splitAllOutsideQuotes(trimmed, separator: " or ")
+        let orParts = try splitConditionOutsideQuotesAndParens(trimmed, separator: " or ")
         guard orParts.count <= maxOrBranches else { throw LineError("at most \(maxOrBranches) conditions may be joined with 'or'") }
         var branches: [Condition] = []
         for orPart in orParts {
-            let andParts = splitAllOutsideQuotes(orPart, separator: " and ")
+            let andParts = try splitConditionOutsideQuotesAndParens(orPart, separator: " and ")
             guard andParts.count <= maxAndConjuncts else { throw LineError("at most \(maxAndConjuncts) conditions may be joined with 'and'") }
             var conjuncts: [Condition] = []
             for part in andParts {
-                if let c = try parseSingleCondition(part) {
-                    conjuncts.append(c)
+                if let c = try parseSingleCondition(part, depth: depth) {
+                    if andParts.count > 1, case .all(let inner) = c {
+                        conjuncts.append(contentsOf: inner)
+                    } else {
+                        conjuncts.append(c)
+                    }
                 } else if orParts.count > 1 || andParts.count > 1 {
                     throw LineError("empty condition in '\(trimmed)'")
                 }
             }
-            if !conjuncts.isEmpty {
-                branches.append(conjuncts.count == 1 ? conjuncts[0] : .all(conjuncts))
+            guard conjuncts.count <= maxAndConjuncts else {
+                throw LineError("at most \(maxAndConjuncts) conditions may be joined with 'and'")
             }
+            if !conjuncts.isEmpty {
+                let branch: Condition = conjuncts.count == 1 ? conjuncts[0] : .all(conjuncts)
+                if orParts.count > 1, case .any(let inner) = branch {
+                    branches.append(contentsOf: inner)
+                } else {
+                    branches.append(branch)
+                }
+            }
+        }
+        guard branches.count <= maxOrBranches else {
+            throw LineError("at most \(maxOrBranches) conditions may be joined with 'or'")
         }
         if branches.isEmpty { return nil }
         return branches.count == 1 ? branches[0] : .any(branches)
     }
 
-    static func parseSingleCondition(_ raw: String) throws -> Condition? {
+    /// Recursively checks for conditions (`check`, `changed`) that may never appear under negation `!`.
+    private static func forbiddenInNegation(_ c: Condition) -> String? {
+        switch c {
+        case .check: return "'!' cannot negate 'check'"
+        case .regionChanged: return "'!' cannot negate 'changed'"
+        case .all(let cs), .any(let cs):
+            for sub in cs {
+                if let issue = forbiddenInNegation(sub) { return issue }
+            }
+            return nil
+        case .not(let inner):
+            return forbiddenInNegation(inner)
+        default:
+            return nil
+        }
+    }
+
+    /// Unwraps a single pair of balanced grouping parentheses spanning the entire string, returning the trimmed interior.
+    private static func unwrapOuterParens(_ raw: String) throws -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("(") else { return nil }
+        let (chars, quoted) = quoting(trimmed)
+        guard chars.count >= 2, chars.first == "(" else { return nil }
+        var depth = 0
+        for i in chars.indices where !quoted[i] {
+            if chars[i] == "(" {
+                depth += 1
+            } else if chars[i] == ")" {
+                depth -= 1
+                if depth < 0 { throw LineError("unexpected ')' in condition '\(trimmed)'") }
+                if depth == 0 {
+                    if i < chars.count - 1 { return nil }
+                    let inner = String(chars[1..<(chars.count - 1)]).trimmingCharacters(in: .whitespaces)
+                    guard !inner.isEmpty else { throw LineError("empty '()' in condition") }
+                    return inner
+                }
+            }
+        }
+        throw LineError("unclosed '(' in condition '\(trimmed)'")
+    }
+
+    static func parseSingleCondition(_ raw: String, depth: Int = 0) throws -> Condition? {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("!") {
             let innerRaw = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
             guard !innerRaw.isEmpty else { throw LineError("'!' needs a condition after it") }
             guard !innerRaw.hasPrefix("!") else { throw LineError("double negation '!!' is not allowed") }
-            guard let inner = try parseSingleCondition(innerRaw) else { throw LineError("'!' cannot negate 'none'") }
-            switch inner {
-            case .check: throw LineError("'!' cannot negate 'check'")
-            case .regionChanged: throw LineError("'!' cannot negate 'changed'")
-            default: return .not(inner)
+            let inner: Condition?
+            if let grouped = try unwrapOuterParens(innerRaw) {
+                inner = try parseCondition(grouped, depth: depth + 1)
+            } else {
+                inner = try parseSingleCondition(innerRaw, depth: depth + 1)
             }
+            guard let inner else { throw LineError("'!' cannot negate 'none'") }
+            if case .not = inner { throw LineError("double negation is not allowed") }
+            if let issue = forbiddenInNegation(inner) { throw LineError(issue) }
+            return .not(inner)
+        }
+        if let grouped = try unwrapOuterParens(trimmed) {
+            return try parseCondition(grouped, depth: depth + 1)
         }
         var tokenizer = Tokenizer(trimmed)
         var tokens = try tokenizer.tokens()
@@ -1490,6 +1562,45 @@ public enum PlanDSL {
         return (parts[0], parts.dropFirst().joined(separator: separator))
     }
 
+    /// Splits a condition string on `separator` only outside double quotes and at parenthesis depth 0,
+    /// rejecting unbalanced parentheses outside quotes.
+    static func splitConditionOutsideQuotesAndParens(_ s: String, separator: String) throws -> [String] {
+        let (chars, quoted) = quoting(s)
+        let mark = Array(separator)
+        var parts: [String] = []
+        var current = ""
+        var depth = 0
+        var i = 0
+        while i < chars.count {
+            if !quoted[i] {
+                if chars[i] == "(" {
+                    depth += 1
+                    current.append(chars[i])
+                    i += 1
+                    continue
+                }
+                if chars[i] == ")" {
+                    depth -= 1
+                    if depth < 0 { throw LineError("unexpected ')' in condition '\(s)'") }
+                    current.append(chars[i])
+                    i += 1
+                    continue
+                }
+                if depth == 0, chars[i...].starts(with: mark) {
+                    parts.append(current.trimmingCharacters(in: .whitespaces))
+                    current = ""
+                    i += mark.count
+                    continue
+                }
+            }
+            current.append(chars[i])
+            i += 1
+        }
+        if depth != 0 { throw LineError("unclosed '(' in condition '\(s)'") }
+        parts.append(current.trimmingCharacters(in: .whitespaces))
+        return parts
+    }
+
     static func splitAllOutsideQuotes(_ s: String, separator: String) -> [String] {
         let (chars, quoted) = quoting(s)
         let mark = Array(separator)
@@ -1805,15 +1916,36 @@ public enum PlanDSL {
 
     public static func format(_ s: Step) -> String { serialize(s) }
 
+    public static func serialize(_ condition: Condition) -> String {
+        switch condition {
+        case .all(let cs):
+            return cs.map { sub in
+                if case .any = sub { return "(\(serialize(sub)))" }
+                return serialize(sub)
+            }.joined(separator: " and ")
+        case .any(let cs):
+            return cs.map { serialize($0) }.joined(separator: " or ")
+        case .not(let inner):
+            switch inner {
+            case .all, .any, .not:
+                return "!(\(serialize(inner)))"
+            default:
+                return "!\(serialize(inner))"
+            }
+        default:
+            return condition.description
+        }
+    }
+
     public static func serialize(_ p: Program) -> String {
         var lines: [String] = []
         if let t = p.template { lines.append("template: \(t)") }
         for (k, v) in p.params.sorted(by: { $0.key < $1.key }) { lines.append("param \(k) = \(quote(v))") }
         for s in p.steps { lines.append(serialize(s)) }
         for h in p.handlers {
-            lines.append("on \(h.when) : " + h.steps.map { String(serialize($0).drop(while: { $0 != " " }).dropFirst()) }.joined(separator: " ; "))
+            lines.append("on \(serialize(h.when)) : " + h.steps.map { String(serialize($0).drop(while: { $0 != " " }).dropFirst()) }.joined(separator: " ; "))
         }
-        if let d = p.doneWhen { lines.append("done: \(d)") }
+        if let d = p.doneWhen { lines.append("done: \(serialize(d))") }
         if let n = p.next { lines.append("next: \(n)") }
         return lines.joined(separator: "\n")
     }
@@ -1908,7 +2040,7 @@ public enum PlanDSL {
                 parts.append("(\(rect))")
             }
         case .conditional:
-            if let g = s.guardCondition { parts.append("\(g) :") }
+            if let g = s.guardCondition { parts.append("\(serialize(g)) :") }
             if let body = s.branchSteps, !body.isEmpty {
                 parts.append(body.map { String(serialize($0).drop(while: { $0 != " " }).dropFirst()) }.joined(separator: " ; "))
             }
@@ -1917,7 +2049,7 @@ public enum PlanDSL {
             parts.append("with " + held.compactMap { modifierSpelling[$0] }.joined(separator: "+"))
         }
         var line = parts.joined(separator: " ")
-        if let e = s.expect { line += " -> \(e)" }
+        if let e = s.expect { line += " -> \(serialize(e))" }
         if let t = s.timeoutMs { line += " within \(t)ms" }
         return line
     }

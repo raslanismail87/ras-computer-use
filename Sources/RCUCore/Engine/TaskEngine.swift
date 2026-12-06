@@ -18,6 +18,12 @@ public final class TaskEngine: @unchecked Sendable {
     let visibleText = VisibleTextMemory()
     let shown: ShownStates
     let episodes = EpisodeBuffer()
+    private let sessionStateLock = NSLock()
+    /// Files whose fresh write (`FileStamp.written(before:now:)`) was proven during an earlier call on this same
+    /// `TaskEngine` instance, keyed by standardized expanded path. Consulted ONLY in explicit `act` runs.
+    private var sessionWrittenFiles: [String: FileStamp] = [:]
+    /// Most recent coordinate/mark click per active explicit `Run` (cleaned up on run exit).
+    private var explicitCoordClicks: [ObjectIdentifier: (point: ScreenPoint, windowRef: String?)] = [:]
 
     /// `shown` outlives an engine that is replaced (a server makes a new one once a model key is there): what the
     /// caller was shown is the caller's, whichever engine showed it.
@@ -41,6 +47,46 @@ public final class TaskEngine: @unchecked Sendable {
         waits = WaitHub(desktop: desktop, resolver: resolver, checker: checker)
         let memory = visibleText
         waits.decorate = { memory.apply(&$0) }
+        waits.onFileWriteVerified = { [weak self] path, stamp in
+            self?.recordSessionWrittenFile(path, stamp: stamp)
+        }
+        waits.sessionWrittenFile = { [weak self] path in
+            self?.sessionWrittenFileStamp(path)
+        }
+    }
+
+    static func standardizedFilePath(_ path: String) -> String {
+        ((path as NSString).expandingTildeInPath as NSString).standardizingPath
+    }
+
+    func recordSessionWrittenFile(_ path: String, stamp: FileStamp) {
+        let key = Self.standardizedFilePath(path)
+        sessionStateLock.withLock { sessionWrittenFiles[key] = stamp }
+    }
+
+    func removeSessionWrittenFile(_ path: String) {
+        let key = Self.standardizedFilePath(path)
+        _ = sessionStateLock.withLock { sessionWrittenFiles.removeValue(forKey: key) }
+    }
+
+    func sessionWrittenFileStamp(_ path: String) -> FileStamp? {
+        let key = Self.standardizedFilePath(path)
+        return sessionStateLock.withLock { sessionWrittenFiles[key] }
+    }
+
+    func noteExplicitCoordClick(for run: Run, point: ScreenPoint, windowRef: String?) {
+        let id = ObjectIdentifier(run)
+        sessionStateLock.withLock { explicitCoordClicks[id] = (point, windowRef) }
+    }
+
+    func clearExplicitCoordClick(for run: Run) {
+        let id = ObjectIdentifier(run)
+        _ = sessionStateLock.withLock { explicitCoordClicks.removeValue(forKey: id) }
+    }
+
+    func explicitCoordClick(for run: Run) -> (point: ScreenPoint, windowRef: String?)? {
+        let id = ObjectIdentifier(run)
+        return sessionStateLock.withLock { explicitCoordClicks[id] }
     }
 
     public static var language: String? { Locale.preferredLanguages.first.map { String($0.prefix(2)) } }
@@ -323,6 +369,7 @@ public final class TaskEngine: @unchecked Sendable {
         if safety.isDenied(app) { return finish(nil, .failed, "\(app.name) is on the deny list; drive it through the host's own tools") }
         if let reason = Self.cancellationReason() { return cancelled(nil, reason) }
         let run = Run(request, app: app, progress: progress, start: started)
+        defer { clearExplicitCoordClick(for: run) }
         run.target = target
         run.explicit = fixedProgram != nil && request.explicit
         target.app = app
@@ -620,7 +667,8 @@ public final class TaskEngine: @unchecked Sendable {
                 var o = await run.measureWait {
                     await waits.wait(criterion, app: run.app, timeoutMs: min(4000, max(500, run.remainingMs)),
                                      settleMs: Self.awaitsWindow(criterion) ? nil : Self.completionSettleMs,
-                                     since: run.lastActionEventMark, otherWindowSettleMs: Self.otherWindowSettleMs)
+                                     since: run.lastActionEventMark, otherWindowSettleMs: Self.otherWindowSettleMs,
+                                     allowSessionWrittenFiles: run.explicit)
                 }
                 if let reason = Self.cancellationReason() { return cancelled(run, reason) }
                 let unopened = Self.unopenedInput(contract, titles: run.titlesSeen, initial: run.initialTitles ?? [])
@@ -632,6 +680,7 @@ public final class TaskEngine: @unchecked Sendable {
                 }
                 if o.satisfied, let stale = Self.changedAfterSave(run.timeline, contract: contract, stamp: desktop.fileStamp,
                                                                   resolvedLabels: run.timelineLabels, outputStampsAfter: run.outputStampsAfter) {
+                    removeSessionWrittenFile(stale.path)
                     o.satisfied = false
                     o.unobserved = false
                     o.detail = ("\(stale.path) was written before step \(stale.step.id) (\(PlanDSL_describe(stale.step))) changed the document, so the file misses that change; save it again after the last change")
@@ -827,7 +876,7 @@ public final class TaskEngine: @unchecked Sendable {
                 guard canPreCheck else { continue }
                 let triggered: Bool
                 if !WaitHub.needsElements(h.when) {
-                    triggered = await waits.evaluate(h.when, app: run.app)
+                    triggered = await waits.evaluate(h.when, app: run.app, allowSessionWrittenFiles: run.explicit)
                 } else if let snap = run.snapshot, !run.stale {
                     triggered = WaitHub.evaluateElements(h.when, snap)
                 } else if let snap = try? await currentSnapshot(run) {
@@ -866,7 +915,7 @@ public final class TaskEngine: @unchecked Sendable {
                     return .failed(step: step, reason: "if guard must be a deterministic condition")
                 }
                 let tCond = DispatchTime.now()
-                let holds = await waits.evaluate(guardCond, app: run.app)
+                let holds = await waits.evaluate(guardCond, app: run.app, allowSessionWrittenFiles: run.explicit)
                 if holds {
                     let sub = await execute(Program(steps: branch), run: run,
                                             keyBase: keyBase - run.pass * 100_000 + (step.id + 1) * 2000,
@@ -894,7 +943,10 @@ public final class TaskEngine: @unchecked Sendable {
                     let t0 = DispatchTime.now()
                     var unmet: String?
                     if let e = step.expect {
-                        let o = await run.measureWait { await waits.wait(e, app: run.app, timeoutMs: min(step.timeoutMs ?? 3000, max(200, run.remainingMs))) }
+                        let o = await run.measureWait {
+                            await waits.wait(e, app: run.app, timeoutMs: min(step.timeoutMs ?? 3000, max(200, run.remainingMs)),
+                                             allowSessionWrittenFiles: run.explicit)
+                        }
                         run.stale = true
                         if !o.satisfied { unmet = o.detail ?? "\(e) not met" }
                     }
@@ -990,7 +1042,7 @@ public final class TaskEngine: @unchecked Sendable {
                 let applied = committedUnchecked || run.records.last?.outcome.hasPrefix("unverified") == true
                 var recovered = false
                 for (hi, h) in program.handlers.enumerated() where !handled.contains(hi) && Self.handlerApplies(h) {
-                    if h.when.isDeterministic, await waits.evaluate(h.when, app: run.app) {
+                    if h.when.isDeterministic, await waits.evaluate(h.when, app: run.app, allowSessionWrittenFiles: run.explicit) {
                         handled.insert(hi)
                         let sub = await execute(Program(steps: h.steps), run: run,
                                                 keyBase: keyBase - run.pass * 100_000 + (hi + 1) * 1000, following: step)
@@ -1002,7 +1054,10 @@ public final class TaskEngine: @unchecked Sendable {
                 if recovered, applied {
                     var met = false
                     if let check = step.expect ?? pendingCheck {
-                        met = await run.measureWait { await waits.wait(check, app: run.app, timeoutMs: min(2500, max(200, run.remainingMs))) }.satisfied
+                        met = await run.measureWait {
+                            await waits.wait(check, app: run.app, timeoutMs: min(2500, max(200, run.remainingMs)),
+                                             allowSessionWrittenFiles: run.explicit)
+                        }.satisfied
                         run.stale = true
                     }
                     if met {
