@@ -140,7 +140,7 @@ extension TaskEngine {
         } else if let scoped = await targetScopedSnapshot(rawStep, run: run) {
             snap = scoped
         } else {
-            do { snap = try await currentSnapshot(run) } catch { return .failure("observation failed: \(error)", retryForeground: false) }
+            do { snap = try await snapshotAfterCacheMiss(rawStep, run: run) } catch { return .failure("observation failed: \(error)", retryForeground: false) }
         }
         let app = run.app
 
@@ -1013,43 +1013,37 @@ extension TaskEngine {
                 return (opened, freshlyOpened, prefixHit ?? wordHit, newWins.first)
             }
 
-            let preferClick = app.toolkit == "qt" || (el.frame != nil && !el.actions.contains("AXPress"))
-            if preferClick, el.frame != nil {
-                _ = try await perform(.click(r.point))
-            } else if let h = r.handle {
-                _ = try? await perform(.press(h))
-            } else {
-                _ = try await perform(.click(r.point))
+            func hasMenu(_ snapshot: Snapshot) -> Bool {
+                snapshot.elements.contains { $0.role == "AXMenu" || $0.role == "AXPopover" }
+                    || snapshot.windows.contains { $0.role == "AXMenu" || $0.role == "AXPopover" }
             }
-            var found = try await waits.until(app, timeoutMs: Double(min(600, max(200, run.remainingMs))), pollMs: 25) { s -> (UIElement, WindowInfo?)? in
+            guard let beforeSnap, !beforeSnap.truncated, !beforeSnap.unanswered else {
+                throw DesktopError.failed("cannot verify whether the popup is already open")
+            }
+            let alreadyOpen = hasMenu(beforeSnap)
+            let opener: ActionOutcome?
+            if alreadyOpen {
+                opener = nil
+            } else if let h = r.handle, app.toolkit != "qt" && el.actions.contains("AXPress") || el.frame == nil {
+                opener = try await perform(.press(h))
+            } else {
+                opener = try await perform(.click(r.point))
+            }
+            var sawPopup = alreadyOpen
+            var complete = false
+            let found = try await waits.until(app, timeoutMs: Double(min(600, max(200, run.remainingMs))), pollMs: 25) { s -> (UIElement, WindowInfo?)? in
                 let st = popupStatus(in: s)
+                sawPopup = sawPopup || st.opened || hasMenu(s)
+                complete = !s.truncated && !s.unanswered
                 return st.match.map { ($0, st.popupWindow) }
             }
-            if found == nil {
-                // Retry once with the alternate opener if the popup didn't open yet.
-                if preferClick, let h = r.handle, el.actions.contains("AXPress") {
-                    _ = try? await perform(.press(h))
-                    found = try await waits.until(app, timeoutMs: Double(min(400, max(150, run.remainingMs))), pollMs: 25) { s -> (UIElement, WindowInfo?)? in
-                        let st = popupStatus(in: s)
-                        return st.match.map { ($0, st.popupWindow) }
-                    }
-                } else if !preferClick, el.frame != nil {
-                    _ = try await perform(.click(r.point))
-                    found = try await waits.until(app, timeoutMs: Double(min(400, max(150, run.remainingMs))), pollMs: 25) { s -> (UIElement, WindowInfo?)? in
-                        let st = popupStatus(in: s)
-                        return st.match.map { ($0, st.popupWindow) }
-                    }
-                }
-            }
             guard let ((item, popupWindow), popSnap) = found else {
-                if let latest = try? await desktop.snapshot(app, options: SnapshotOptions()) {
-                    let st = popupStatus(in: latest)
-                    if st.opened {
-                        if st.freshlyOpened { _ = try? await perform(.key(KeyCombo(key: "escape"))) }
-                        throw DesktopError.failed("no option matching \"\(Self.quoted(targetValue))\" found in \(step.target?.description ?? el.role)")
-                    }
+                guard !sawPopup, complete, let opener, opener.receipt == nil else {
+                    throw DesktopError.failed("popup selection unconfirmed, no option matching \"\(Self.quoted(targetValue))\" was observed")
                 }
-                return nil
+                // A native setValue can itself open the menu. Only a rejected opener permits another attempt.
+                if opener.honored == false || Self.inWebArea(el, beforeSnap) && el.role == "AXPopUpButton" { return nil }
+                throw DesktopError.failed("the popup did not expose a selectable option")
             }
             let chooseMark = waits.events(app)
             let chooseMode: DeliveryMode
@@ -1091,7 +1085,7 @@ extension TaskEngine {
                 chooseMode = try await perform(.click(pt), window: popupWindow?.windowId).mode
             } else if item.role == "AXMenuItem" || item.role == "AXMenuListOption" || item.actions.contains("AXPress") {
                 let pressOutcome = try await perform(.press(ElementHandle(snapshotId: popSnap.id, ref: item.ref)))
-                if pressOutcome.honored == false, let pt = popupClickPoint {
+                if pressOutcome.honored == false, pressOutcome.receipt == nil, let pt = popupClickPoint {
                     chooseMode = try await perform(.click(pt), window: popupWindow?.windowId).mode
                 } else {
                     chooseMode = pressOutcome.mode
@@ -1449,8 +1443,11 @@ extension TaskEngine {
                 }
             }
             let fingerprint = resolved?.element.flatMap { el in run.snapshot.flatMap { $0.id == resolved?.handle?.snapshotId ? Resolver.fingerprint(of: el, in: $0) : nil } }
+            let decimal = step.action == .set ? resolved?.element.flatMap { TextEntryController.decimalRequest(value, field: $0) } : nil
             if step.action == .set, let el = resolved?.element {
-                if TextEntryController.alreadyShowsExactValue(TextEntryController.effectiveControlValue(el), wanted: value) {
+                if let decimal {
+                    if WaitHub.unitNumberReadings(el.value ?? "").readings.contains(decimal) { return .accessibility }
+                } else if TextEntryController.alreadyShowsExactValue(TextEntryController.effectiveControlValue(el), wanted: value) {
                     return .accessibility
                 }
                 value = TextEntryController.localizeNumericValue(value, fieldValue: el.value, role: el.role)
@@ -1462,7 +1459,7 @@ extension TaskEngine {
                     return mode
                 }
                 let web = run.snapshot.map { Self.inWebArea(el, $0) } ?? false
-                if let h = r.handle {
+                if let h = r.handle, !web || el.role != "AXPopUpButton" {
                     let mark = waits.events(app)
                     let o = try await perform(.setValue(h, value))
                     if o.honored == true,
@@ -1478,27 +1475,18 @@ extension TaskEngine {
                     if step.taintedText == true, TextEntryController.containsTaintedNavigation(value) {
                         throw DesktopError.refused("tainted value read from the UI contains newline or tab characters and cannot be typed into a web popup")
                     }
-                    // Web `<select>` popups whose native menu renders outside the app's AX tree: focus/click the
-                    // popup button, type the target value prefix + Return, and verify via `valueTook`.
-                    let typePrefix = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
-                    var openedByFocus = false
-                    var mode: DeliveryMode = .background
-                    if let h = r.handle, try await perform(.focus(h)).honored == true {
-                        openedByFocus = true
-                        mode = .accessibility
-                    } else if el.frame != nil {
-                        mode = try await perform(.click(try point())).mode
-                    } else if let h = r.handle {
-                        mode = try await perform(.press(h)).mode
+                    guard let handle = r.handle, try await perform(.focus(handle)).honored == true else {
+                        throw DesktopError.failed("the popup did not take keyboard focus")
                     }
+                    let typePrefix = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
+                    var mode: DeliveryMode = .accessibility
                     await settleInput(run)
                     let typeMark = waits.events(app)
                     if !typePrefix.isEmpty {
                         mode = try await perform(.type(typePrefix)).mode
                     }
                     run.stale = true
-                    if openedByFocus,
-                       try await valueTook(fingerprint, value, handle: r.handle, run: run, since: typeMark, readbackMs: 120) == true {
+                    if try await valueTook(fingerprint, value, handle: r.handle, run: run, since: typeMark, readbackMs: 120) == true {
                         return mode
                     }
                     let retMark = waits.events(app)
@@ -1506,19 +1494,6 @@ extension TaskEngine {
                     run.stale = true
                     if try await valueTook(fingerprint, value, handle: r.handle, run: run, since: retMark, readbackMs: 300) == true {
                         return mode
-                    }
-                    if openedByFocus, el.frame != nil {
-                        _ = try await perform(.click(try point()))
-                        await settleInput(run)
-                        if !typePrefix.isEmpty {
-                            _ = try await perform(.type(typePrefix))
-                        }
-                        let ret2Mark = waits.events(app)
-                        mode = try await perform(.key(KeyCombo(key: "return"))).mode
-                        run.stale = true
-                        if try await valueTook(fingerprint, value, handle: r.handle, run: run, since: ret2Mark, readbackMs: 300) == true {
-                            return mode
-                        }
                     }
                     let shown = run.lastShownValue ?? ""
                     throw DesktopError.failed("\(step.target?.description ?? "the popup button") shows \"\(Self.quoted(shown))\" after selecting \"\(Self.quoted(value))\"")
@@ -1558,24 +1533,29 @@ extension TaskEngine {
                     comboAlreadyFocused = try await perform(.focus(h)).honored == true
                 }
             }
-            if step.action == .set, !typedOnly, let h = resolved?.handle {
+            func writeField(_ text: String, handle: ElementHandle, probeFirst: Bool) async throws -> DeliveryMode? {
                 let beforeVal = resolved?.element?.value
                 let mark = waits.events(app)
-                let o = try await perform(.setValue(h, value))
-                if o.honored == true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark, probeFirst: true) != false { return o.mode }
-                if o.honored != true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark, probeFirst: true) == true { return o.mode }
-                // Never issue a second fallback transport (slider click or Cmd+A typing) after an accepted-but-unconfirmed
-                // AX write (`o.receipt == .uncertain`); preserve uncertainty instead of duplicating input (R6-02).
-                if o.receipt == .uncertain {
+                let o = try await perform(.setValue(handle, text))
+                run.lastShownValue = nil
+                let took = try await valueTook(fingerprint, text, handle: handle, run: run, since: mark,
+                                               probeFirst: probeFirst && decimal == nil, readbackMs: decimal == nil ? 0 : 250)
+                let moved = run.lastShownValue != nil && run.lastShownValue != beforeVal
+                if let decimal, o.honored == true || o.receipt != nil || moved || took == true {
+                    try TextEntryController.verifyDecimalCommit(decimal, shown: run.lastShownValue)
+                    if run.nextStep.map(Self.isCommitKey) == true, let field = resolved?.element {
+                        run.deferredCheck = .valueEquals(Target(ref: field.ref, anchor: fingerprint.map { .element($0) }), text)
+                    }
                     return o.mode
                 }
+                if took == true || o.honored == true && took == nil || o.receipt == .uncertain { return o.mode }
                 // When called from `adjust` (`single_step=1`) and the AX write was honored OR visibly moved/quantized
                 // the control value, stop after one attempt so the outer controller inspects the measured readback (R3-22).
-                if step.options?["single_step"] == "1",
-                   o.honored == true || (run.lastShownValue != nil && run.lastShownValue != beforeVal) {
-                    return o.mode
-                }
+                if step.options?["single_step"] == "1", o.honored == true || moved { return o.mode }
+                return nil
             }
+            if step.action == .set, !typedOnly, let h = resolved?.handle,
+               let mode = try await writeField(value, handle: h, probeFirst: true) { return mode }
             if step.action == .set, let r = resolved, let el = r.element, el.role == "AXSlider" {
                 guard let target = Self.parseSliderNumber(value) else {
                     throw DesktopError.failed("\(step.target?.description ?? "the slider") requires a numeric value, got \"\(Self.quoted(value))\"")
@@ -1702,33 +1682,10 @@ extension TaskEngine {
                    let mode = try await choosePopupItem(r, value: value, fingerprint: fingerprint) {
                     return mode
                 }
-                // Make the post-focus `.setValue` fallbacks mutually exclusive and preserve `.uncertain` receipts
-                // so a web field that is also `typedOnly` never receives two overlapping AX writes (R7-02).
-                if !focused, let el = r.element, let h = r.handle, let snap = run.snapshot, Self.inWebArea(el, snap) {
-                    let mark = waits.events(app)
+                if !focused, let el = r.element, let h = r.handle,
+                   typedOnly || run.snapshot.map({ Self.inWebArea(el, $0) }) == true {
                     let text = step.action == .type ? (el.value ?? "") + value : value
-                    let o = try await perform(.setValue(h, text))
-                    if o.honored == true, try await valueTook(fingerprint, text, handle: h, run: run, since: mark) != false {
-                        return .accessibility
-                    }
-                    if o.honored != true, try await valueTook(fingerprint, text, handle: h, run: run, since: mark) == true {
-                        return .accessibility
-                    }
-                    if o.receipt == .uncertain {
-                        return o.mode
-                    }
-                } else if !focused, typedOnly, let h = r.handle {
-                    let mark = waits.events(app)
-                    let o = try await perform(.setValue(h, value))
-                    if o.honored == true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark) != false {
-                        return .accessibility
-                    }
-                    if o.honored != true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark) == true {
-                        return .accessibility
-                    }
-                    if o.receipt == .uncertain {
-                        return o.mode
-                    }
+                    if let mode = try await writeField(text, handle: h, probeFirst: false) { return mode }
                 }
                 guard focused else {
                     let hint = run.snapshot.flatMap { TargetHints.focusHint(in: $0) } ?? ""
@@ -1841,7 +1798,8 @@ extension TaskEngine {
                     throw DesktopError.failed("the editor shows \"\(Self.quoted(shownVal))\" after typing \"\(Self.quoted(value))\"")
                 }
             }
-            if step.action == .set, !selectedCell, Self.appliesOnCommit.contains(resolved?.element?.role ?? ""), run.nextStep.map(Self.isCommitKey) == true,
+            if step.action == .set, !selectedCell, decimal != nil || Self.appliesOnCommit.contains(resolved?.element?.role ?? ""),
+               run.nextStep.map(Self.isCommitKey) == true,
                let target = resolved.flatMap({ r in r.element.map { Target(ref: $0.ref, anchor: fingerprint.map { .element($0) }) } }) {
                 run.deferredCheck = .valueEquals(target, value)
                 return mode
@@ -1854,10 +1812,15 @@ extension TaskEngine {
                 postCommitReadbackMs = 250
                 _ = try await perform(.key(KeyCombo(key: inDialog ? "tab" : "return")))
             }
-            if step.action == .set, !selectedCell,
-               let shownVal = try await valueTook(fingerprint, value, handle: resolved?.handle, run: run, since: readbackMark,
-                                                  readbackMs: postCommitReadbackMs).flatMap({ $0 ? nil : run.lastShownValue ?? "" }) {
-                throw DesktopError.failed("\(step.target?.description ?? "the field") shows \"\(Self.quoted(shownVal))\" after setting \"\(Self.quoted(value))\"")
+            if step.action == .set, !selectedCell {
+                run.lastShownValue = nil
+                let took = try await valueTook(fingerprint, value, handle: resolved?.handle, run: run, since: readbackMark,
+                                               readbackMs: postCommitReadbackMs)
+                if let decimal {
+                    try TextEntryController.verifyDecimalCommit(decimal, shown: run.lastShownValue)
+                } else if took == false {
+                    throw DesktopError.failed("\(step.target?.description ?? "the field") shows \"\(Self.quoted(run.lastShownValue ?? ""))\" after setting \"\(Self.quoted(value))\"")
+                }
             }
             return mode
         case .select:
@@ -1932,8 +1895,13 @@ extension TaskEngine {
             } + Array(repeating: b, count: 36)
             return try await perform(.drag(path, modifiers: step.modifiers ?? [])).mode
         case .scroll:
-            let snap = try await currentSnapshot(run)
-            let p = resolved?.point ?? (snap.windows.first(where: \.isFocused)?.frame?.center ?? ScreenPoint(x: 0, y: 0))
+            let p: ScreenPoint
+            if let point = resolved?.point {
+                p = point
+            } else {
+                let snap = try await currentSnapshot(run)
+                p = snap.windows.first(where: \.isFocused)?.frame?.center ?? ScreenPoint(x: 0, y: 0)
+            }
             return try await perform(.scroll(p, dx: (step.amountX ?? 0) * 40, dy: (step.amount ?? 3) * 40, modifiers: step.modifiers ?? [])).mode
         case .wait:
             let pause = step.amount.map { $0.isFinite ? min(600_000, max(0, $0)) : 0 } ?? 300
@@ -1975,18 +1943,9 @@ extension TaskEngine {
                     let first = clamped[idx].points[0]
                     let last = clamped[idx].points[clamped[idx].points.count - 1]
                     guard first.distance(to: last) > 4.0 else { continue }
-                    if var s = await desktop.snapToEdge(app: app, windowId: snapWindow, near: first, radiusPt: 10.0) {
-                        if let f = clipFrame {
-                            s = ScreenPoint(x: max(f.minX, min(f.maxX - 1, s.x)), y: max(f.minY, min(f.maxY - 1, s.y)))
-                        }
-                        clamped[idx].points[0] = s
-                    }
-                    if var e = await desktop.snapToEdge(app: app, windowId: snapWindow, near: last, radiusPt: 10.0) {
-                        if let f = clipFrame {
-                            e = ScreenPoint(x: max(f.minX, min(f.maxX - 1, e.x)), y: max(f.minY, min(f.maxY - 1, e.y)))
-                        }
-                        clamped[idx].points[clamped[idx].points.count - 1] = e
-                    }
+                    let start = await desktop.snapToEdge(app: app, windowId: snapWindow, near: first, radiusPt: 10.0)
+                    let end = await desktop.snapToEdge(app: app, windowId: snapWindow, near: last, radiusPt: 10.0)
+                    StrokeGeometry.applySmoothEndpointSnap(&clamped[idx].points, start: start, end: end, clipFrame: clipFrame)
                 }
             }
             run.lastDrawStrokeCount = clamped.count

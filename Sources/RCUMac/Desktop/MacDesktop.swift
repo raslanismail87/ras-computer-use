@@ -275,7 +275,8 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         // Attempt O(1) live-fenced dirty-element refresh before falling back to a full BFS walk.
         // Verify the input baseline identity (`prev.snapshot.id`) still matches at publication so a slower
         // concurrent refresh cannot overwrite a newer published baseline with stale data (R3-09).
-        if !proactiveAnnounced {
+        if TaskEngine.requiresFullAXWalk, AXSnapshotter.traceRefresh { Diagnostics.write("snapshot fastRefresh: fullWalkRequired\n") }
+        if !proactiveAnnounced, !TaskEngine.requiresFullAXWalk {
             for attempt in 0..<2 {
                 let (prevBaseline, acted) = lock.withLock { (fastBaselines[app.pid], actedSinceBaseline[app.pid] ?? true) }
                 guard let prev = prevBaseline else { break }
@@ -583,6 +584,14 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         }
     }
 
+    static func windowHeader(_ answer: AX.Answer) -> (isDialog: Bool, frame: ScreenRect?)? {
+        guard case .values(let values) = answer, values.count == 5,
+              let role = AX.stringValue(values[0]), role.hasPrefix("AX"), role != "AXUnknown", role.count > 2 else { return nil }
+        let subrole = AX.stringValue(values[1])
+        let dialog = AX.boolValue(values[2]) == true || role == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog"
+        return (dialog, AX.frame(position: values[3], size: values[4]))
+    }
+
     /// Lightweight ~1–2 ms live window-header fence for `StepExecutor.targetScopedSnapshot`: verifies live WindowServer
     /// on-screen non-desktop windows, AX window list/focus/main IDs (matching `LiveAXSource.appHeader` focus semantics),
     /// window frames, and dialog/sheet presence without walking any elements.
@@ -602,10 +611,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             invalidatePermissionCaches(pid: app.pid)
             return nil
         }
-        guard case .values(let hv) = headerAnswer else {
-            return nil
-        }
-        let axWins = (hv[0] as? [AXUIElement]) ?? []
+        guard case .values(let hv) = headerAnswer, hv.count == 4, let axWins = hv[0] as? [AXUIElement] else { return nil }
         let rawFocusedWin = hv[1].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
         let mainWin = hv[2].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
         let focusedEl = hv[3].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
@@ -623,7 +629,8 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
 
         // Zero-extra-AX-IPC fast path when a fresh baseline (< 2 s) already proved the window set & no sheet/dialog.
         if let base = prevBaseline,
-           !dialogCue, !base.hasSheet,
+           !dialogCue, !base.hasSheet, !base.snapshot.truncated, !base.snapshot.unanswered,
+           focusedWinId == base.focusedWindowId, mainWinId == base.mainWindowId,
            compactAxIds.count == axWins.count,
            Set(compactAxIds) == Set(base.axWindowIds),
            liveOnScreenIds == base.onScreenWindowIds,
@@ -634,7 +641,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 let liveRec = w.windowId.flatMap { wsById[$0] }
                 let frame = liveRec.map { ScreenRect(x: $0.bounds.minX, y: $0.bounds.minY, width: $0.bounds.width, height: $0.bounds.height) } ?? w.frame
                 let isDialog = w.role == "AXSheet" || w.subrole == "AXDialog" || w.subrole == "AXSystemDialog"
-                let placement: WindowPlacement? = liveRec?.onScreen == true ? nil : w.placement
+                let placement: WindowPlacement? = liveRec?.onScreen == true ? nil : (w.placement ?? .hidden)
                 let isFocused: Bool
                 if let wid = w.windowId, let fid = focusedWinId {
                     isFocused = wid == fid
@@ -684,18 +691,16 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         for (i, winEl) in axWins.enumerated() {
             let wid = axWinIds[i]
             let liveRec = wid.flatMap { wsById[$0] }
-            var role = "AXWindow"
-            var subrole: String?
-            var isModal = false
-            var axFrame: ScreenRect?
-            if case .values(let v) = winAnswers[i] {
-                role = AX.stringValue(v[0]) ?? "AXWindow"
-                subrole = AX.stringValue(v[1])
-                isModal = AX.boolValue(v[2]) == true
-                axFrame = AX.frame(position: v[3], size: v[4])
+            guard winAnswers.indices.contains(i), let (isDialog, axFrame) = Self.windowHeader(winAnswers[i]) else {
+                if AXSnapshotter.traceRefresh { Diagnostics.write("snapshot header: unusableAXWindow\n") }
+                lock.withLock {
+                    if fastBaselines[app.pid]?.snapshot.id == prevBaseline?.snapshot.id {
+                        fastBaselines[app.pid] = nil
+                    }
+                }
+                return nil
             }
             let frame = liveRec.map { ScreenRect(x: $0.bounds.minX, y: $0.bounds.minY, width: $0.bounds.width, height: $0.bounds.height) } ?? axFrame
-            let isDialog = isModal || role == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog"
             if isDialog { hasDialogOrSheet = true }
             let isFocused = effectiveFocusedWin.map { CFEqual($0, winEl) } ?? (wid != nil && wid == focusedWinId)
             let isMain = mainWin.map { CFEqual($0, winEl) } ?? (wid != nil && wid == mainWinId)
@@ -715,23 +720,16 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             ))
         }
 
-        // Detect newly appeared unlisted on-screen windows (e.g. out-of-process Powerbox Open/Save sheets or popovers),
-        // ignoring already-known unlisted windows and tiny <60x40 helper/chrome windows.
         let liveUnlisted = liveOnScreenIds.subtracting(compactAxIds)
-        if !liveUnlisted.isEmpty {
-            let baselineUnlisted = prevBaseline.map { $0.onScreenWindowIds.subtracting($0.axWindowIds) } ?? knownUnlisted ?? []
-            let freshUnlisted = liveUnlisted.subtracting(baselineUnlisted).filter { wid in
-                guard let rec = wsById[wid] else { return false }
-                return rec.bounds.width >= 60 && rec.bounds.height >= 40
-            }
-            if !freshUnlisted.isEmpty {
-                hasDialogOrSheet = true
-            }
-        }
+        let baselineUnlisted = prevBaseline.map { $0.onScreenWindowIds.subtracting($0.axWindowIds) } ?? knownUnlisted ?? []
+        if !liveUnlisted.isSubset(of: baselineUnlisted) { hasDialogOrSheet = true }
         if !hasDialogOrSheet, let fw = effectiveFocusedWin ?? axWins.first, let fwid = AX.windowId(fw),
            !canSkipSheetCheck(pid: app.pid, window: fwid) {
-            if Background.sheet(ofWindowElement: fw, id: fwid) != nil {
-                hasDialogOrSheet = true
+            guard let children = AX.listed(fw, kAXChildrenAttribute) else { return nil }
+            let answers = AX.answers(children, [kAXRoleAttribute], workers: min(4, max(1, children.count)))
+            for answer in answers {
+                guard case .values(let values) = answer, let role = AX.stringValue(values[0]) else { return nil }
+                if role == "AXSheet" { hasDialogOrSheet = true }
             }
         }
         return WindowHeaderCheck(windows: entries, hasDialogOrSheet: hasDialogOrSheet,

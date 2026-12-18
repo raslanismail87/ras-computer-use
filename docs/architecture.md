@@ -71,6 +71,10 @@ whatever name), together with named `inputs`, a time budget (default 45 s, at mo
 
 1. **Parse & compile-time unrolling (PlanDSL 3.0).** `GoalArguments.act` takes a caller's program strictly and passes `inputs` to `PlanDSL.parse(_:inputs:)`. `PlanDSL` deterministically unrolls bounded `repeat` (`N` or `A..B [step S] [as {var}]`, max 100), tabular `foreach` (TSV/CSV `inputs` with automatic header skip + inline string/tuple lists, max 100 rows, sealed brace data substitution), and local non-recursive `def`/`use` macros (max depth 2) into flat sequential steps (`<= 500` expanded steps) **before** static validation (`taintIssues`, `holdIssues`, `stepIssues`, `invalidExpressions`) and `SafetyGate` risk classification. Tainted runtime `read` variables are banned from loop bounds, `foreach` sources, and macro arguments. Short role aliases (`@btn`, `@field`, `@chk`, `@sheet`, etc.) normalize to canonical `AX*` roles, and `draw` compiles high-level geometric shape primitives (`rect`, `circle`, `ellipse`, `line`, `arrow`, `poly`/`polygon`, `star`, `grid`, `hatch`) alongside SVG paths and point lists inside `StrokeGeometry`. Stray lines are named by number and never quoted. A step may be written without its number; when one is, all steps are numbered in the order written.
 2. **Observe.** Entry snapshots align `walkAllWindows` with the caller's last `ShownStates` observation and defer unused walks when a program starts with `launch`/`app`. Between steps, `StepExecutor.targetScopedSnapshot` verifies live window/dialog state (`windowHeaderCheck`) and re-reads the target handle (`refresh`) or live focus rather than re-walking the full tree; `AXSnapshotter.fastRefresh` incrementally refreshes only dirty elements reported by `AXEventCenter` when structural fences hold.
+   Pure pointer coordinates without an expectation or second target can use live window geometry after activation
+   or a focus change. The header must identify the visible windows, rule out sheets and dialogs, and confirm the
+   target's on-screen frame. This view stays stale and truncated. Prior control bounds still inform the safety gate.
+   The next semantic step requests a full AX walk and the caller's final observation is read separately.
 3. **Bind.** The program's refs (`e#`, `w#`, and local Vision `m#` marks) come from the observation the caller was last
    handed (a `look`, or the state an earlier `act` reported; `TaskEngine.ShownStates`, partitioned per app so multi-app
    programs via `app "Name"` keep each app's refs isolated). Bare `e#`/`w#`/`m#` refs are validated upfront before execution; zero-look `act` programs using semantic targets (`@btn"Save"`), `menu`, `key`, `launch`/`app`, or `call` run directly on Turn 1 without a prior `look`. Each element ref is bound to what it named there: the
@@ -87,6 +91,12 @@ whatever name), together with named `inputs`, a time budget (default 45 s, at mo
    `WaitHub.quiet` and lazy single-branch `MenuIndexer.resolve` on cold menu paths). Explicit `act` calls fail fast on
    ambiguous/blocked targets with live hints instead of retrying or invoking remote visual judges. There is no planner,
    no skill lookup and no replan: a reaction the program did not foresee fails the step.
+   Foreground pointer delivery checks the front process and rejects a different regular window covering the
+   destination, including a sibling from the same app. Pre-activation motion can skip the repaint wait.
+   Popup openers stop after an uncertain result or an observed open menu. A decimal `set` uses the field's
+   separator when available and checks the committed number independently of display units. A mismatch stops the run.
+   With `snap=edge`, competing gradient peaks leave an endpoint unchanged. Accepted offsets taper smoothly
+   over at most 24 points or 35% of the stroke's length from each end, whichever is shorter.
 5. **Report.** A program whose `done:` line proves an outcome ends `succeeded` once that check holds (and may promote a
    skill only when its `done:` check actually verifies an outcome rather than a weak presence/focus/typed check). A
    program that names no outcome ends `completed`: every step ran and its own checks held, and nothing else was

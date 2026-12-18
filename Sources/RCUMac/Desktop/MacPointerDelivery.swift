@@ -540,10 +540,16 @@ extension MacDesktop {
         let wasInFront = Apps.isFrontmost(app.pid)
         let shownWindow = window ?? Background.focusedWindowId(pid: app.pid)
         if !wasInFront {
+            let destination = Array(points.prefix(1))
+            var alreadyAnimating = false
+            if let shownWindow {
+                alreadyAnimating = await WindowStreamPool.shared.isAnimating(windowId: shownWindow, in: Self.gestureEnvelope(destination, pad: 80))
+            }
+            try live()
             try await Apps.activate(app.pid)
             try await Spaces.follow(pid: app.pid, window: shownWindow, name: app.name)
             await Self.waitOnScreen(shownWindow)
-            await Self.awaitInFront(pid: app.pid, window: shownWindow, at: Array(points.prefix(1)))
+            await Self.awaitInFront(pid: app.pid, window: shownWindow, at: destination, alreadyAnimating: alreadyAnimating)
         } else if let shownWindow, Background.window(shownWindow)?.onScreen != true {
             try await Spaces.follow(pid: app.pid, window: shownWindow, name: app.name)
             await Self.waitOnScreen(shownWindow)
@@ -616,14 +622,18 @@ extension MacDesktop {
 
     /// Waits (bounded) until an app brought to the front has taken it in: the window server names it front at once, but
     /// the app orders its windows forward only once it has handled the activation, and a press that comes first lands on
-    /// the window that was there (or is taken as the click that activates the app). So the app must report itself active
+    /// the window that was there (or is taken as the click that activates the app). So the app must be frontmost
     /// and own the top window at every point, and the window's repaint in its active look must have gone quiet.
-    static func awaitInFront(pid: pid_t, window: CGWindowID?, at points: [ScreenPoint]) async {
+    static func awaitInFront(pid: pid_t, window: CGWindowID?, at points: [ScreenPoint], alreadyAnimating: Bool = false) async {
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(inFrontCeilingMs) * 1_000_000
         // Judged as the last check before delivery judges it: the window at the point is the app's (or none is there).
+        let ordinaryWindow = window.flatMap { Background.window($0)?.layer == 0 ? $0 : nil }
         func ready() -> Bool {
-            guard AX.boolValue(AX.attribute(AX.app(pid), kAXFrontmostAttribute)) == true else { return false }
-            return points.allSatisfy { p in Background.topWindow(at: CGPoint(x: p.x, y: p.y)).map { $0.pid == pid } ?? true }
+            guard Apps.frontmostPid() == pid else { return false }
+            return points.allSatisfy { p in
+                guard let top = Background.topWindow(at: CGPoint(x: p.x, y: p.y)) else { return true }
+                return top.pid == pid && acceptsTopWindow(top.id, layer: top.layer, target: ordinaryWindow)
+            }
         }
         var waited = false
         while !ready(), DispatchTime.now().uptimeNanoseconds < deadline, !Task.isCancelled, (try? OperationContext.checkLive()) != nil {
@@ -633,7 +643,7 @@ extension MacDesktop {
             waited = true
             do { try await Task.sleep(nanoseconds: 5_000_000) } catch { break }
         }
-        guard waited, let window else { return }
+        guard waited, !alreadyAnimating, let window, ready() else { return }
         let quietEnd = DispatchTime.now().uptimeNanoseconds + UInt64(BackgroundFocus.repaintCeilingMs) * 1_000_000
         while DispatchTime.now().uptimeNanoseconds < quietEnd, !Task.isCancelled, (try? OperationContext.checkLive()) != nil {
             let probe = await EffectProbe.start(pid: pid, window: window, around: points)
@@ -799,19 +809,31 @@ extension MacDesktop {
         var focusedWindow: @Sendable (pid_t) -> CGWindowID? = { Background.focusedWindowId(pid: $0) }
         var owner: @Sendable (CGWindowID) -> pid_t? = { Background.window($0)?.pid }
         var topWindow: @Sendable (CGPoint) -> (id: CGWindowID, pid: pid_t)? = { p in Background.topWindow(at: p).map { ($0.id, $0.pid) } }
+        var layer: @Sendable (CGWindowID) -> Int? = { Background.window($0)?.layer }
         var onScreen: @Sendable (CGWindowID) -> Bool = { Background.window($0)?.onScreen == true }
         var focusedElement: @Sendable (pid_t) -> AXUIElement? = { AX.element(AX.app($0), kAXFocusedUIElementAttribute) }
         var isSecure: @Sendable (AXUIElement) -> Bool = { MacDesktop.isSecureField($0) }
+    }
+
+    private static func acceptsTopWindow(_ id: CGWindowID, layer: @autoclosure () -> Int?, target: CGWindowID?) -> Bool {
+        guard let target, target != id else { return true }
+        return (layer() ?? 0) > 0
     }
 
     /// The window under the first point must belong to the app (or to the process that owns its windows): a click must
     /// not land in another app that moved in front. The observed window must be on screen: activation does not show a
     /// minimized window or one on another Space of the app, and the input would reach the app's other windows.
     static func validatePointer(_ points: [ScreenPoint], app: AppRef, window: CGWindowID?, facts: WindowFacts = WindowFacts()) throws {
+        guard facts.frontmostPid() == app.pid else {
+            throw DesktopError.destinationChanged("another app came to the front before the input was sent")
+        }
         if let window, !facts.onScreen(window) {
             throw DesktopError.destinationChanged("the observed window of \(app.name) is not on screen")
         }
         guard let first = points.first, let top = facts.topWindow(CGPoint(x: first.x, y: first.y)) else { return }
+        if top.pid == app.pid, !acceptsTopWindow(top.id, layer: facts.layer(top.id), target: window) {
+            throw DesktopError.destinationChanged("another window of \(app.name) is in front of the observed window at the target point")
+        }
         var owners: Set<pid_t> = [app.pid]
         for w in [window, facts.focusedWindow(app.pid)].compactMap({ $0 }) {
             if let pid = facts.owner(w) { owners.insert(pid) }

@@ -438,6 +438,9 @@ public enum EdgeSnapper {
             return 0.299 * Double(buf[i]) + 0.587 * Double(buf[i + 1]) + 0.114 * Double(buf[i + 2])
         }
 
+        let stride = x1 - x0 + 1
+        var peaks = [Double](repeating: 0, count: stride * (y1 - y0 + 1))
+        var normal = (x: 0.0, y: 0.0)
         var bestScore = -1.0
         var bestGrad = 0.0
         var bestX = -1, bestY = -1
@@ -455,13 +458,15 @@ public enum EdgeSnapper {
                     let gy = -luma(buf, x - 1, y - 1) - 2 * luma(buf, x, y - 1) - luma(buf, x + 1, y - 1)
                         + luma(buf, x - 1, y + 1) + 2 * luma(buf, x, y + 1) + luma(buf, x + 1, y + 1)
                     let mag = hypot(gx, gy) * 0.25
-                    guard mag >= minGradient else { continue }
+                    guard mag > 0, mag >= minGradient else { continue }
                     // Favor strong edges close to the requested point so nearby edges win over distant walls.
                     let proximity = 1.0 - 0.35 * (distPx / (maxDistPx + 1.0))
                     let score = mag * proximity
+                    peaks[(y - y0) * stride + x - x0] = mag
                     if score > bestScore {
                         bestScore = score
                         bestGrad = mag
+                        normal = (gx / (4 * mag), gy / (4 * mag))
                         bestX = x
                         bestY = y
                     }
@@ -469,6 +474,20 @@ public enum EdgeSnapper {
             }
         }
         guard bestX >= 0, bestY >= 0 else { return nil }
+        // A straight edge has many equally strong samples along its tangent. Compare distinct peaks across it.
+        for y in y0...y1 {
+            for x in x0...x1 {
+                let magnitude = peaks[(y - y0) * stride + x - x0]
+                guard magnitude >= bestGrad * 0.90,
+                      abs(Double(x - bestX) * normal.x + Double(y - bestY) * normal.y) >= 3 else { continue }
+                let localPeak = (max(y0, y - 1)...min(y1, y + 1)).allSatisfy { row in
+                    (max(x0, x - 1)...min(x1, x + 1)).allSatisfy { col in
+                        peaks[(row - y0) * stride + col - x0] <= magnitude
+                    }
+                }
+                if localPeak { return nil }
+            }
+        }
         let snapped = ScreenPoint(x: image.origin.x + (Double(bestX) + 0.5) / scale,
                                   y: image.origin.y + (Double(bestY) + 0.5) / scale)
         return SnapResult(point: snapped, gradient: bestGrad, distancePt: target.distance(to: snapped))

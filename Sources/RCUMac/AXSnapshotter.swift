@@ -151,14 +151,17 @@ struct LiveAXSource: AXSource {
             : [kAXTitleAttribute, kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute]
         switch AX.answer(node, attrs) {
         case .values(let v):
-            let rec = AXWindowRecord(title: AX.stringValue(v[0]) ?? "", role: AX.stringValue(v[1]) ?? "AXWindow", subrole: AX.stringValue(v[2]),
+            guard let role = AX.stringValue(v[1]), !role.isEmpty, role != "AXUnknown" else {
+                return (AXWindowRecord(stalled: true), nil, includeChildren)
+            }
+            let rec = AXWindowRecord(title: AX.stringValue(v[0]) ?? "", role: role, subrole: AX.stringValue(v[2]),
                                      frame: AX.frame(position: v[3], size: v[4]), windowId: AX.windowId(node))
             if includeChildren {
                 return (rec, (v[5] as? [AXUIElement]) ?? [], true)
             }
             return (rec, nil, false)
         case .gone:
-            return (AXWindowRecord(), includeChildren ? [] : nil, includeChildren)
+            return (AXWindowRecord(stalled: true), nil, includeChildren)
         case .permissionDenied:
             denied.mark()
             return (AXWindowRecord(stalled: true), nil, includeChildren)
@@ -845,43 +848,54 @@ struct AXSnapshotter {
 
     /// Small-tree threshold for parallel live re-reads even on silent/unobserved apps (covers Calculator 38 & dialogs).
     static let smallTreeLimit = 48
+    static let traceRefresh = AX.debugCounters || ProcessInfo.processInfo.environment["RCU_DEBUG_STEPTIME"] != nil
+
+    typealias Refresh = (result: Result, baseline: FastBaseline, unlisted: Set<CGWindowID>, dirtyGen: UInt64)
 
     /// Attempts a 3-part live-fenced targeted AX refresh against `prev`. Returns nil on ANY structural,
     /// window, sheet, unknown-element, or silent-notification delta so the caller transparently falls back to full `walk`.
     static func fastRefresh(app: AppRef, id: UInt64, options: SnapshotOptions,
                             baseline prev: FastBaseline,
-                            actedSinceBaseline: Bool = true) -> (result: Result, baseline: FastBaseline, unlisted: Set<CGWindowID>, dirtyGen: UInt64)? {
+                            actedSinceBaseline: Bool = true) -> Refresh? {
+        func reject(_ reason: String) -> Refresh? {
+            if traceRefresh { Diagnostics.write("snapshot fastRefresh: \(reason)\n") }
+            return nil
+        }
         let start = DispatchTime.now()
-        guard options == prev.options, options.maxElements > 0, !prev.snapshot.truncated, !prev.snapshot.unanswered,
-              !prev.snapshot.windows.isEmpty, let focusedWinEl = prev.focusedWindowEl else { return nil }
+        guard options == prev.options else { return reject("optionsChanged") }
+        guard options.maxElements > 0 else { return reject("windowListOnly") }
+        guard !prev.snapshot.unanswered else { return reject("unanswered") }
+        guard !prev.snapshot.truncated else { return reject("truncated") }
+        guard !prev.snapshot.windows.isEmpty else { return reject("noWindows") }
+        guard let focusedWinEl = prev.focusedWindowEl else { return reject("noFocusedWindow") }
         let liveStructural = AXEventCenter.shared.structuralCount(pid: app.pid)
-        guard liveStructural == prev.structuralCount else { return nil }
+        guard liveStructural == prev.structuralCount else { return reject("structureInvalidated") }
 
         // Fence 1: Live WindowServer on-screen non-desktop window set + batched AX app header.
         // Filtering `layer >= 0` matches `WindowServer.windows`'s `.excludeDesktopElements` so Finder's Desktop
         // window (layer = kCGDesktopWindowLevel < 0) never causes a perpetual `onScreenWindowIds` mismatch.
         let liveWS = Background.onScreenWindows(pid: app.pid).filter { $0.layer >= 0 }
         let liveOnScreenIds = Set(liveWS.map(\.id))
-        guard liveOnScreenIds == prev.onScreenWindowIds else { return nil }
+        guard liveOnScreenIds == prev.onScreenWindowIds else { return reject("onScreenWindowsChanged") }
         let appEl = AX.app(app.pid)
         guard case .values(let hv) = AX.answer(appEl, [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXFocusedUIElementAttribute]) else {
-            return nil
+            return reject("headerNil")
         }
-        let axWins = (hv[0] as? [AXUIElement]) ?? []
+        guard let axWins = hv[0] as? [AXUIElement] else { return reject("unusableAXWindows") }
         let liveAxIds = axWins.compactMap { AX.windowId($0) }
         // Any AXWindow lacking a CGWindowID (e.g. a transient popover/sheet) forces a full walk.
-        guard liveAxIds.count == axWins.count else { return nil }
+        guard liveAxIds.count == axWins.count else { return reject("axIdCountMismatch") }
         // `walk` reorders `focusedWindow` first, so compare window ID sets (unordered) rather than raw array order.
         if options.allWindows {
-            guard Set(liveAxIds) == Set(prev.axWindowIds) else { return nil }
+            guard Set(liveAxIds) == Set(prev.axWindowIds) else { return reject("axWindowSetChanged") }
         }
         let rawFocusedWin = hv[1].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
         let mainWin = hv[2].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
         let focusedEl = hv[3].flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
         let liveFocusedWin = axWins.count <= 1 ? (rawFocusedWin ?? axWins.first)
             : Background.keyboardWindow(among: axWins, focusedElement: focusedEl, focusedWindow: rawFocusedWin)
-        guard liveFocusedWin.flatMap({ AX.windowId($0) }) == prev.focusedWindowId,
-              mainWin.flatMap({ AX.windowId($0) }) == prev.mainWindowId else { return nil }
+        guard liveFocusedWin.flatMap({ AX.windowId($0) }) == prev.focusedWindowId else { return reject("focusChanged") }
+        guard mainWin.flatMap({ AX.windowId($0) }) == prev.mainWindowId else { return reject("mainChanged") }
 
         // Allow focus to stay unchanged OR move between two elements already in `prev.nodeIndex`; any new focused
         // element (e.g. an inline rename editor) triggers a full walk.
@@ -895,7 +909,7 @@ struct AXSnapshotter {
             focusMoved = false
             nextFocusedRef = prev.snapshot.focusedRef
         case (_, let b?):
-            guard let idx = prev.nodeIndex[b] else { return nil }
+            guard let idx = prev.nodeIndex[b] else { return reject("unknownFocusedElement") }
             focusMoved = true
             nextFocusedRef = prev.snapshot.elements[idx].ref
         case (.some, nil):
@@ -910,7 +924,7 @@ struct AXSnapshotter {
         var updatedWindows = prev.snapshot.windows
         for i in updatedWindows.indices {
             guard let wid = updatedWindows[i].windowId, let nowRect = wsById[wid], let oldRect = updatedWindows[i].frame else { continue }
-            if abs(nowRect.width - oldRect.width) >= 1 || abs(nowRect.height - oldRect.height) >= 1 { return nil }
+            if abs(nowRect.width - oldRect.width) >= 1 || abs(nowRect.height - oldRect.height) >= 1 { return reject("windowResized") }
             let dx = nowRect.minX - oldRect.minX
             let dy = nowRect.minY - oldRect.minY
             if abs(dx) >= 0.5 || abs(dy) >= 0.5 {
@@ -921,13 +935,16 @@ struct AXSnapshotter {
 
         // Fence 2: Focused window structural stability (direct children count + title stability + CFEqual for small/silent windows).
         guard case .values(let wv) = AX.answer(focusedWinEl, [kAXChildrenAttribute, kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute]) else {
-            return nil
+            return reject("unusableAXWindow")
         }
-        let liveChildren = (wv[0] as? [AXUIElement]) ?? []
-        guard liveChildren.count == prev.focusedWindowChildren.count else { return nil }
+        guard let liveChildren = wv[0] as? [AXUIElement], let role = AX.stringValue(wv[1]), !role.isEmpty,
+              role != "AXUnknown" else { return reject("unusableAXWindow") }
+        if let old = prev.snapshot.windows.first(where: { $0.windowId == prev.focusedWindowId }),
+           old.role != role || old.subrole != AX.stringValue(wv[2]) { return reject("windowRoleChanged") }
+        guard liveChildren.count == prev.focusedWindowChildren.count else { return reject("childrenCountChanged") }
         if let prevFocusedWin = prev.snapshot.windows.first(where: \.isFocused) ?? prev.snapshot.windows.first,
            let liveTitle = AX.stringValue(wv[3]), liveTitle != prevFocusedWin.title {
-            return nil
+            return reject("windowTitleChanged")
         }
 
         let observed = AXEventCenter.shared.isObserved(pid: app.pid)
@@ -949,19 +966,19 @@ struct AXSnapshotter {
             windowRefs: prev.snapshot.windows.map(\.ref),
             registry: prev.registry
         )
-        func refreshIndices(_ indices: [Int]) -> Bool {
-            guard !indices.isEmpty else { return true }
+        func refreshFailure(_ indices: [Int]) -> String? {
+            guard !indices.isEmpty else { return nil }
             var nodes: [AXUIElement] = []
             nodes.reserveCapacity(indices.count)
             for idx in indices {
-                guard let node = prev.registry[updatedElements[idx].ref] else { return false }
+                guard let node = prev.registry[updatedElements[idx].ref] else { return "missingHandle" }
                 nodes.append(node)
             }
             let answers = AX.answers(nodes, AX.singleAttributes, workers: min(Self.workers, max(1, nodes.count)))
             for (k, idx) in indices.enumerated() {
-                guard case .values(let values) = answers[k], AX.stringValue(values[AX.Slot.role]) != nil else { return false }
+                guard case .values(let values) = answers[k], AX.stringValue(values[AX.Slot.role]) != nil else { return "unusableAXElement" }
                 let rec = LiveAXSource.record(values, single: true)
-                if rec.role != updatedElements[idx].role || rec.subrole != updatedElements[idx].subrole { return false }
+                if rec.role != updatedElements[idx].role || rec.subrole != updatedElements[idx].subrole { return "elementRoleChanged" }
                 var refreshed = Self.element(rec, ref: updatedElements[idx].ref)
                 refreshed.focused = focusedEl.map { CFEqual(nodes[k], $0) } ?? rec.focused
                 if !Self.parentStillMatches(
@@ -973,11 +990,11 @@ struct AXSnapshotter {
                     isKnownNode: isKnownNode,
                     equal: { CFEqual($0, $1) }
                 ) {
-                    return false
+                    return "parentChanged"
                 }
                 updatedElements[idx] = updatedElements[idx].refreshed(from: refreshed)
             }
-            return true
+            return nil
         }
 
         // Collect focus indices (both old and new when focus moved).
@@ -1022,21 +1039,24 @@ struct AXSnapshotter {
 
         if canUseIncremental {
             if smallTree {
-                guard zip(liveChildren, prev.focusedWindowChildren).allSatisfy({ CFEqual($0, $1) }) else { return nil }
+                guard zip(liveChildren, prev.focusedWindowChildren).allSatisfy({ CFEqual($0, $1) }) else { return reject("childrenChanged") }
             }
             if focusMoved, let oldRef = prev.snapshot.focusedRef, let oldIdx = updatedElements.firstIndex(where: { $0.ref == oldRef }) {
                 updatedElements[oldIdx].focused = false
             }
-            guard refreshIndices(targetIndices.sorted()) else { return nil }
+            if let failure = refreshFailure(targetIndices.sorted()) { return reject(failure) }
             if let fRef = nextFocusedRef, let fIdx = updatedElements.firstIndex(where: { $0.ref == fRef }) {
                 updatedElements[fIdx].focused = true
             }
         } else if smallTree {
-            guard zip(liveChildren, prev.focusedWindowChildren).allSatisfy({ CFEqual($0, $1) }) else { return nil }
-            guard refreshIndices(Array(updatedElements.indices)) else { return nil }
+            guard zip(liveChildren, prev.focusedWindowChildren).allSatisfy({ CFEqual($0, $1) }) else { return reject("childrenChanged") }
+            if let failure = refreshFailure(Array(updatedElements.indices)) { return reject(failure) }
         } else {
-            return nil
+            if !observed { return reject("notListening") }
+            if case .all = dirty { return reject("allElementsDirty") }
+            return reject(liveEvents == 0 ? "silentApp" : "unknownDirtyElement")
         }
+        guard AXEventCenter.shared.structuralCount(pid: app.pid) == liveStructural else { return reject("structureInvalidated") }
 
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let ms = Double(nowNs - start.uptimeNanoseconds) / 1e6

@@ -146,11 +146,11 @@ Each of these prints extra detail to stderr when set. Stdout of `rcu mcp` carrie
 
 | Variable | Prints |
 |---|---|
-| `RCU_DEBUG_SNAPSHOT=1` | Accessibility walk timing, batch fallbacks and extra reads per snapshot. |
+| `RCU_DEBUG_SNAPSHOT=1` | Accessibility walk timing, batch fallbacks, extra reads and reasons for rejecting cached snapshots. |
 | `RCU_DEBUG_PROBE=1` | What the background-effect probe measured. |
 | `RCU_DEBUG_SELECTION=1` | Content-free plan candidate ids, admission reasons and score parts. |
 | `RCU_DEBUG_DRAFTS=1` | Each planner draft as received. |
-| `RCU_DEBUG_STEPTIME` | Per-step timing: input barrier, action, wait. |
+| `RCU_DEBUG_STEPTIME` | Per-step timing for barriers, actions and waits, plus snapshot cache decisions. |
 | `RCU_DEBUG_MARKS` | How `mark"…"` targets were grounded. |
 | `RCU_DEBUG_ROWS` | Row-highlight confirmations in item views. |
 

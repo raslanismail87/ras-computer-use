@@ -43,6 +43,16 @@ extension MacDesktop {
         return out
     }
 
+    static func needsPopupClick(openers: [() -> AXError], isOpen: () throws -> Bool) throws -> Bool {
+        for open in openers {
+            guard try !isOpen() else { return false }
+            try OperationContext.checkLive()
+            let result = open()
+            if !surelyNotPerformed(result) { return false }
+        }
+        return try !isOpen()
+    }
+
     /// Selects an option matching `value` from an `AXPopUpButton` or non-editable `AXComboBox` (handling standard
     /// `AXMenu`→`AXMenuItem` popups, embedded `AXList`/`AXTable` rows, and Qt sibling popup `dialog` windows).
     func choosePopupItem(_ value: String, in el: AXUIElement, app: AppRef, preference: DeliveryPreference,
@@ -88,21 +98,30 @@ extension MacDesktop {
         let existingWindowIds = Set(AX.elements(appEl, kAXWindowsAttribute).compactMap { AX.windowId($0) })
         let comboFrame = AX.frame(el)
         let actions = AX.actions(el)
-        var opened: Bool
-        if actions.contains(kAXPressAction as String), AX.perform(el, kAXPressAction) == .success {
-            opened = true
-        } else if actions.contains(kAXShowMenuAction as String), AX.perform(el, kAXShowMenuAction) == .success {
-            opened = true
-        } else if let button = AX.elements(el, kAXChildrenAttribute).first(where: { AX.string($0, kAXRoleAttribute) == "AXButton" }),
-                  AX.perform(button, kAXPressAction) == .success {
-            opened = true
-        } else if let f = comboFrame {
-            try await tryPointerClick(f.center, window: window)
-            opened = true
-        } else {
-            opened = false
+        func isOpen() throws -> Bool {
+            guard let children = AX.listed(el, kAXChildrenAttribute), let windows = AX.listed(appEl, kAXWindowsAttribute) else {
+                throw DesktopError.failed("cannot verify whether the popup is open")
+            }
+            if windows.contains(where: { AX.windowId($0).map { !existingWindowIds.contains($0) } == true }) { return true }
+            for answer in AX.answers(children + windows, [kAXRoleAttribute], workers: 4) {
+                guard case .values(let values) = answer, let role = AX.stringValue(values[0]) else {
+                    throw DesktopError.failed("cannot verify the popup role")
+                }
+                if role == "AXMenu" || role == "AXPopover" { return true }
+            }
+            return false
         }
-        guard opened else { return done(deliveryMode, honored: false, note: "the pop-up did not open") }
+        var openers: [() -> AXError] = []
+        if actions.contains(kAXPressAction as String) { openers.append { AX.perform(el, kAXPressAction) } }
+        if actions.contains(kAXShowMenuAction as String) { openers.append { AX.perform(el, kAXShowMenuAction) } }
+        if let button = AX.elements(el, kAXChildrenAttribute).first(where: { AX.string($0, kAXRoleAttribute) == "AXButton" }) {
+            openers.append { AX.perform(button, kAXPressAction) }
+        }
+        let wasOpen = try isOpen()
+        if !wasOpen, try Self.needsPopupClick(openers: openers, isOpen: isOpen) {
+            guard let f = comboFrame else { return done(deliveryMode, honored: false, note: "the pop-up did not open") }
+            try await tryPointerClick(f.center, window: window)
+        }
 
         let want = Resolver.fold(value).trimmingCharacters(in: .whitespacesAndNewlines)
         let itemRoles: Set<String> = ["AXMenuItem", "AXStaticText", "AXRow", "AXCell"]
@@ -158,8 +177,7 @@ extension MacDesktop {
         var item: AXUIElement?
         var fromPopupWindow: AXUIElement?
         var openedPopupWindow = false
-        var triedClickFallback = false
-        for poll in 0..<20 where item == nil {
+        for _ in 0..<20 where item == nil {
             let directItems = collectPopupItems(from: el)
             let popWins = findPopupWindows()
             if !popWins.isEmpty { openedPopupWindow = true }
@@ -176,21 +194,16 @@ extension MacDesktop {
                     }
                 }
             }
-            if item == nil, poll == 3, !triedClickFallback, directItems.isEmpty, popWins.isEmpty, let f = comboFrame {
-                triedClickFallback = true
-                try await tryPointerClick(f.center, window: window)
-            }
-            if item == nil {
-                do { try await Task.sleep(nanoseconds: 25_000_000) } catch { break }
-            }
+            if item == nil { await Self.waitForTreePopulation(pid: app.pid, withinMs: 25) }
             // A cancelled operation leaves the pop-up open: closing it would be another action.
             if let reason = OperationContext.current?.signal.revocationReason {
                 throw DesktopError.cancelled("\(reason); the pop-up menu was left open")
             }
         }
         guard let item else {
-            AX.perform(el, kAXCancelAction)
-            if openedPopupWindow {
+            try live()
+            if !wasOpen, openedPopupWindow {
+                AX.perform(el, kAXCancelAction)
                 for popWin in findPopupWindows() { AX.perform(popWin, kAXCancelAction) }
                 try await tryEscapeKey()
             }
@@ -233,19 +246,17 @@ extension MacDesktop {
             }
         }
         if !clickedItem {
-            if AX.perform(item, kAXPressAction) != .success {
+            try live()
+            let press = AX.perform(item, kAXPressAction)
+            if Self.surelyNotPerformed(press) {
                 if AX.isSettable(item, kAXSelectedAttribute) {
-                    AX.set(item, kAXSelectedAttribute, kCFBooleanTrue)
+                    clickedItem = !Self.surelyNotPerformed(AX.set(item, kAXSelectedAttribute, kCFBooleanTrue))
                 } else if let f = liveItemFrame ?? AX.frame(item), !f.isEmpty {
                     try await tryPointerClick(f.center, window: popupWinId ?? window)
                     clickedItem = true
                 }
-            } else if let popId = popupWinId {
-                let closed = await waitPopupClosed(id: popId, withinMs: 80)
-                if !closed, let pt = await locatePopupItem(windowId: popId, text: rawLabel.isEmpty ? value : rawLabel) ?? liveItemFrame?.center {
-                    try await tryPointerClick(pt, window: popId)
-                    clickedItem = true
-                }
+            } else {
+                clickedItem = true
             }
         }
         // Final fallback when a sibling popup dialog is still open and neither live item frames nor Vision OCR matched:

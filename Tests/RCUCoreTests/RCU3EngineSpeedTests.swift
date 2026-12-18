@@ -16,6 +16,7 @@ private final class SpeedProbeDesktop: DesktopIO, @unchecked Sendable {
     var allowRefresh = true
     var useWindowHeaderCheck = false
     var fullWalkCount = 0
+    var forcedWalkCount = 0
     var windowListCount = 0
     var headerCheckCount = 0
     var refreshCount = 0
@@ -52,6 +53,7 @@ private final class SpeedProbeDesktop: DesktopIO, @unchecked Sendable {
                 return Snapshot(id: snapshotCounter, app: app, windows: windows, elements: [], focusedRef: nil, truncated: false, durationMs: 0.2)
             }
             fullWalkCount += 1
+            if TaskEngine.requiresFullAXWalk { forcedWalkCount += 1 }
             return Snapshot(id: snapshotCounter, app: app, windows: windows, elements: elements,
                             focusedRef: elements.first(where: \.focused)?.ref, truncated: false, durationMs: 1.0)
         }
@@ -640,6 +642,140 @@ private func elapsedMs(_ start: DispatchTime) -> Double {
                                      request: GoalRequest(app: "ProbeApp", goal: "act", explicit: true, after: .none))
             #expect(r.status == .completed, "\(kind.rawValue): \(r.compactText)")
             #expect(d.fullWalkCount == 2, "expected safety fallback to full walk on \(kind.rawValue), got fullWalkCount=\(d.fullWalkCount)")
+        }
+    }
+}
+
+@Suite struct Wave3SnapshotTests {
+    private func activatedDesktop() -> SpeedProbeDesktop {
+        let d = SpeedProbeDesktop()
+        d.useWindowHeaderCheck = true
+        d.postPerformDelayNs = 3_000_000
+        d.windows[0].isFocused = false
+        d.elements = [el("e5", "AXButton", "Apply", frame: .init(x: 50, y: 80, width: 50, height: 24), window: "w1")]
+        d.onPerform = { action, desktop in
+            if case .hover = action {
+                desktop.mutate {
+                    $0.windows[0].frame = .init(x: 10, y: 20, width: 600, height: 400)
+                    $0.windows[0].isFocused = true
+                    if $0.elements.count == 1 { $0.elements.append(el("e6", "AXStaticText", "Activated")) }
+                }
+                desktop.emit(.focusedWindowChanged)
+            }
+            return ActionOutcome(mode: .foreground, durationMs: 1)
+        }
+        return d
+    }
+
+    private let hovers = "1 hover w1@(0.4,0.45) 0\n2 hover w1@(0.5,0.5) 0"
+
+    @Test func geometrySnapshotUsesLiveFrameThenWalksForSemanticClick() async throws {
+        let d = activatedDesktop()
+        let engine = TaskEngine(desktop: d, planner: nil)
+        let result = await engine.run(program: try PlanDSL.parse(hovers + "\n3 hover w1@(0.5,0.6) 0\n4 click e5"),
+                                      request: GoalRequest(app: d.app.name, goal: "act", explicit: true, after: .none))
+        #expect(result.status == .completed, "\(result.compactText)")
+        #expect(d.headerCheckCount == 2)
+        #expect(d.forcedWalkCount == 1)
+        #expect(d.fullWalkCount == 2)
+        #expect(d.performed.contains { if case .hover(let p, _) = $0 { return p == .init(x: 310, y: 220) }; return false })
+        #expect(engine.shown.last(d.app) == nil)
+    }
+
+    @Test func geometrySnapshotRetainsSafetyChecksAtTranslatedPoints() async throws {
+        let d = activatedDesktop()
+        d.elements = [el("e5", "AXButton", "Delete", frame: .init(x: 295, y: 195, width: 10, height: 10), window: "w1")]
+        let program = Program(steps: [
+            Step(id: 1, action: .hover, target: Target(ref: "w1", relative: .init(x: 0.4, y: 0.45)), amount: 0),
+            Step(id: 2, action: .click, target: Target(point: .init(x: 310, y: 220)))
+        ])
+        let result = await TaskEngine(desktop: d, planner: nil).run(program: program,
+            request: GoalRequest(app: d.app.name, goal: "act", explicit: true, after: .none))
+        #expect(result.status == .needsConfirmation, "\(result.compactText)")
+        #expect(d.fullWalkCount == 1)
+        #expect(d.performed.count == 1)
+    }
+
+    @Test func geometrySnapshotNeverBecomesShownState() async throws {
+        let d = activatedDesktop()
+        let engine = TaskEngine(desktop: d, planner: nil)
+        let result = await engine.run(program: try PlanDSL.parse(hovers),
+                                      request: GoalRequest(app: d.app.name, goal: "act", explicit: true, after: .full))
+        #expect(result.status == .completed, "\(result.compactText)")
+        #expect(d.headerCheckCount == 1)
+        #expect(d.fullWalkCount == 2)
+        let shown = try #require(engine.shown.last(d.app)?.snapshot)
+        #expect(shown.id == 2)
+        #expect(!shown.truncated && shown.element("e6")?.title == "Activated")
+    }
+
+    @Test(arguments: ["unknown", "dialog", "sheet", "new", "hidden", "missing", "noFrame", "noID"])
+    func geometrySnapshotRejectsUnprovenHeaders(_ kind: String) async throws {
+        let d = activatedDesktop()
+        d.customWindowHeaderCheck = { desktop in
+            if kind == "unknown" { return nil }
+            var entries = [WindowHeaderCheck.WindowEntry(windowId: 101, frame: desktop.windows[0].frame)]
+            switch kind {
+            case "sheet": entries[0].isDialogOrSheet = true
+            case "new": entries.append(.init(windowId: 999))
+            case "hidden": entries[0].placement = .hidden
+            case "missing": entries = []
+            case "noFrame": entries[0].frame = nil
+            case "noID": entries.append(.init())
+            default: break
+            }
+            return WindowHeaderCheck(windows: entries, hasDialogOrSheet: kind == "dialog")
+        }
+        let result = await TaskEngine(desktop: d, planner: nil).run(program: try PlanDSL.parse(hovers),
+            request: GoalRequest(app: d.app.name, goal: "act", explicit: true, after: .none))
+        #expect(result.status == .completed, "\(result.compactText)")
+        #expect(d.headerCheckCount == 1 && d.fullWalkCount == 2 && d.forcedWalkCount == 1)
+    }
+
+    @Test(arguments: ["uncertain", "alreadyOpen", "appeared"])
+    func popupNeverReopensWithoutProofOfRejection(_ kind: String) async {
+        let d = SpeedProbeDesktop()
+        d.elements = [el("e1", "AXPopUpButton", "Size", value: "Small", frame: .init(x: 10, y: 10, width: 100, height: 24), actions: ["AXPress"])]
+        if kind == "alreadyOpen" { d.elements.append(el("e2", "AXMenu", nil)) }
+        d.onPerform = { _, desktop in
+            if kind == "appeared" { desktop.mutate { $0.elements.append(el("e2", "AXPopover", nil)) } }
+            return ActionOutcome(mode: .accessibility, honored: false, durationMs: 1, receipt: kind == "uncertain" ? .uncertain : nil)
+        }
+        let result = await TaskEngine(desktop: d, planner: nil).run(
+            program: Program(steps: [Step(id: 1, action: .set, target: Target(ref: "e1"), text: "Large")]),
+            request: GoalRequest(app: d.app.name, goal: "act", explicit: true, after: .none))
+        #expect(result.status != .completed)
+        #expect(d.performed.count == (kind == "alreadyOpen" ? 0 : 1))
+    }
+
+    @Test(arguments: ["45 px", "4.5 px", "4,5 px"])
+    func textEntryVerifiesUncertainDecimalCommit(_ committed: String) async {
+        let d = SpeedProbeDesktop()
+        d.elements = [el("e5", "AXTextField", "Width", value: "16 px", frame: .init(x: 20, y: 50, width: 80, height: 24))]
+        d.onPerform = { action, desktop in
+            if case .setValue = action {
+                desktop.mutate { $0.elements[0].value = committed }
+                desktop.emit(.valueChanged)
+                return ActionOutcome(mode: .accessibility, honored: false, durationMs: 1, receipt: .uncertain)
+            }
+            return nil
+        }
+        let result = await TaskEngine(desktop: d, planner: nil).run(
+            program: Program(steps: [Step(id: 1, action: .set, target: Target(ref: "e5"), text: "4.5")]),
+            request: GoalRequest(app: d.app.name, goal: "act", explicit: true, after: .none))
+        #expect(d.performed.count == 1)
+        if committed == "45 px" {
+            #expect(result.status != .completed)
+            #expect(result.compactText.contains("numeric mismatch: requested 4.5, field committed 45"))
+        } else {
+            #expect(result.status == .completed, "\(result.compactText)")
+        }
+    }
+
+    @Test func textEntryInfersLocaleForIntegersAndPreservesUnitReadback() throws {
+        for unit in ["", " px", "%", " pt", "°"] {
+            #expect(TextEntryController.localizeNumericValue("4.5", fieldValue: "16" + unit, role: "AXTextField", localeDecimalSeparator: ",") == "4,5")
+            try TextEntryController.verifyDecimalCommit(4.5, shown: "4,5" + unit)
         }
     }
 }

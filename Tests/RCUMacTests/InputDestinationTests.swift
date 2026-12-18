@@ -412,3 +412,41 @@ final class Readings: @unchecked Sendable {
         #expect(MacDesktop.unaddressedNote(3)?.contains("3 pointer event(s)") == true)
     }
 }
+
+extension ForegroundPointerTests {
+    @Test func pointerRejectsRegularSiblingButAllowsOverlays() {
+        let p = [ScreenPoint(x: 10, y: 10)]
+        var facts = Self.facts(onScreen: true, top: (2, 100))
+        facts.layer = { _ in 0 }
+        #expect(throws: DesktopError.self) { try MacDesktop.validatePointer(p, app: Self.app, window: 1, facts: facts) }
+        #expect(throws: Never.self) { try MacDesktop.validatePointer(p, app: Self.app, window: 2, facts: facts) }
+        #expect(throws: Never.self) { try MacDesktop.validatePointer(p, app: Self.app, window: nil, facts: facts) }
+        facts.layer = { _ in 3 }
+        #expect(throws: Never.self) { try MacDesktop.validatePointer(p, app: Self.app, window: 1, facts: facts) }
+    }
+
+    @Test func windowHeaderRequiresUsableAXAnswer() {
+        for answer in [AX.Answer.stalled, .gone, .permissionDenied, .values([]), .values([nil, nil, nil, nil, nil]),
+                       .values(["" as CFString, nil, nil, nil, nil]), .values(["AXUnknown" as CFString, nil, nil, nil, nil])] {
+            #expect(MacDesktop.windowHeader(answer) == nil)
+        }
+        #expect(MacDesktop.windowHeader(.values(["AXWindow" as CFString, nil, nil, nil, nil]))?.isDialog == false)
+        #expect(MacDesktop.windowHeader(.values(["AXWindow" as CFString, nil, kCFBooleanTrue, nil, nil]))?.isDialog == true)
+        #expect(MacDesktop.windowHeader(.values(["AXSheet" as CFString, nil, nil, nil, nil]))?.isDialog == true)
+    }
+
+    @Test func popupOpenerStopsOnUncertainOrAlreadyOpen() throws {
+        for result in [AXError.cannotComplete, .success, .actionUnsupported] {
+            var attempts = 0
+            let click = try MacDesktop.needsPopupClick(openers: [
+                { attempts += 1; return result },
+                { attempts += 1; return .actionUnsupported }
+            ], isOpen: { false })
+            #expect(attempts == (result == .actionUnsupported ? 2 : 1))
+            #expect(click == (result == .actionUnsupported))
+        }
+        var attempts = 0
+        let click = try MacDesktop.needsPopupClick(openers: [{ attempts += 1; return .success }], isOpen: { true })
+        #expect(!click && attempts == 0)
+    }
+}

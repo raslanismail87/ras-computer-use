@@ -27,7 +27,7 @@ public enum TextEntryController {
         pattern: #"^\s*[^\d/]{0,8}?[-+]?\d[\d\u00A0\u202F .,]*\d\s*(?:%|°[CFcf]?|[A-Za-zµμ€$£¥]{0,4})?\s*$"#)
 
     /// Rewrites the decimal separator of a plain decimal (`^\s*[-+]?\d+[.,]\d+\s*$`) to match the live control's
-    /// decimal convention (live UI value beats OS locale; `AXIncrementor` falls back to `localeDecimalSeparator`
+    /// decimal convention (live UI value beats OS locale; numeric fields fall back to `localeDecimalSeparator`
     /// when `fieldValue` has no conflicting separator). Never touches IPs, versions, paths, or multi-separator strings.
     public static func localizeNumericValue(
         _ value: String,
@@ -54,7 +54,8 @@ public enum TextEntryController {
             }
         }
 
-        if role == "AXIncrementor" {
+        let numericText = role == "AXTextField" && !WaitHub.unitNumberReadings(fieldValue ?? "").readings.isEmpty
+        if role == "AXIncrementor" || numericText {
             let fv = fieldValue ?? ""
             if localeDecimalSeparator == ",", usesDot, !fv.contains(".") {
                 return value.replacingOccurrences(of: ".", with: ",")
@@ -64,6 +65,21 @@ public enum TextEntryController {
             }
         }
         return value
+    }
+
+    static func decimalRequest(_ value: String, field: UIElement) -> Decimal? {
+        guard field.role == "AXIncrementor" || (field.role == "AXTextField" && !WaitHub.unitNumberReadings(field.value ?? "").readings.isEmpty),
+              plainDecimalRegex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil else { return nil }
+        return Decimal(string: value.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: "."),
+                       locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    static func verifyDecimalCommit(_ requested: Decimal, shown: String?) throws {
+        let readings = WaitHub.unitNumberReadings(shown ?? "").readings
+        guard !readings.isEmpty else { throw DesktopError.failed("could not verify numeric commit of \(requested)") }
+        guard readings.contains(requested) else {
+            throw DesktopError.failed("numeric mismatch: requested \(requested), field committed \(shown ?? "")")
+        }
     }
 
     private static func detectedFieldDecimalSeparator(_ fieldValue: String, localeDecimalSeparator: String) -> String? {

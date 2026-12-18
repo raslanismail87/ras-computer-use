@@ -2,6 +2,40 @@ import Foundation
 
 /// Turns path data into pointer strokes inside a frame on screen.
 public enum StrokeGeometry {
+    static func applySmoothEndpointSnap(_ points: inout [ScreenPoint], start: ScreenPoint?, end: ScreenPoint?,
+                                        clipFrame: ScreenRect? = nil) {
+        guard let first = points.first, let last = points.last, first.distance(to: last) > 4 else { return }
+        func clipped(_ p: ScreenPoint) -> ScreenPoint {
+            guard let f = clipFrame else { return p }
+            return ScreenPoint(x: max(f.minX, min(f.maxX - 1, p.x)), y: max(f.minY, min(f.maxY - 1, p.y)))
+        }
+        let a = start == first ? first : (start.map(clipped) ?? first)
+        let b = end == last ? last : (end.map(clipped) ?? last)
+        guard a != first || b != last else { return }
+        let length = zip(points, points.dropFirst()).reduce(0.0) { $0 + $1.0.distance(to: $1.1) }
+        let radius = min(24, length * 0.35)
+        guard radius > 0 else { return }
+
+        let original = points
+        func shift(_ indices: some Sequence<Int>, from origin: ScreenPoint, to destination: ScreenPoint) {
+            guard destination != origin else { return }
+            var previous = origin
+            var distance = 0.0
+            for i in indices {
+                let p = original[i]
+                distance += previous.distance(to: p)
+                guard distance < radius else { break }
+                previous = p
+                let t = distance / radius
+                let weight = 1 - t * t * (3 - 2 * t)
+                points[i] = clipped(ScreenPoint(x: p.x + (destination.x - origin.x) * weight,
+                                                y: p.y + (destination.y - origin.y) * weight))
+            }
+        }
+        shift(points.indices, from: first, to: a)
+        shift(points.indices.reversed(), from: last, to: b)
+    }
+
     public enum Pressure: Sendable, Hashable {
         /// Plain pointer input.
         case none
