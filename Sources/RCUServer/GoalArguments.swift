@@ -72,9 +72,11 @@ public enum GoalArguments {
         public var probes: [ProbeSpec]
         public var topology: TopologyRequest?
         public var compare: String?
+        public var flipHorizontal: Bool
 
         public init(region: ToolCatalog.RegionSpec? = nil, canvasRect: ScreenRect? = nil, resetCanvasRect: Bool = false,
-                    zoom: Int? = nil, probes: [ProbeSpec] = [], topology: TopologyRequest? = nil, compare: String? = nil) {
+                    zoom: Int? = nil, probes: [ProbeSpec] = [], topology: TopologyRequest? = nil, compare: String? = nil,
+                    flipHorizontal: Bool = false) {
             self.region = region
             self.canvasRect = canvasRect
             self.resetCanvasRect = resetCanvasRect
@@ -82,6 +84,7 @@ public enum GoalArguments {
             self.probes = probes
             self.topology = topology
             self.compare = compare
+            self.flipHorizontal = flipHorizontal
         }
     }
 
@@ -259,7 +262,8 @@ public enum GoalArguments {
             compare = nil
         }
 
-        return LookOptions(region: region, canvasRect: canvasRect, resetCanvasRect: resetCanvasRect, zoom: zoom, probes: probes, topology: topology, compare: compare)
+        return LookOptions(region: region, canvasRect: canvasRect, resetCanvasRect: resetCanvasRect, zoom: zoom,
+                           probes: probes, topology: topology, compare: compare, flipHorizontal: a["flip_h"]?.bool == true)
     }
 
     /// What a tool call's result says of the app after the run (`observe`); a tool call reports the changes unless

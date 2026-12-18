@@ -130,14 +130,16 @@ public final class StageController: NSObject, StageSink {
     }
 
     nonisolated public func prepareForegroundGesture(_ envelope: ScreenRect) async {
-        await MainActor.run {
-            guard self.mode != .off else { return }
+        let changed: Bool = await MainActor.run {
+            guard self.mode != .off else { return false }
             let h = StageCoords.primaryDisplayHeight()
             let appKitRect = StageCoords.quartzToAppKit(rect: envelope, primaryHeight: h)
-            self.pill?.prepareForGesture(envelopeAppKit: appKitRect)
+            return self.pill?.prepareForGesture(envelopeAppKit: appKitRect) ?? false
         }
-        // One brief frame yield (~8 ms) so WindowServer commits the pill hit-test relocation before the HID gesture.
-        try? await Task.sleep(nanoseconds: 8_000_000)
+        // Only yield a frame (~8 ms) when the pill actually relocated or toggled hit-testing.
+        if changed {
+            try? await Task.sleep(nanoseconds: 8_000_000)
+        }
     }
 
     nonisolated public func finishForegroundGesture() {
@@ -265,26 +267,28 @@ public final class StageController: NSObject, StageSink {
 
         case .pointerDrag(_, let pts, let bg, let wid):
             lastDeliveryWasBackground = bg
-            guard let last = pts.last else { return }
+            guard let first = pts.first, let last = pts.last else { return }
             let apPts = pts.map { StageCoords.quartzToAppKit(point: $0, primaryHeight: primaryH) }
+            let start = StageCoords.quartzToAppKit(point: first, primaryHeight: primaryH)
             let end = StageCoords.quartzToAppKit(point: last, primaryHeight: primaryH)
             ensureSurfacesVisible()
             trails.append(ActiveTrail(points: apPts, pressures: nil, startedAt: now, duration: 0.70, isBackground: bg))
             if bg {
                 setGhostTargetWindow(wid)
-                if let first = apPts.first, !hasGhost { spring.snap(to: first); hasGhost = true }
+                if !hasGhost { spring.snap(to: start); hasGhost = true }
                 spring.setTarget(end)
                 ghostTargetAlpha = 1.0
                 ghostLastActiveAt = now
             } else {
-                haloPos = end
+                // Anchor halo at the stroke start; live tip `.pointerMove` callbacks track it forward during delivery.
+                haloPos = start
                 haloExpiresAt = now + 0.65
             }
             ensureDisplayLinkRunning()
 
         case .pointerDraw(_, let pts, let pressures, let bg, let wid):
             lastDeliveryWasBackground = bg
-            guard let last = pts.last else { return }
+            guard let first = pts.first, let last = pts.last else { return }
             // Cap rendered polyline vertices for 120 Hz smoothness.
             let strideStep = max(1, pts.count / 96)
             var sampled: [CGPoint] = []
@@ -299,14 +303,16 @@ public final class StageController: NSObject, StageSink {
             }
             ensureSurfacesVisible()
             trails.append(ActiveTrail(points: sampled, pressures: sampledP, startedAt: now, duration: 0.85, isBackground: bg))
+            let start = StageCoords.quartzToAppKit(point: first, primaryHeight: primaryH)
             let end = StageCoords.quartzToAppKit(point: last, primaryHeight: primaryH)
             if bg {
                 setGhostTargetWindow(wid)
-                if !hasGhost { spring.snap(to: end); hasGhost = true } else { spring.setTarget(end) }
+                if !hasGhost { spring.snap(to: start); hasGhost = true } else { spring.setTarget(end) }
                 ghostTargetAlpha = 1.0
                 ghostLastActiveAt = now
             } else {
-                haloPos = end
+                // Anchor halo at stroke start so live tip updates track the real brush head instead of snapping to the end.
+                haloPos = start
                 haloExpiresAt = now + 0.65
             }
             ensureDisplayLinkRunning()
@@ -320,6 +326,9 @@ public final class StageController: NSObject, StageSink {
                 if !hasGhost { spring.snap(to: ap); hasGhost = true } else { spring.setTarget(ap) }
                 ghostTargetAlpha = 1.0
                 ghostLastActiveAt = now
+            } else {
+                haloPos = ap
+                haloExpiresAt = now + 0.50
             }
             ripples.append(ActiveRipple(center: ap, startedAt: now, duration: 0.28, style: .scroll, isBackground: bg))
             ensureDisplayLinkRunning()

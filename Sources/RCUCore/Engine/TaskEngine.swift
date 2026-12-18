@@ -395,8 +395,11 @@ public final class TaskEngine: @unchecked Sendable {
                 Self.deliveryNote(app: run.app.name, realInput: run.realInputKinds.values.reduce(into: Set<InputKind>()) { $0.formUnion($1) },
                                   records: run.records, explicit: run.explicit, status: status)
             }
-            return GoalResult(status: status, summary: note.map { "\(summary); \($0)" } ?? summary, steps: r?.records ?? [], timing: t,
-                              observation: observation, pending: pending, skill: skill, app: r?.app.name)
+            var out = GoalResult(status: status, summary: note.map { "\(summary); \($0)" } ?? summary, steps: r?.records ?? [], timing: t,
+                                 observation: observation, pending: pending, skill: skill, app: r?.app.name)
+            out.pointerBounds = r?.pointerBounds
+            out.lastPointerPoint = r?.lastPointerPoint
+            return out
         }
         func cancelled(_ r: Run?, _ reason: String, at step: Step? = nil) -> GoalResult {
             let done = Self.performed(r?.records ?? []).count

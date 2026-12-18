@@ -50,10 +50,16 @@ public enum SharedPictureCapture {
         return nil
     }
 
+    /// The window the app currently has focused (sheet, alert, or panel in front), returning ID and screen frame.
+    public static func focusedWindow(desktop: any DesktopIO, app: AppRef) async -> (id: UInt32?, frame: ScreenRect?) {
+        let head = try? await desktop.snapshot(app, options: SnapshotOptions(allWindows: false, maxElements: 0, maxDepth: 0))
+        let win = head?.windows.first(where: \.isFocused) ?? head?.windows.first
+        return (win?.windowId, win?.frame)
+    }
+
     /// The window the app currently has focused (sheet, alert, or panel in front).
     public static func focusedWindowId(desktop: any DesktopIO, app: AppRef) async -> UInt32? {
-        let head = try? await desktop.snapshot(app, options: SnapshotOptions(allWindows: false, maxElements: 0, maxDepth: 0))
-        return (head?.windows.first(where: \.isFocused) ?? head?.windows.first)?.windowId
+        await focusedWindow(desktop: desktop, app: app).id
     }
 
     /// Encodes a captured image as a JPEG capped to about 1.2 megapixels unless `maxSide` is provided.
@@ -71,6 +77,29 @@ public enum SharedPictureCapture {
         return try encodeWindowJPEG(desktop: desktop, cap: cap, maxSide: maxSide)
     }
 
+    /// Computes a padded window-normalized `0..1` fovea crop around screen-point `actionBounds` inside `windowFrame`.
+    public static func foveaNormalizedRect(actionBounds: ScreenRect, in windowFrame: ScreenRect,
+                                           minPadPt: Double = 48.0, minSidePt: Double = 120.0) -> ScreenRect? {
+        guard windowFrame.width > 1, windowFrame.height > 1 else { return nil }
+        guard let clipped = actionBounds.intersection(windowFrame) ?? (windowFrame.contains(actionBounds.center) ? actionBounds : nil) else {
+            return nil
+        }
+        let pad = max(minPadPt, 0.25 * max(clipped.width, clipped.height))
+        var w = max(minSidePt, clipped.width + pad * 2)
+        var h = max(minSidePt, clipped.height + pad * 2)
+        let cx = clipped.center.x, cy = clipped.center.y
+        w = min(w, windowFrame.width)
+        h = min(h, windowFrame.height)
+        let x0 = max(windowFrame.minX, min(windowFrame.maxX - w, cx - w * 0.5))
+        let y0 = max(windowFrame.minY, min(windowFrame.maxY - h, cy - h * 0.5))
+        return clampNormalizedRect(ScreenRect(
+            x: (x0 - windowFrame.minX) / windowFrame.width,
+            y: (y0 - windowFrame.minY) / windowFrame.height,
+            width: w / windowFrame.width,
+            height: h / windowFrame.height
+        ))
+    }
+
     /// Captures a bounded post-action screenshot or visual diff respecting `engine.safety` and `allowanceMs`.
     public static func captureAfterPicture(
         desktop: any DesktopIO,
@@ -80,6 +109,7 @@ public enum SharedPictureCapture {
         baselineWindowId: UInt32?,
         allowanceMs: Int,
         engine: TaskEngine,
+        actionBounds: ScreenRect? = nil,
         captureVisualDiff: @escaping VisualDiffCapture
     ) async -> Outcome {
         let safety = engine.safety
@@ -95,22 +125,32 @@ public enum SharedPictureCapture {
             case .full:
                 let jpeg = try? await windowJPEG(desktop: desktop, app: target)
                 return Outcome(image: jpeg, visualDiff: nil)
-            case .diff, .canvas, .roi:
-                let afterWindowId = await focusedWindowId(desktop: desktop, app: target) ?? baselineWindowId
+            case .diff, .canvas, .roi, .fovea:
+                let focused = await focusedWindow(desktop: desktop, app: target)
+                let afterWindowId = focused.id ?? baselineWindowId
                 // Never crop a newly focused dialog/popup window using the parent window's cached canvas rectangle.
                 let matchingCanvas: CanvasFrame? = activeCanvas.flatMap { cf in
                     guard let afterWindowId else { return cf }
                     return cf.windowId == afterWindowId ? cf : nil
                 }
-                let windowROI: ScreenRect? = roi.flatMap { spec in
+                var windowROI: ScreenRect? = roi.flatMap { spec in
                     if spec.inCanvas {
                         guard let canvas = matchingCanvas else { return nil }
                         return clampNormalizedRect(canvas.windowNormalized(fromCanvasRect: spec.rect))
                     }
                     return spec.rect
                 }
+                if mode == .fovea, windowROI == nil {
+                    let refFrame = focused.frame ?? matchingCanvas?.windowFrame
+                    if let bounds = actionBounds, let wf = refFrame,
+                       let auto = foveaNormalizedRect(actionBounds: bounds, in: wf) {
+                        windowROI = auto
+                    } else if let cf = matchingCanvas {
+                        windowROI = cf.normalizedRect
+                    }
+                }
                 if let diffOut = try? await captureVisualDiff(target, afterWindowId, matchingCanvas, mode, windowROI, 0.8) {
-                    let summary: VisualDiffSummary? = (mode == .diff) ? diffOut.summary : nil
+                    let summary: VisualDiffSummary? = (mode == .diff || mode == .fovea) ? diffOut.summary : nil
                     let jpeg: Data? = (summary?.omittedImage == true) ? nil : diffOut.jpeg
                     return Outcome(image: jpeg, visualDiff: summary)
                 }
@@ -548,7 +588,7 @@ public enum SharedLookExecutor {
 
         // `overlay: "canvas"`, `probe`, `canvas_rect`, and `topology` stay text-only unless the caller asks for
         // `image: true`, `region`, `zoom`, or a drawn overlay (`grid`, `marks`, `canvas+grid`).
-        let wantImage = a["image"]?.bool ?? (windowRegionRect != nil || lookOpts.zoom != nil || (overlay.map { $0 != .none && $0 != .canvas } ?? false))
+        let wantImage = a["image"]?.bool ?? (windowRegionRect != nil || lookOpts.zoom != nil || lookOpts.flipHorizontal || (overlay.map { $0 != .none && $0 != .canvas } ?? false))
         var attachedJPEG: Data?
         if wantImage {
             let effectiveOverlay: VisualOverlay = overlay ?? (!drawn.isEmpty ? .grid : .none)
@@ -590,6 +630,10 @@ public enum SharedLookExecutor {
                     cap = desktop.renderOverlay(cap, overlay: effectiveOverlay, marks: visualScene?.marks ?? [],
                                                 normalizedRegion: appliedRegion, canvasFrame: activeCanvas,
                                                 unlabeledElements: unlabeledForOverlay)
+                }
+                if lookOpts.flipHorizontal {
+                    cap = cap.flippedHorizontally()
+                    supplementary.append("flip: horizontal (display only; coords remain unflipped)")
                 }
                 attachedJPEG = try SharedPictureCapture.encodeWindowJPEG(desktop: desktop, cap: cap)
             } catch let DesktopError.permissionMissing(detail) {

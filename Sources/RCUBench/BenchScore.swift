@@ -39,6 +39,63 @@ public struct BenchScore: Codable, Sendable, Hashable {
     public var metrics: [String: Double]
 }
 
+/// Objective cursor-naturalness metrics computed from recorded pointer event timestamps and coordinates.
+public struct KinematicReport: Codable, Equatable, Sendable {
+    public var sampleCount: Int
+    public var medianDtMs: Double
+    public var p95DtMs: Double
+    /// Mean absolute deviation of inter-sample `dt` around `medianDtMs` (lower = cleaner compositor pacing).
+    public var jitterMs: Double
+    /// Fraction of stroke duration (`0...1`) at which peak instantaneous speed occurred (`~0.35–0.45` is human-like skewed).
+    public var peakVelocityFraction: Double
+    public var maxJumpPt: Double
+    public var hasTeleport: Bool
+
+    public static func analyze(_ events: [BenchEvent], teleportThresholdPt: Double = 80.0) -> KinematicReport {
+        let pts = events.compactMap { e -> (t: Double, p: ScreenPoint)? in
+            guard e.kind == .drag || e.kind == .down || e.kind == .up, let p = e.point else { return nil }
+            return (e.t, p)
+        }
+        guard pts.count >= 2 else {
+            return KinematicReport(sampleCount: pts.count, medianDtMs: 0, p95DtMs: 0, jitterMs: 0,
+                                   peakVelocityFraction: 0.5, maxJumpPt: 0, hasTeleport: false)
+        }
+        var dts: [Double] = []
+        var maxJump = 0.0
+        var peakSpeed = -1.0
+        var peakT = pts[0].t
+        let totalT = max(1e-6, pts[pts.count - 1].t - pts[0].t)
+        for i in 1..<pts.count {
+            let dt = max(0, pts[i].t - pts[i - 1].t)
+            let dtMs = dt * 1000.0
+            dts.append(dtMs)
+            let d = pts[i - 1].p.distance(to: pts[i].p)
+            if d > maxJump { maxJump = d }
+            if dt > 1e-6 {
+                let speed = d / dt
+                if speed > peakSpeed {
+                    peakSpeed = speed
+                    peakT = 0.5 * (pts[i - 1].t + pts[i].t)
+                }
+            }
+        }
+        let sorted = dts.sorted()
+        let median = sorted[sorted.count / 2]
+        let p95 = sorted[min(sorted.count - 1, Int((Double(sorted.count - 1) * 0.95).rounded(.up)))]
+        let mad = dts.map { abs($0 - median) }.reduce(0, +) / Double(dts.count)
+        let peakFrac = max(0.0, min(1.0, (peakT - pts[0].t) / totalT))
+        return KinematicReport(
+            sampleCount: pts.count,
+            medianDtMs: median,
+            p95DtMs: p95,
+            jitterMs: mad,
+            peakVelocityFraction: peakFrac,
+            maxJumpPt: maxJump,
+            hasTeleport: maxJump > teleportThresholdPt
+        )
+    }
+}
+
 /// The handle as the window moves it: pressed inside, it follows the pointer with the offset it was grabbed at.
 public struct DragState: Sendable {
     public private(set) var center: ScreenPoint

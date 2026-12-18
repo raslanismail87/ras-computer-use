@@ -128,7 +128,7 @@ struct Ask: AsyncParsableCommand {
             throw ValidationError("ask is disabled under structural disclosure policy (screenshots cannot be sent to a model judge)")
         }
         let client = try? Models.client()
-        let activeJudge = JudgeFactory.makeJudge(remoteClient: client)
+        let activeJudge = JudgeFactory.makeConfiguredJudge(remoteClient: client)
         guard let activeJudge else {
             throw ValidationError("no visual judge available: set OPENROUTER_API_KEY or enable RCU_LOCAL_JUDGE=1 on macOS 27+")
         }

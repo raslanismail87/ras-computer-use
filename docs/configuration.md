@@ -50,16 +50,21 @@ line `INCEPTION_API_KEY=…` and the same file rules. It is searched like the Op
 5. the project's `.env.inception`;
 6. the build checkout.
 
-Requests go to `https://api.inceptionlabs.ai/v1/chat/completions` with the model without its prefix (`mercury-3`). The visual
-judge is only available through OpenRouter.
+Requests go to `https://api.inceptionlabs.ai/v1/chat/completions` with the model without its prefix (`mercury-3`). Visual
+judging runs through Gemini (`gemini-decision-2`) or OpenRouter.
 
-### Gemini 4 Live (optional, primary stateful visual pilot)
+### Gemini API (optional: `gemini-decision-2` judge & `gemini_4_live` pilot)
 
-`GEMINI_API_KEY` (or `GOOGLE_API_KEY` if unset) powers the opt-in `gemini_4_live` stateful visual pilot over `v1beta`
-`BidiGenerateContent` WebSockets (`models/gemini-4-live`). It follows the same `chmod 600` file rules and search order
-using `RCU_GEMINI_ENV_FILE` and `~/.config/ras-computer-use/.env.gemini`. The key is never printed, logged, or echoed
-in errors. A persistent WebSocket connection does not guarantee server-side KV cache reuse (only server-reported
-`cachedContentTokenCount` is recorded).
+`GEMINI_API_KEY` (or `GOOGLE_API_KEY` if unset) powers both:
+
+- **Native visual judging (`gemini-decision-2`)** via `POST https://generativelanguage.googleapis.com/v1beta/decisions`
+  (`ask`, `check`, `mark"…"` grounding, and `ActionCritic`). It evaluates closed-ended `noul` (`[0, 1]`), `choice`, and
+  `score` questions in a single prefill pass with 0 output tokens. The key is sent strictly in `x-goog-api-key`.
+- **Opt-in `gemini_4_live` stateful visual pilot** over `v1beta` `BidiGenerateContent` WebSockets (`models/gemini-4-live`).
+
+It follows the same `chmod 600` file rules and search order using `RCU_GEMINI_ENV_FILE` and
+`~/.config/ras-computer-use/.env.gemini`. The key is never printed, logged, or echoed in errors. A persistent WebSocket
+connection does not guarantee server-side KV cache reuse (only server-reported `cachedContentTokenCount` is recorded).
 
 ### Local OpenAI-compatible server (optional, zero API key)
 
@@ -93,7 +98,7 @@ rcu doctor
 | `RCU_PRIVACY_CEILING` | `full` | Process-wide 2D privacy ceiling (`inference` × `disclosure`) applied before constructing any model client or warmup probe: `full`, `structural`, `local_engine` / `local_only` (loopback-only + `structural` disclosure, which disables planning/judges and remote warmup), `local_full` (loopback-only + `full` disclosure, permitting local loopback **planning** — `JudgeFactory` excludes local OpenAI-compatible clients from its remote judge, automatically falls back to an available local `FoundationModels` judge on macOS 27+ when no cloud client is configured, and treats `RCU_LOCAL_JUDGE=1` as a preference to use the local judge first or in hybrid mode alongside a cloud judge under `full`), or `<inference>:<disclosure>`. Unrecognized non-empty values fail closed to `local_engine`. |
 | `RCU_LOCKS_DIR` | `~/Library/Application Support/ras-computer-use/locks` | Directory for cross-process `desktop.lock` and per-process assistive-flag locks (kept outside `Caches` so cache eviction cannot split lock inodes). |
 | `RCU_CURSOR` | `auto` (`off` under `CI` / `RCU_BENCH=1`) | Visible `Stage` cursor overlay in `RCU.app`: `auto`, `on`, or `off`. |
-| `RCU_HUMAN_GLIDE` | `on` (`off` under `CI` / `RCU_BENCH=1`) | `0` disables the fast minimum-jerk pointer glide before foreground clicks, drags, moves, and between `draw` strokes (background delivery never glides). |
+| `RCU_HUMAN_GLIDE` | `on` (`off` under `CI` / `RCU_BENCH=1`) | `0` disables the asymmetric Fitts's-Law pointer glide (with optional subtle overshoot on long moves, eased scroll gliding, and tapered pen follow-through) before foreground clicks, drags, scrolls, moves, and between `draw` strokes (background delivery never glides). |
 | `RCU_HUD` | `auto` (`off` under `CI` / `RCU_BENCH=1`) | Native `Opt+Space` floating command HUD in `RCU.app`: `auto`, `on`, or `off`. Microphone access stays off unless explicitly started with user consent. |
 | `RCU_RECORD_FAILURES` | unset (`off`) | `1` opts in to redacted failure recording (still requires explicit per-session consent and tears down immediately on stop/quit; no automatic pixel DVR). |
 | `RCU_ATTENTION` | `background_first` | Process-wide attention ceiling (`strict_background`, `background_first`, `foreground`). `strict_background` refuses focus activation, Space switches, physical cursor moves, and pasteboard writes. |
@@ -103,6 +108,9 @@ rcu doctor
 | `RCU_PILOT_MODE` | `off` | Experimental/unwired stateful visual pilot routing: `off` (default), `explicit` (opt-in), or `auto_cold_visual` (intended only after runtime integration and a passing 4-way ablation via `scripts/host-bench/ablation.py`). `ExecutionMachine`, `IRSimulator`, and `DualRunShadow` are also experimental library components; the live engine runs `IRAdmitter` then executes the admitted program. |
 | `RCU_PILOT_PROVIDER` | `gemini_4_live` | Pilot backend: `gemini_4_live` (primary), `local_loopback` (MLX/vLLM/Ollama; note a loopback URL alone does not guarantee offline privacy), or `openrouter`. GPT-Live is excluded. |
 | `RCU_PILOT_MODEL` | `google/gemini-2.5-flash` (OpenRouter) / `RCU_PLANNER_MODEL` (loopback) | Model ID used by `openrouter` or `local_loopback` pilot adapters. |
+| `RCU_JUDGE_PROVIDER` | `auto` | Visual judge routing: `auto` (prefers native `GeminiDecisionJudge` when `GEMINI_API_KEY` is configured, else OpenRouter `DecisionJudge`), `gemini`, or `openrouter`. |
+| `RCU_GEMINI_DECISION_MODEL` | `gemini-decision-2` | Model ID for the native Gemini Decisions API judge (`POST /v1beta/decisions`, 0 output tokens). |
+| `RCU_GEMINI_DECISION_RESOLUTION` | unset | Optional image resolution sent to `gemini-decision-2` (`low`, `medium`, `high`, or `ultra_high`; image-only). |
 | `RCU_GEMINI_LIVE_MODEL` | `gemini-4-live` | Gemini Live model ID for the `gemini_4_live` pilot adapter. |
 | `RCU_GEMINI_THINKING_LEVEL` | `minimal` | Thinking level for `gemini-4-live`: `minimal` (lowest latency) or `low` / `medium` / `high` (background reasoning; `thinking_budget` and `XHIGH` are unsupported). |
 | `RCU_YIELD` | on | `0` stops foreground input from waiting while someone is using the mouse or keyboard. |

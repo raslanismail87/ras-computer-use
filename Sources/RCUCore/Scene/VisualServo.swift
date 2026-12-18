@@ -285,3 +285,192 @@ public struct VisualServoController: Sendable {
         return m <= span ? (lo + m) : (hi - (m - span))
     }
 }
+
+/// Unified pixel-only local target tracker contract for closed-loop 120 Hz visual servoing.
+public protocol VisualTargetTracker: Sendable {
+    func detect(in image: CapturedImage, roi: ScreenRect?, stride step: Int) -> ColorTargetTracker.Detection?
+}
+
+extension ColorTargetTracker: VisualTargetTracker {}
+
+/// Illumination-invariant grayscale patch tracker (zero-mean normalized cross-correlation, ZNCC).
+/// Tracks arbitrary textured UI landmarks (slider thumbs, Bezier handles, icons, playheads) without knowing a flat color.
+public struct PatchTargetTracker: VisualTargetTracker, Equatable, Sendable {
+    public let width: Int
+    public let height: Int
+    /// Zero-mean, unit-norm grayscale template (`width * height` values).
+    public let normalizedTemplate: [Double]
+    public let minCorrelation: Double
+
+    public init?(width: Int, height: Int, luma: [Double], minCorrelation: Double = 0.72) {
+        guard width >= 3, height >= 3, luma.count == width * height else { return nil }
+        let n = Double(luma.count)
+        let mean = luma.reduce(0, +) / n
+        var centered = [Double](repeating: 0, count: luma.count)
+        var energy = 0.0
+        for i in 0..<luma.count {
+            let v = luma[i] - mean
+            centered[i] = v
+            energy += v * v
+        }
+        let norm = sqrt(energy)
+        guard norm > 1e-3 else { return nil }
+        self.width = width
+        self.height = height
+        self.normalizedTemplate = centered.map { $0 / norm }
+        self.minCorrelation = max(-1.0, min(1.0, minCorrelation))
+    }
+
+    /// Captures a square `(2*radiusPx + 1)` grayscale template centered on screen point `center`.
+    public static func capture(from image: CapturedImage, center: ScreenPoint, radiusPx: Int = 6,
+                               minCorrelation: Double = 0.72) -> PatchTargetTracker? {
+        let r = max(2, min(24, radiusPx))
+        let side = r * 2 + 1
+        let (fx, fy) = image.pixel(of: center)
+        let cx = Int(fx.rounded()), cy = Int(fy.rounded())
+        guard cx - r >= 0, cy - r >= 0, cx + r < image.width, cy + r < image.height,
+              image.pixels.count >= image.width * image.height * 4 else { return nil }
+        var luma = [Double](repeating: 0, count: side * side)
+        for dy in -r...r {
+            let row = (cy + dy) * image.width
+            for dx in -r...r {
+                let i = (row + (cx + dx)) * 4
+                luma[(dy + r) * side + (dx + r)] =
+                    0.299 * Double(image.pixels[i]) + 0.587 * Double(image.pixels[i + 1]) + 0.114 * Double(image.pixels[i + 2])
+            }
+        }
+        return PatchTargetTracker(width: side, height: side, luma: luma, minCorrelation: minCorrelation)
+    }
+
+    public func detect(in image: CapturedImage, roi: ScreenRect? = nil, stride step: Int = 1) -> ColorTargetTracker.Detection? {
+        let iw = image.width, ih = image.height
+        let scale = image.scale > 0 ? image.scale : 1.0
+        guard iw >= width, ih >= height, image.pixels.count >= iw * ih * 4 else { return nil }
+        let halfW = width / 2, halfH = height / 2
+        let strideStep = max(1, step)
+
+        let minCX: Int, maxCX: Int, minCY: Int, maxCY: Int
+        if let roi {
+            minCX = max(halfW, Int(floor((roi.minX - image.origin.x) * scale)))
+            maxCX = min(iw - 1 - halfW, Int(ceil((roi.maxX - image.origin.x) * scale)))
+            minCY = max(halfH, Int(floor((roi.minY - image.origin.y) * scale)))
+            maxCY = min(ih - 1 - halfH, Int(ceil((roi.maxY - image.origin.y) * scale)))
+            guard minCX <= maxCX, minCY <= maxCY else { return nil }
+        } else {
+            minCX = halfW; maxCX = iw - 1 - halfW
+            minCY = halfH; maxCY = ih - 1 - halfH
+        }
+
+        let count = Double(width * height)
+        var bestScore = minCorrelation
+        var bestX = -1, bestY = -1
+
+        image.pixels.withUnsafeBufferPointer { buf in
+            normalizedTemplate.withUnsafeBufferPointer { tpl in
+                guard let px = buf.baseAddress, let tp = tpl.baseAddress else { return }
+                var cy = minCY
+                while cy <= maxCY {
+                    var cx = minCX
+                    while cx <= maxCX {
+                        var sum = 0.0, sumSq = 0.0, dot = 0.0
+                        var ti = 0
+                        for dy in 0..<height {
+                            let row = (cy - halfH + dy) * iw + (cx - halfW)
+                            for dx in 0..<width {
+                                let i = (row + dx) * 4
+                                let v = 0.299 * Double(px[i]) + 0.587 * Double(px[i + 1]) + 0.114 * Double(px[i + 2])
+                                sum += v
+                                sumSq += v * v
+                                dot += v * tp[ti]
+                                ti += 1
+                            }
+                        }
+                        let variance = sumSq - (sum * sum) / count
+                        if variance > 1e-4 {
+                            // `tp` already has zero mean and unit norm, so dot(v - mean, tp) == dot(v, tp).
+                            let score = dot / sqrt(variance)
+                            if score >= bestScore {
+                                bestScore = score
+                                bestX = cx
+                                bestY = cy
+                            }
+                        }
+                        cx += strideStep
+                    }
+                    cy += strideStep
+                }
+            }
+        }
+
+        guard bestX >= 0, bestY >= 0 else { return nil }
+        let center = ScreenPoint(x: image.origin.x + (Double(bestX) + 0.5) / scale,
+                                 y: image.origin.y + (Double(bestY) + 0.5) / scale)
+        let bw = Double(width) / scale, bh = Double(height) / scale
+        let box = ScreenRect(x: center.x - bw * 0.5, y: center.y - bh * 0.5, width: bw, height: bh)
+        return ColorTargetTracker.Detection(center: center, estimatedRadius: max(bw, bh) * 0.5,
+                                            pixelCount: width * height, boundingBox: box)
+    }
+}
+
+/// Local pixel-only edge/gradient snap helper: snaps a rough cursor point onto the strongest Sobel edge peak
+/// inside a small radius (useful for resize borders, dividers, corners, and joining existing stroke endpoints).
+public enum EdgeSnapper {
+    public struct SnapResult: Equatable, Sendable {
+        public var point: ScreenPoint
+        public var gradient: Double
+        public var distancePt: Double
+    }
+
+    public static func snap(near target: ScreenPoint, in image: CapturedImage, radiusPt: Double = 10.0,
+                            minGradient: Double = 36.0) -> SnapResult? {
+        let w = image.width, h = image.height
+        let scale = image.scale > 0 ? image.scale : 1.0
+        guard w >= 3, h >= 3, image.pixels.count >= w * h * 4, radiusPt > 0 else { return nil }
+        let (fx, fy) = image.pixel(of: target)
+        let cx = Int(fx.rounded()), cy = Int(fy.rounded())
+        let rPx = max(1, Int(ceil(radiusPt * scale)))
+        let x0 = max(1, cx - rPx), x1 = min(w - 2, cx + rPx)
+        let y0 = max(1, cy - rPx), y1 = min(h - 2, cy + rPx)
+        guard x0 <= x1, y0 <= y1 else { return nil }
+
+        func luma(_ buf: UnsafePointer<UInt8>, _ x: Int, _ y: Int) -> Double {
+            let i = (y * w + x) * 4
+            return 0.299 * Double(buf[i]) + 0.587 * Double(buf[i + 1]) + 0.114 * Double(buf[i + 2])
+        }
+
+        var bestScore = -1.0
+        var bestGrad = 0.0
+        var bestX = -1, bestY = -1
+        let maxDistPx = max(1.0, Double(rPx))
+
+        image.pixels.withUnsafeBufferPointer { raw in
+            guard let buf = raw.baseAddress else { return }
+            for y in y0...y1 {
+                for x in x0...x1 {
+                    let distPx = hypot(Double(x - cx), Double(y - cy))
+                    if distPx > maxDistPx + 0.5 { continue }
+                    let gx = -luma(buf, x - 1, y - 1) + luma(buf, x + 1, y - 1)
+                        - 2 * luma(buf, x - 1, y) + 2 * luma(buf, x + 1, y)
+                        - luma(buf, x - 1, y + 1) + luma(buf, x + 1, y + 1)
+                    let gy = -luma(buf, x - 1, y - 1) - 2 * luma(buf, x, y - 1) - luma(buf, x + 1, y - 1)
+                        + luma(buf, x - 1, y + 1) + 2 * luma(buf, x, y + 1) + luma(buf, x + 1, y + 1)
+                    let mag = hypot(gx, gy) * 0.25
+                    guard mag >= minGradient else { continue }
+                    // Favor strong edges close to the requested point so nearby edges win over distant walls.
+                    let proximity = 1.0 - 0.35 * (distPx / (maxDistPx + 1.0))
+                    let score = mag * proximity
+                    if score > bestScore {
+                        bestScore = score
+                        bestGrad = mag
+                        bestX = x
+                        bestY = y
+                    }
+                }
+            }
+        }
+        guard bestX >= 0, bestY >= 0 else { return nil }
+        let snapped = ScreenPoint(x: image.origin.x + (Double(bestX) + 0.5) / scale,
+                                  y: image.origin.y + (Double(bestY) + 0.5) / scale)
+        return SnapResult(point: snapped, gradient: bestGrad, distancePt: target.distance(to: snapped))
+    }
+}

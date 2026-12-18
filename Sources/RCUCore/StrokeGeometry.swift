@@ -35,6 +35,15 @@ public enum StrokeGeometry {
         case follow(magnitude: Double = 0.45)
     }
 
+    public enum HandFeel: String, Sendable, Hashable, CaseIterable {
+        /// Exact deterministic geometry and pressure (default; preserves all precision and benchmark tests).
+        case steady
+        /// Subtle organic low-frequency perpendicular wobble (<= 0.55 pt, zero at endpoints) and gentle velocity-coupled pressure.
+        case natural
+        /// Looser hand-drawn sketch wobble (<= 1.2 pt, zero at endpoints) and stronger velocity-coupled pressure.
+        case sketch
+    }
+
     public struct Options: Sendable, Hashable {
         /// The coordinate space of the data (nil = 0 0 100 100).
         public var viewBox: ScreenRect?
@@ -70,11 +79,17 @@ public enum StrokeGeometry {
         public var closureOverlapPt: Double?
         /// Optional brush diameter (in viewBox units) for closed-shape area filling via inset perimeter + even-odd serpentine scanlines.
         public var fill: Double?
+        /// Response-curve gamma applied to emitted pressure (`p -> p^gamma`, default `1.0`). Use `< 1.0` (e.g. `0.5`) to
+        /// linearize apps whose brush engine applies a quadratic size/opacity response.
+        public var pressureGamma: Double
+        /// Optional organic hand feel (default `.steady` = exact geometry with no wobble or velocity-pressure coupling).
+        public var hand: HandFeel
 
         public init(viewBox: ScreenRect? = nil, stretch: Bool = false, pressure: Pressure = .none, maxSpeed: Double = 2400,
                     eventInterval: Double = 0.012, tolerance: Double = 0.35, minSpacing: Double = 0.4, maxPoints: Int = 200_000,
                     straightStrideMultiplier: Double = 1.0, quality: Quality = .fast, tilt: Tilt = .none,
-                    rotation: Double? = nil, dwellEndTicks: Int? = nil, closureOverlapPt: Double? = nil, fill: Double? = nil) {
+                    rotation: Double? = nil, dwellEndTicks: Int? = nil, closureOverlapPt: Double? = nil, fill: Double? = nil,
+                    pressureGamma: Double = 1.0, hand: HandFeel = .steady) {
             self.viewBox = viewBox
             self.stretch = stretch
             self.pressure = pressure
@@ -90,6 +105,8 @@ public enum StrokeGeometry {
             self.dwellEndTicks = dwellEndTicks
             self.closureOverlapPt = closureOverlapPt
             self.fill = fill
+            self.pressureGamma = pressureGamma
+            self.hand = hand
         }
     }
 
@@ -104,7 +121,7 @@ public enum StrokeGeometry {
     }
 
     /// The names `options(_:)` reads.
-    public static let optionNames = ["box", "fit", "pressure", "speed", "quality", "tilt", "rotation", "dwell_end", "fill"]
+    public static let optionNames = ["box", "fit", "pressure", "pressure_gamma", "hand", "speed", "quality", "tilt", "rotation", "dwell_end", "fill"]
 
     /// Reads a draw step's `key=value` settings.
     public static func options(_ settings: [String: String]) throws -> Options {
@@ -178,6 +195,16 @@ public enum StrokeGeometry {
                     throw GeometryError("fill: expected brush width above 0, got \"\(raw)\"")
                 }
                 o.fill = w
+            case "pressure_gamma":
+                guard let g = Double(value), g.isFinite, (0.15...4.0).contains(g) else {
+                    throw GeometryError("pressure_gamma: expected number in 0.15..4.0, got \"\(raw)\"")
+                }
+                o.pressureGamma = g
+            case "hand":
+                guard let h = HandFeel(rawValue: value) else {
+                    throw GeometryError("hand: expected steady, natural, or sketch, got \"\(raw)\"")
+                }
+                o.hand = h
             default:
                 throw GeometryError("unknown draw option \"\(key)\" (the options are \(optionNames.joined(separator: ", ")))")
             }
@@ -627,7 +654,24 @@ public enum StrokeGeometry {
             let scaled = u * Double(pts.count - 1)
             let lo = max(0, min(pts.count - 2, Int(scaled.rounded(.down))))
             let frac = scaled - Double(lo)
-            return pts[lo] + (pts[lo + 1] - pts[lo]) * frac
+            if pts.count == 2 || frac <= 1e-12 { return pts[lo] }
+            if frac >= 1.0 - 1e-12 { return pts[lo + 1] }
+            // Monotone Hermite (Fritsch-Carlson) over uniform knots: C¹-smooth and never overshoots local extrema.
+            func slope(at k: Int) -> Double {
+                if k == 0 { return pts[1] - pts[0] }
+                if k == pts.count - 1 { return pts[k] - pts[k - 1] }
+                let d0 = pts[k] - pts[k - 1]
+                let d1 = pts[k + 1] - pts[k]
+                if d0 * d1 <= 0 { return 0 }
+                return 2.0 * d0 * d1 / (d0 + d1)
+            }
+            let m0 = slope(at: lo), m1 = slope(at: lo + 1)
+            let t2 = frac * frac, t3 = t2 * frac
+            let val = (2 * t3 - 3 * t2 + 1) * pts[lo]
+                + (t3 - 2 * t2 + frac) * m0
+                + (-2 * t3 + 3 * t2) * pts[lo + 1]
+                + (t3 - t2) * m1
+            return max(0.0, min(1.0, val))
         }
     }
 
@@ -829,8 +873,8 @@ public enum StrokeGeometry {
     static let smoothStartAccelLength = 14.0
     /// Distance from stroke end over which `.smooth` quality mode decelerates so stabilizers catch up.
     static let smoothEndDecelLength = 20.0
-    /// Curvature drag coefficient `c` in `v(κ) = v_max / (1 + c * |κ|)`.
-    static let curvatureDrag = 12.0
+    /// Curvature gain `c` in the two-thirds power-law speed profile `v(κ) = v_max / (1 + c * |κ|)^(1/3)`.
+    static let curvatureDrag = 28.0
 
     /// The stroke with points added wherever two would lie farther apart than the pointer may travel between two
     /// events, and with its pressures, optional stylus tilt/rotation, and stabilizer dwell.
@@ -879,10 +923,15 @@ public enum StrokeGeometry {
             case .none, .constant: return false
             }
         }()
+        let gamma = options.pressureGamma
+        func calibrate(_ p: Double) -> Double {
+            let clamped = max(0.0, min(1.0, p))
+            return abs(gamma - 1.0) <= 1e-9 ? clamped : pow(clamped, gamma)
+        }
         func pressure(_ i: Int, _ fraction: Double) -> Double? {
             func between(_ a: Double, _ b: Double) -> Double { fraction == 1 ? b : a + (b - a) * fraction }
-            if let explicit { return between(explicit[i], explicit[i + 1]) }
-            return pressureValue(for: options.pressure, at: between(along[i], along[i + 1]), of: length)
+            if let explicit { return calibrate(between(explicit[i], explicit[i + 1])) }
+            return pressureValue(for: options.pressure, at: between(along[i], along[i + 1]), of: length).map(calibrate)
         }
 
         // Estimate discrete curvature κ at each vertex for smooth quality speed modulation: v(κ) = v_max / (1 + c * |κ|).
@@ -906,8 +955,8 @@ public enum StrokeGeometry {
         var points = [v[0].p]
         var pressures: [Double] = []
         if v.count == 1 {
-            if let p = explicit?[0] { pressures = [p] }
-            else if let p = pressureValue(for: options.pressure, at: 0, of: 0) { pressures = [p] }
+            if let p = explicit?[0] { pressures = [calibrate(p)] }
+            else if let p = pressureValue(for: options.pressure, at: 0, of: 0) { pressures = [calibrate(p)] }
         } else if let first = pressure(0, 0) {
             pressures = [first]
         }
@@ -917,8 +966,9 @@ public enum StrokeGeometry {
             let isStraight = !hasDynamicEnvelope && explicit == nil && !v[i].curved && !v[i + 1].curved && options.quality == .fast
             var segMaxStep = isStraight ? straightStep : maxStep
             if options.quality == .smooth {
+                // Two-thirds power law: human hand speed scales with R^(1/3) = |κ|^(-1/3) on curves.
                 let kappa = max(vertexCurvature[i], vertexCurvature[i + 1])
-                let vCurv = options.maxSpeed / (1.0 + curvatureDrag * abs(kappa))
+                let vCurv = options.maxSpeed / pow(1.0 + curvatureDrag * abs(kappa), 1.0 / 3.0)
                 let clampedV = max(options.maxSpeed * 0.15, vCurv)
                 segMaxStep = min(segMaxStep, max(options.minSpacing, clampedV * options.eventInterval))
             }
@@ -981,6 +1031,41 @@ public enum StrokeGeometry {
                     let fraction = k == pieces && to == chord ? 1 : (from + (to - from) * Double(k) / Double(pieces)) / chord
                     points.append(fraction == 1 ? b : ScreenPoint(x: a.x + (b.x - a.x) * fraction, y: a.y + (b.y - a.y) * fraction))
                     if let p = pressure(i, fraction) { pressures.append(p) }
+                }
+            }
+        }
+
+        // Optional organic hand feel: deterministic low-frequency perpendicular wobble (zero at endpoints)
+        // plus subtle velocity-coupled pressure modulation (lighter on fast sweeps, firmer in tight slow turns).
+        if options.hand != .steady, points.count >= 4 {
+            let maxAmp: Double = options.hand == .sketch ? 1.2 : 0.55
+            let pressureCoupling: Double = options.hand == .sketch ? 0.14 : 0.08
+            let seedPhase = (points[0].x * 0.13 + points[0].y * 0.29 + points[points.count - 1].x * 0.07)
+            var arc = [Double](repeating: 0, count: points.count)
+            for idx in 1..<points.count {
+                arc[idx] = arc[idx - 1] + points[idx - 1].distance(to: points[idx])
+            }
+            let totalArc = max(1e-6, arc[points.count - 1])
+            let basePoints = points
+            let maxExpectedStep = max(1e-3, maxStep)
+            for idx in 1..<(points.count - 1) {
+                let u = arc[idx] / totalArc
+                let env = sin(Double.pi * u)
+                let prev = basePoints[idx - 1], next = basePoints[idx + 1]
+                let tx = next.x - prev.x, ty = next.y - prev.y
+                let tLen = hypot(tx, ty)
+                if tLen > 1e-6 {
+                    let nx = -ty / tLen, ny = tx / tLen
+                    let wave = 0.65 * sin(arc[idx] * 0.045 + seedPhase) + 0.35 * sin(arc[idx] * 0.115 - seedPhase * 1.7)
+                    let offset = wave * env * maxAmp
+                    points[idx] = ScreenPoint(x: basePoints[idx].x + nx * offset, y: basePoints[idx].y + ny * offset)
+                }
+                if idx < pressures.count {
+                    let localStep = basePoints[idx - 1].distance(to: basePoints[idx])
+                    let speedRatio = max(0.0, min(1.0, localStep / maxExpectedStep))
+                    // Centered around 0.5 speedRatio: slower -> slightly firmer (+), faster -> slightly lighter (-).
+                    let delta = (0.5 - speedRatio) * 2.0 * pressureCoupling * env
+                    pressures[idx] = max(0.0, min(1.0, pressures[idx] + delta))
                 }
             }
         }

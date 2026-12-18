@@ -110,9 +110,30 @@ extension TaskEngine {
             throw ResolveError.notFound("\(target.description) (no active canvas frame for \(app.name); re-run look(overlay: \"canvas\") or bind via frame canvas = w1@(x,y,w,h))")
         }
         let resolved = try Resolver.resolveCanvasTarget(target, canvas: canvas, in: snap)
-        let borderValid = await desktop.verifyCanvasBorder(windowId: canvas.windowId, frame: canvas)
-        guard borderValid else {
-            throw ResolveError.notFound(Resolver.staleCanvasMessage)
+        let now = DispatchTime.now()
+        let reuseVerified: Bool = {
+            guard target.canvasTarget == .frame,
+                  run.timeline.last?.step.action == .draw,
+                  let cached = run.lastVerifiedCanvas,
+                  cached.windowId == canvas.windowId,
+                  abs(cached.windowFrame.x - canvas.windowFrame.x) <= 0.5,
+                  abs(cached.windowFrame.y - canvas.windowFrame.y) <= 0.5,
+                  abs(cached.windowFrame.width - canvas.windowFrame.width) <= 0.5,
+                  abs(cached.windowFrame.height - canvas.windowFrame.height) <= 0.5,
+                  !waits.windowsChanged(app, since: cached.windowEventMark) else { return false }
+            let elapsedMs = Double(now.uptimeNanoseconds &- cached.at.uptimeNanoseconds) / 1e6
+            return elapsedMs >= 0 && elapsedMs < 500.0
+        }()
+        if !reuseVerified {
+            let mark = waits.events(app)
+            let borderValid = await desktop.verifyCanvasBorder(windowId: canvas.windowId, frame: canvas)
+            guard borderValid else {
+                run.lastVerifiedCanvas = nil
+                throw ResolveError.notFound(Resolver.staleCanvasMessage)
+            }
+            if target.canvasTarget == .frame {
+                run.lastVerifiedCanvas = (canvas.windowId, canvas.windowFrame, now, mark)
+            }
         }
         return resolved
     }

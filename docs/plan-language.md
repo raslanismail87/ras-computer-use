@@ -139,6 +139,7 @@ Three rules keep a held key from changing what another step sends. A program tha
 | `@AXTextField"Name"#saveAsNameTextField` | Role, label and AppKit identifier. |
 | `@AXTable` | A role alone (the only element of that role, or the one showing the text a step names). |
 | `@AXButton"OK" in "Dialog"` | The element in the window whose title matches the regex. |
+| `cursor`, `cursor+(dx,dy)`, `cursor-(dx,dy)` | Screen-point offset relative to the live pointer (or the previous pointer step when headless), clamped inside the focused window's frame (each axis within ±10000 pt). |
 | `T inside C` | Restricts `T` to descendants inside container `C`. |
 | `T near\|right_of\|left_of\|below\|above C` | Spatial scope relative to anchor `C` (nearest candidate wins only when its distance beats the runner-up by at least 1.5×; closer ties stay `ambiguous`). |
 | `T #N`, `T #-1` | 1-based ordinal (`#1` first, `#-1` last) in reading order (top-to-bottom, left-to-right). |
@@ -217,7 +218,10 @@ Coordinates live in a box (default `0 0 100 100`) that is mapped into `T`'s fram
 | `box=minx,miny,width,height` | The coordinate box of the data. |
 | `fit=stretch` | Map the box onto the whole frame instead of keeping proportions. |
 | `fill=<diameter>` | Compiles closed shapes/subpaths (even-odd hole-preserving) into inset perimeter strokes, pressure-tapered acute-corner medial spines, and connected serpentine (boustrophedon) interior scanlines sized for a round brush of `<diameter>` screen points (zero outward bloat). `$refN:layer_k:fill` enables this automatically on a decomposed color layer. |
-| `pressure=taper` or `pressure=<0..1>` | Draw as a pen (`taper` = light at both ends). The default is the plain pointer. Pressures written in a point list win. |
+| `pressure=taper\|fade_in\|fade_out\|swell\|curve(p0,p1,…)\|<0..1>` | Draw as a pen (`taper` = light at both ends; `curve(...)` uses monotone Hermite interpolation). Default is plain pointer. Pressures written in a point list win. |
+| `pressure_gamma=<0.15..4.0>` | Response-curve gamma applied to emitted pressure (`p -> p^gamma`, default `1.0`). Use `< 1.0` (e.g. `0.5`) to linearize apps whose brush engine applies a quadratic curve. |
+| `quality=fast\|smooth` | `smooth` applies two-thirds power-law curvature pacing, smooth start/end ramps, endpoint dwell, and slight closed-path overlap for brush stabilizers. |
+| `hand=steady\|natural\|sketch` | Optional deterministic organic wobble (zero at endpoints) plus subtle velocity-coupled pressure (`steady` = exact default). |
 | `speed=<points per second>` | Fastest pointer travel (default 2400). Points never go out faster than the app receives every one, so a 60 Hz display draws about half as fast as a 120 Hz one. |
 
 Curves are followed within about a third of a point, with as few pointer events as that takes: more where a curve is

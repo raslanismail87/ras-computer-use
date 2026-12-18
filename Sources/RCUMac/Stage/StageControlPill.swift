@@ -179,19 +179,23 @@ final class StageControlPill {
         }
     }
 
-    func prepareForGesture(envelopeAppKit: CGRect) {
-        guard isVisible else { return }
+    /// Returns `true` when the pill actually relocated or changed hit-testing state and WindowServer needs a frame to commit.
+    @discardableResult
+    func prepareForGesture(envelopeAppKit: CGRect) -> Bool {
+        guard isVisible else { return false }
         let display = NSScreen.screens.first(where: { $0.frame.intersects(panel.frame) })?.frame
             ?? NSScreen.screens.first?.frame ?? panel.frame
         switch StagePillDodge.plan(currentFrame: panel.frame, avoiding: envelopeAppKit, inDisplay: display) {
         case .keep:
-            break
+            return false
         case .move(let target):
             panel.setFrame(target, display: true, animate: false)
+            return true
         case .disableHitTesting:
             hitTestDisabledForGesture = true
             panel.ignoresMouseEvents = true
             panel.alphaValue = 0.4
+            return true
         }
     }
 

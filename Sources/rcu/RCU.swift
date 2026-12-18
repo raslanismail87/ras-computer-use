@@ -111,8 +111,14 @@ struct Doctor: AsyncParsableCommand {
         let routeLabel = localURL != nil ? "local OpenAI-compatible" : (mercury ? "Inception's API, or OpenRouter where it serves it" : "OpenRouter")
         print("planner model:       \(ModelPlanner.model) (\(routeLabel))")
         print("inception key:       \(inception.key != nil ? "found in \(inception.source ?? "environment")" : "not configured")\(mercury ? "" : " (only a Mercury planner uses it)")")
-        print("gemini key:          \(gemini.key != nil ? "found in \(gemini.source ?? "environment")" : "not configured (optional; powers experimental gemini_4_live pilot)")")
-        print("judge models:        \(DecisionJudge.primaryModel), \(DecisionJudge.fallbackModel) (more than \(DecisionJudge.primaryMaxImages) images, or when the first fails)")
+        print("gemini key:          \(gemini.key != nil ? "found in \(gemini.source ?? "environment")" : "not configured (optional; powers gemini-decision-2 judge and gemini_4_live pilot)")")
+        let judgePref = Secrets.setting(JudgeFactory.providerVariable)?.lowercased() ?? "auto"
+        let geminiDecisionModel = Secrets.setting(GeminiDecisionJudge.modelVariable) ?? GeminiDecisionJudge.defaultModel
+        if gemini.key != nil && judgePref != "openrouter" {
+            print("judge models:        \(geminiDecisionModel) (Gemini Decisions API, 0 output tokens; RCU_JUDGE_PROVIDER=\(judgePref))")
+        } else {
+            print("judge models:        \(DecisionJudge.primaryModel), \(DecisionJudge.fallbackModel) (more than \(DecisionJudge.primaryMaxImages) images, or when the first fails; RCU_JUDGE_PROVIDER=\(judgePref))")
+        }
         let env = ProcessInfo.processInfo.environment
         var mergedEnv = Secrets.loadConfig(environment: env)
         for (k, v) in env { mergedEnv[k] = v }

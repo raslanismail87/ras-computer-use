@@ -228,7 +228,7 @@ final class KernelToolExecutor: @unchecked Sendable {
         let client = allowFull ? modelClient(for: effective) : nil
         let plannerClient = allowFull ? client : nil
         let allowVision = allowFull && (!session.noRemoteImages || client?.isLocalOpenAI == true)
-        let judge = allowVision ? JudgeFactory.makeJudge(remoteClient: client) : nil
+        let judge = allowVision ? JudgeFactory.makeConfiguredJudge(remoteClient: client) : nil
         let healer = JudgeFactory.makeHealer()
         let eng = TaskEngine(
             desktop: desktop,
@@ -380,10 +380,12 @@ final class KernelToolExecutor: @unchecked Sendable {
                     let pic = await SharedPictureCapture.captureAfterPicture(
                         desktop: self.desktop, appName: name, mode: effectiveMode, roi: finalParsed.imageROI,
                         baselineWindowId: capturedBaseline?.windowId, allowanceMs: allowance, engine: eng,
+                        actionBounds: result.pointerBounds,
                         captureVisualDiff: { target, windowId, canvasFrame, diffMode, windowROI, quality in
                             try await self.desktop.captureVisualDiff(
                                 baseline: capturedBaseline, app: target, windowId: windowId,
-                                canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality
+                                canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality,
+                                cursorPoint: result.lastPointerPoint
                             )
                         }
                     )

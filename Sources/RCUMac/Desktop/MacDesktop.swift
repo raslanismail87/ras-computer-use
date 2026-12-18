@@ -864,7 +864,8 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         canvasFrame: CanvasFrame?,
         mode: ImageMode,
         roi: ScreenRect? = nil,
-        quality: Double = 0.8
+        quality: Double = 0.8,
+        cursorPoint: ScreenPoint? = nil
     ) async throws -> (summary: VisualDiffSummary, jpeg: Data?) {
         if mode == .none {
             return (VisualDiffSummary(changedFraction: 0, changedPixels: 0, meanDeltaE: 0, omittedImage: true, cropped: false), nil)
@@ -872,6 +873,26 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         try ensureScreenRecording()
         return try await bounded(ms: 4000, "visual diff capture") {
             let effectiveId = windowId ?? baseline?.windowId
+            // Fast GPU-cropped fovea path: skips full-window screenshot and full CPU RGBA copy when no baseline diff is requested.
+            if mode == .fovea, baseline == nil {
+                let cropRect = roi ?? canvasFrame?.normalizedRect ?? ScreenRect(x: 0, y: 0, width: 1, height: 1)
+                let zoom = cropRect.area < 0.08 ? 2 : 1
+                let region = try await Capture.captureRegion(pid: app.pid, windowId: effectiveId, normalizedRect: cropRect, zoom: zoom, maxSide: 640)
+                var img = region.image
+                if let pt = cursorPoint { img = img.drawingCrosshair(at: pt) }
+                let jpeg = try Capture.jpeg(img, maxSide: 640, quality: quality)
+                let canvasBox: ScreenRect? = canvasFrame.map { cf in
+                    let r = cf.canvasNormalized(fromWindowNormalizedRect: region.normalizedRect)
+                    let x0 = max(0, min(1, r.x)), y0 = max(0, min(1, r.y))
+                    return ScreenRect(x: x0, y: y0, width: max(0, min(1, r.maxX) - x0), height: max(0, min(1, r.maxY) - y0))
+                }
+                let summary = VisualDiffSummary(
+                    changedFraction: region.normalizedRect.area, changedPixels: img.width * img.height, meanDeltaE: 0,
+                    windowBox: region.normalizedRect, canvasBox: canvasBox,
+                    omittedImage: false, cropped: region.normalizedRect.area < 0.99, label: "fovea"
+                )
+                return (summary, jpeg)
+            }
             let native = try await Capture.windowCGImage(pid: app.pid, windowId: effectiveId)
             let after = Capture.pixels(from: native.cgImage, origin: native.origin, scale: native.scale)
             let winRect = ScreenRect(
@@ -898,7 +919,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                     cropped = false
                 }
                 maxSide = 1024
-            case .roi:
+            case .roi, .fovea:
                 if let r = roi, r.area < 0.99 {
                     targetImg = VisualDiffEngine.cropNormalized(after, rect: r)
                     cropped = true
@@ -948,6 +969,45 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
 
     /// Display-refresh-aligned interval between delivered stroke points, in seconds.
     public var preferredStrokeInterval: Double { Double(EventPoster.strokePacingMicros) / 1_000_000.0 }
+
+    public func cursorPosition() async -> ScreenPoint? {
+        UserPresence.cursor().map { ScreenPoint(x: $0.x, y: $0.y) }
+    }
+
+    public func cursorShape() async -> String? {
+        (try? await bounded(ms: 80, "cursor shape") {
+            await MainActor.run { Self.readSystemCursorShape() }
+        }) ?? nil
+    }
+
+    @MainActor
+    private static let standardCursorHashes: [(UInt64, String)] = {
+        let pairs: [(String, NSCursor)] = [
+            ("arrow", .arrow), ("iBeam", .iBeam), ("pointingHand", .pointingHand),
+            ("openHand", .openHand), ("closedHand", .closedHand), ("crosshair", .crosshair),
+            ("resizeLeftRight", .columnResize), ("resizeUpDown", .rowResize),
+            ("disappearingItem", .disappearingItem), ("operationNotAllowed", .operationNotAllowed),
+            ("dragCopy", .dragCopy), ("dragLink", .dragLink), ("contextualMenu", .contextualMenu),
+        ]
+        return pairs.compactMap { name, cursor in
+            guard let data = cursor.image.tiffRepresentation else { return nil }
+            return (fnv1a64(data), name)
+        }
+    }()
+
+    @MainActor
+    private static func readSystemCursorShape() -> String? {
+        guard let cur = NSCursor.currentSystem, let data = cur.image.tiffRepresentation else { return nil }
+        let h = fnv1a64(data)
+        if let hit = standardCursorHashes.first(where: { $0.0 == h }) { return hit.1 }
+        return String(format: "custom:%08x", UInt32(truncatingIfNeeded: h))
+    }
+
+    private static func fnv1a64(_ data: Data) -> UInt64 {
+        var h: UInt64 = 14_695_981_039_346_656_037
+        for b in data { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
+        return h
+    }
 
     /// Whether `el` is a compact interactive unlabeled AX control eligible for an amber `[e#]` overlay badge.
     public static func isCompactUnlabeledControl(_ el: UIElement) -> Bool {

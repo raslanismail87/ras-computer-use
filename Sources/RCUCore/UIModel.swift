@@ -301,6 +301,7 @@ public enum ImageMode: String, Codable, Hashable, Sendable, CaseIterable {
     case diff
     case canvas
     case roi
+    case fovea
 }
 
 /// Compact summary of pixel changes between pre-step and post-step window captures (`act(image: "diff")`).
@@ -312,10 +313,12 @@ public struct VisualDiffSummary: Codable, Hashable, Sendable {
     public var canvasBox: ScreenRect?
     public var omittedImage: Bool
     public var cropped: Bool
+    /// Optional label distinguishing capture modes (e.g. `"fovea"` for GPU-cropped post-action patches).
+    public var label: String?
 
     public init(changedFraction: Double, changedPixels: Int, meanDeltaE: Double,
                 windowBox: ScreenRect? = nil, canvasBox: ScreenRect? = nil,
-                omittedImage: Bool = false, cropped: Bool = false) {
+                omittedImage: Bool = false, cropped: Bool = false, label: String? = nil) {
         self.changedFraction = changedFraction
         self.changedPixels = changedPixels
         self.meanDeltaE = meanDeltaE
@@ -323,6 +326,7 @@ public struct VisualDiffSummary: Codable, Hashable, Sendable {
         self.canvasBox = canvasBox
         self.omittedImage = omittedImage
         self.cropped = cropped
+        self.label = label
     }
 
     /// Concise single-line summary for text observations.
@@ -330,9 +334,14 @@ public struct VisualDiffSummary: Codable, Hashable, Sendable {
         func rectStr(_ r: ScreenRect) -> String {
             String(format: "(%.2f,%.2f,%.2f,%.2f)", r.x, r.y, r.width, r.height)
         }
-        let pct = String(format: "%.1f%%", changedFraction * 100.0)
-        let de = String(format: "%.1f", meanDeltaE)
-        var parts = ["visual_diff: \(pct) (\(changedPixels) px, dE=\(de))"]
+        var parts: [String]
+        if label == "fovea" {
+            parts = ["fovea:"]
+        } else {
+            let pct = String(format: "%.1f%%", changedFraction * 100.0)
+            let de = String(format: "%.1f", meanDeltaE)
+            parts = ["visual_diff: \(pct) (\(changedPixels) px, dE=\(de))"]
+        }
         if let cb = canvasBox { parts.append("canvas=\(rectStr(cb))") }
         if let wb = windowBox { parts.append("win=\(rectStr(wb))") }
         if omittedImage {

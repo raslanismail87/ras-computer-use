@@ -58,12 +58,38 @@ public final class InterruptMonitor: @unchecked Sendable {
         get { lock.withLock { _onStop } }
         set { lock.withLock { _onStop = newValue } }
     }
+    /// Optional callback invoked when the passive `CGEventTap` sees genuine non-nonce hardware pointer input.
+    public var onHardwarePointer: (@Sendable () -> Void)? {
+        get { lock.withLock { _onHardwarePointer } }
+        set { lock.withLock { _onHardwarePointer = newValue } }
+    }
+
+    public enum TapEventKind: Equatable, Sendable {
+        case ignored
+        case hardwarePointer
+        case keyDown
+    }
+
+    /// Classifies a passive `CGEventTap` event after filtering out our own synthetic `ownNonce`.
+    public static func classifyTapEvent(type: CGEventType, sourceUserData: Int64, ownNonce: Int64) -> TapEventKind {
+        guard sourceUserData != ownNonce else { return .ignored }
+        switch type {
+        case .keyDown:
+            return .keyDown
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+             .leftMouseDown, .rightMouseDown, .scrollWheel:
+            return .hardwarePointer
+        default:
+            return .ignored
+        }
+    }
 
     private let lock = NSLock()
     private let ownNonce: Int64
     private let allowInLive: Bool
     private var _state: InterruptPolicy.ExecutionState = .idle
     private var _onStop: (@Sendable (String) -> Void)?
+    private var _onHardwarePointer: (@Sendable () -> Void)?
     private var detector = DoubleEscapeDetector()
     private var _hotkeyRegistered = false
     private var _hotkeyConflict = false
@@ -240,7 +266,11 @@ public final class InterruptMonitor: @unchecked Sendable {
                         && InterruptPolicy.shouldTriggerDoubleEscape(state: self._state, allowInLive: self.allowInLive)
                 }
                 guard stillWanted else { return nil }
-                let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+                let watchedTypes: [CGEventType] = [
+                    .keyDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged,
+                    .otherMouseDragged, .leftMouseDown, .rightMouseDown, .scrollWheel,
+                ]
+                let mask = watchedTypes.reduce(CGEventMask(0)) { $0 | CGEventMask(1 << $1.rawValue) }
                 let box = Unmanaged.passRetained(WeakBox(self))
                 guard let port = CGEvent.tapCreate(
                     tap: .cgSessionEventTap,
@@ -326,9 +356,17 @@ public final class InterruptMonitor: @unchecked Sendable {
             if let port = lock.withLock({ tapPort }) { CGEvent.tapEnable(tap: port, enable: true) }
             return
         }
-        guard type == .keyDown else { return }
-        // Ignore our own synthetic events tagged with the random per-session nonce.
-        if event.getIntegerValueField(.eventSourceUserData) == ownNonce { return }
+        let kind = Self.classifyTapEvent(
+            type: type,
+            sourceUserData: event.getIntegerValueField(.eventSourceUserData),
+            ownNonce: ownNonce
+        )
+        if kind == .hardwarePointer {
+            UserPresence.noteTapHardwarePointer()
+            lock.withLock { _onHardwarePointer }?()
+            return
+        }
+        guard kind == .keyDown else { return }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         guard keyCode == Int64(kVK_Escape) else {
             lock.withLock { detector.reset() }

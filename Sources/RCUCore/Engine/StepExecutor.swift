@@ -208,6 +208,19 @@ extension TaskEngine {
             do {
                 if target.canvasTarget != nil, target.role == nil, target.label == nil, target.identifier == nil, target.scope == nil {
                     resolved = try await resolveCanvasTarget(target, in: snap, app: app, run: run)
+                } else if let offset = target.cursorOffset {
+                    let base = await desktop.cursorPosition() ?? run.lastPointerPoint
+                    guard let cur = base else {
+                        throw ResolveError.notFound("\(target.description) (current cursor position is unavailable)")
+                    }
+                    let raw = ScreenPoint(x: cur.x + offset.x, y: cur.y + offset.y)
+                    let win = snap.windows.first(where: \.isFocused) ?? snap.windows.first
+                    let pt: ScreenPoint = {
+                        guard let wf = win?.frame, wf.width > 1, wf.height > 1 else { return raw }
+                        return ScreenPoint(x: max(wf.minX, min(wf.maxX - 1, raw.x)), y: max(wf.minY, min(wf.maxY - 1, raw.y)))
+                    }()
+                    resolved = ResolvedTarget(handle: nil, element: nil, frame: nil, point: pt, via: "cursor",
+                                              containerFrame: win?.frame, containerWindow: win?.ref)
                 } else if Self.isVisualMarkRef(target.ref), target.role == nil, target.label == nil, target.identifier == nil, target.scope == nil {
                     resolved = try await resolveVisualMarkRef(target, in: snap, app: app)
                 } else {
@@ -381,6 +394,20 @@ extension TaskEngine {
             do {
                 if to.canvasTarget != nil, to.role == nil, to.label == nil, to.identifier == nil, to.scope == nil {
                     destination = try await resolveCanvasTarget(to, in: snap, app: app, run: run)
+                } else if let offset = to.cursorOffset {
+                    let liveBase = await desktop.cursorPosition()
+                    let base = (step.target?.cursorOffset != nil ? resolved?.point : nil) ?? liveBase ?? run.lastPointerPoint
+                    guard let cur = base else {
+                        throw ResolveError.notFound("\(to.description) (current cursor position is unavailable)")
+                    }
+                    let raw = ScreenPoint(x: cur.x + offset.x, y: cur.y + offset.y)
+                    let win = snap.windows.first(where: \.isFocused) ?? snap.windows.first
+                    let pt: ScreenPoint = {
+                        guard let wf = win?.frame, wf.width > 1, wf.height > 1 else { return raw }
+                        return ScreenPoint(x: max(wf.minX, min(wf.maxX - 1, raw.x)), y: max(wf.minY, min(wf.maxY - 1, raw.y)))
+                    }()
+                    destination = ResolvedTarget(handle: nil, element: nil, frame: nil, point: pt, via: "cursor",
+                                                 containerFrame: win?.frame, containerWindow: win?.ref)
                 } else if Self.isVisualMarkRef(to.ref), to.role == nil, to.label == nil, to.identifier == nil, to.scope == nil {
                     destination = try await resolveVisualMarkRef(to, in: snap, app: app)
                 } else {
@@ -783,8 +810,10 @@ extension TaskEngine {
                 clearExplicitCoordClick(for: run)
             }
         }
-        let readSuffix = run.lastReadPreview.map { " (= \"\($0)\")" } ?? ""
+        let readSuffix = (run.lastReadPreview.map { " (= \"\($0)\")" } ?? "")
+            + (run.lastHoverCursorShape.map { " [cursor=\($0)]" } ?? "")
         run.lastReadPreview = nil
+        run.lastHoverCursorShape = nil
         let explicitEffect: EffectState = {
             // Read-only, handoff, and app-switching actions issue no UI mutation and must never count as mutation
             // proof even when an expectation (e.g. `wait -> exists ...`) holds (R4-03, R5-05).
@@ -826,6 +855,28 @@ extension TaskEngine {
                 }
                 if o.mode == .background, let kind { run.stepBackgroundKinds.insert(kind) }
                 if o.receipt != nil { run.lastReceipt = o.receipt }
+                let deliveredPts: [ScreenPoint] = {
+                    switch a {
+                    case .click(let p, _, _, _), .hover(let p, _), .scroll(let p, _, _, _): return [p]
+                    case .drag(let pts, _, _, _): return pts
+                    case .draw(let strokes, _, _): return strokes.flatMap(\.points)
+                    default: return []
+                    }
+                }()
+                if let first = deliveredPts.first {
+                    var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+                    for p in deliveredPts {
+                        if p.x < minX { minX = p.x }; if p.x > maxX { maxX = p.x }
+                        if p.y < minY { minY = p.y }; if p.y > maxY { maxY = p.y }
+                    }
+                    let rect = ScreenRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+                    run.pointerBounds = run.pointerBounds?.union(rect) ?? rect
+                    run.lastPointerPoint = deliveredPts.last
+                }
+                if case .draw = a {} else {
+                    // Non-draw actions (scroll/zoom/key/click) invalidate the consecutive-draw border-check cache.
+                    run.lastVerifiedCanvas = nil
+                }
                 return o
             } catch DesktopError.notDelivered(let r) {
                 if let kind { run.stepBackgroundKinds.insert(kind) }
@@ -1235,6 +1286,9 @@ extension TaskEngine {
             let mode = try await perform(.hover(try point(), dwellMs: 0), .foreground).mode
             if dwellMs > 0 {
                 try await Self.sleepCancellable(ms: dwellMs)
+            }
+            if let shape = await desktop.cursorShape(), !shape.isEmpty {
+                run.lastHoverCursorShape = shape
             }
             return mode
         case .focus:
@@ -1854,7 +1908,8 @@ extension TaskEngine {
             let nudge = ScreenPoint(x: a.x + (b.x > a.x ? 4 : -4), y: a.y + (b.y > a.y ? 4 : -4))
             let path = Array(repeating: a, count: 12) + Array(repeating: nudge, count: 12) + (0...n).map { i -> ScreenPoint in
                 let t = Double(i) / Double(n)
-                return ScreenPoint(x: nudge.x + (b.x - nudge.x) * t, y: nudge.y + (b.y - nudge.y) * t)
+                let s = t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+                return ScreenPoint(x: nudge.x + (b.x - nudge.x) * s, y: nudge.y + (b.y - nudge.y) * s)
             } + Array(repeating: b, count: 36)
             return try await perform(.drag(path, modifiers: step.modifiers ?? [])).mode
         case .scroll:

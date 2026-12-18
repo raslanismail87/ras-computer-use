@@ -538,10 +538,15 @@ extension MacDesktop {
         try live()
         let wasInFront = Apps.isFrontmost(app.pid)
         let shownWindow = window ?? Background.focusedWindowId(pid: app.pid)
-        try await Apps.activate(app.pid)
-        try await Spaces.follow(pid: app.pid, window: shownWindow, name: app.name)
-        await Self.waitOnScreen(shownWindow)
-        if !wasInFront { await Self.awaitInFront(pid: app.pid, window: shownWindow, at: Array(points.prefix(1))) }
+        if !wasInFront {
+            try await Apps.activate(app.pid)
+            try await Spaces.follow(pid: app.pid, window: shownWindow, name: app.name)
+            await Self.waitOnScreen(shownWindow)
+            await Self.awaitInFront(pid: app.pid, window: shownWindow, at: Array(points.prefix(1)))
+        } else if let shownWindow, Background.window(shownWindow)?.onScreen != true {
+            try await Spaces.follow(pid: app.pid, window: shownWindow, name: app.name)
+            await Self.waitOnScreen(shownWindow)
+        }
         let dragFeedback = kind == "drag" ? await makeDragFeedback(pid: app.pid, windowId: shownWindow, background: false) : nil
         if StageHub.shared.hasSink, let env = Self.gestureEnvelope(points, pad: 24) {
             await StageHub.shared.prepareForegroundGesture(env)
@@ -549,10 +554,12 @@ extension MacDesktop {
         defer { StageHub.shared.finishForegroundGesture() }
         let onStrokeStart = Self.stageStrokeEmitter(for: action, background: false, windowId: shownWindow)
         let onGlidePoint = Self.stageGlideEmitter(windowId: shownWindow)
+        let onTipPoint = Self.stageGlideEmitter(windowId: shownWindow)
         Self.emitStagePointer(action, background: false, windowId: shownWindow, emitDraw: onStrokeStart == nil)
         try await EventPoster.shared.run(validate: { try Self.validatePointer(points, app: app, window: window) }) { poster in
-            try Self.deliver(action, poster: poster, target: .hid, windowId: nil, dragFeedback: dragFeedback,
-                             onGlidePoint: onGlidePoint, onStrokeStart: onStrokeStart)
+            try Self.deliver(action, poster: poster, target: .hid, windowId: nil, warmForeground: wasInFront,
+                             dragFeedback: dragFeedback, onGlidePoint: onGlidePoint, onTipPoint: onTipPoint,
+                             onStrokeStart: onStrokeStart)
         }
         return ActionOutcome(mode: .foreground, durationMs: elapsed())
     }
@@ -830,22 +837,24 @@ extension MacDesktop {
     }
 
     private static func deliver(_ action: PrimitiveAction, poster: EventPoster, target: EventPoster.Target, windowId: CGWindowID?,
+                                warmForeground: Bool = false,
                                 dragFeedback: EventPoster.DragFeedback? = nil,
                                 drawFeedback: EventPoster.DrawFeedback? = nil,
                                 onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
+                                onTipPoint: (@Sendable (ScreenPoint) -> Void)? = nil,
                                 onStrokeStart: (@Sendable (Stroke) -> Void)? = nil) throws {
         switch action {
         case .click(let p, let button, let count, let mods):
             try poster.click(p, button: button, count: count, modifiers: Set(mods), target: target, windowId: windowId, onGlidePoint: onGlidePoint)
         case .drag(let points, let pacing, let button, let mods):
-            try poster.drag(points, pacingMicros: pacing, button: button, modifiers: Set(mods), target: target, windowId: windowId, feedback: dragFeedback, onGlidePoint: onGlidePoint)
+            try poster.drag(points, pacingMicros: pacing, button: button, modifiers: Set(mods), target: target, windowId: windowId, feedback: dragFeedback, onGlidePoint: onGlidePoint, onTipPoint: onTipPoint)
         case .draw(let strokes, let pacing, let mods):
-            try poster.draw(strokes, pacingMicros: pacing, modifiers: Set(mods), target: target, windowId: windowId, feedback: drawFeedback, onGlidePoint: onGlidePoint, onStrokeStart: onStrokeStart)
+            try poster.draw(strokes, pacingMicros: pacing, modifiers: Set(mods), target: target, windowId: windowId, warmForeground: warmForeground, feedback: drawFeedback, onGlidePoint: onGlidePoint, onTipPoint: onTipPoint, onStrokeStart: onStrokeStart)
         case .hover(let p, let dwell):
             try poster.move(p, target: target, onGlidePoint: onGlidePoint)
             if dwell > 0 { usleep(UInt32(dwell) * 1000) }
         case .scroll(let p, let dx, let dy, let mods):
-            try poster.scroll(p, dx: dx, dy: dy, modifiers: Set(mods), target: target, windowId: windowId)
+            try poster.scroll(p, dx: dx, dy: dy, modifiers: Set(mods), target: target, windowId: windowId, onGlidePoint: onGlidePoint)
         default:
             break
         }

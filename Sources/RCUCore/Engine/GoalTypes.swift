@@ -239,6 +239,10 @@ public struct GoalResult: Codable, Sendable {
     /// `observation` is what the app shows after a caller's program (`AfterObservation`): the result is written for
     /// a caller that acts on it at once.
     public var reportsAfter: Bool?
+    /// Union bounding box (screen points) of pointer actions delivered during the run (used by `act(image: "fovea")`).
+    public var pointerBounds: ScreenRect?
+    /// Final pointer coordinate (screen points) delivered during the run (used for foveated crosshair overlay).
+    public var lastPointerPoint: ScreenPoint?
 
     public init(status: GoalStatus, summary: String, steps: [StepRecord] = [], timing: Timing = Timing(), observation: String? = nil,
                 pending: String? = nil, skill: SkillUse? = nil, app: String? = nil) {

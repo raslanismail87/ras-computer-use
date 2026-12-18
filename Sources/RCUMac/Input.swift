@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin.Mach
 import Foundation
 import RCUCore
 
@@ -317,10 +318,12 @@ final class EventPoster: @unchecked Sendable {
 
     func move(_ p: ScreenPoint, target: Target = .hid, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
         if shouldGlide(target), let cur = currentCursor() {
-            let stepUs = UInt32(max(1, strokeFloorMicros))
+            let stepUs = UInt64(max(1, strokeFloorMicros))
             let began = UserPresence.now()
+            var deadline = DispatchTime.now().uptimeNanoseconds
             if try glide(from: cur, to: p, flags: [], target: target, seed: 17, began: began,
-                         onGlidePoint: onGlidePoint, pace: { usleep(stepUs) }) {
+                         allowOvershoot: usesLiveSink, onGlidePoint: onGlidePoint,
+                         pace: { Self.advanceDeadline(&deadline, byMicros: stepUs) }) {
                 return
             }
         }
@@ -328,18 +331,22 @@ final class EventPoster: @unchecked Sendable {
     }
 
     func click(_ p: ScreenPoint, button: MouseButton, count: Int, modifiers: Set<Modifier>, target: Target,
-               windowId: CGWindowID? = nil, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
+               windowId: CGWindowID? = nil, targetSize: Double? = nil,
+               onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
         let t = Self.types(button)
         awaitFreeModifiers(target, upToMicros: 600_000)
-        let flags = try modifierEvents(modifiers, down: true, target: target)
         let natural = shouldGlide(target)
         var glided = false
         if natural, let cur = currentCursor() {
-            let stepUs = UInt32(max(1, strokeFloorMicros))
+            let stepUs = UInt64(max(1, strokeFloorMicros))
             let began = UserPresence.now()
-            glided = try glide(from: cur, to: p, flags: flags, target: target, seed: 31, began: began,
-                               onGlidePoint: onGlidePoint, pace: { usleep(stepUs) })
+            var deadline = DispatchTime.now().uptimeNanoseconds
+            // Glide before pressing modifiers so intermediate widgets do not flash hover/modifier previews.
+            glided = try glide(from: cur, to: p, flags: [], target: target, seed: 31, began: began,
+                               targetSize: targetSize, allowOvershoot: usesLiveSink, onGlidePoint: onGlidePoint,
+                               pace: { Self.advanceDeadline(&deadline, byMicros: stepUs) })
         }
+        let flags = try modifierEvents(modifiers, down: true, target: target)
         if !glided {
             try mouse(.mouseMoved, p, t.cg, clicks: 0, flags: flags, target: target, windowId: windowId)
         }
@@ -351,6 +358,40 @@ final class EventPoster: @unchecked Sendable {
             if n < count { usleep(30_000) }
         }
         _ = try modifierEvents(modifiers, down: false, target: target)
+    }
+
+    private static let machTimebase: (numer: UInt64, denom: UInt64) = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return (UInt64(max(1, info.numer)), UInt64(max(1, info.denom)))
+    }()
+
+    /// Advances `deadline` (in uptime nanoseconds) by `micros` and sleeps with `mach_wait_until` to avoid
+    /// `usleep` timer-coalescing drift against 120 Hz displays (resets on overrun).
+    static func advanceDeadline(_ deadline: inout UInt64, byMicros micros: UInt64) {
+        guard micros > 0 else { return }
+        deadline &+= micros &* 1_000
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard deadline > now else { deadline = now; return }
+        let deltaNs = deadline - now
+        if deltaNs < 50_000 {
+            usleep(UInt32(max(1, deltaNs / 1_000)))
+            return
+        }
+        let tb = machTimebase
+        let deltaTicks = (deltaNs / tb.numer) &* tb.denom &+ ((deltaNs % tb.numer) &* tb.denom) / tb.numer
+        mach_wait_until(mach_absolute_time() &+ deltaTicks)
+    }
+
+    /// Detected refresh rate (Hz) for the display containing `point`, falling back to `displayRefreshRateHz`.
+    static func displayRefreshRateHz(at point: ScreenPoint) -> Double {
+        var displayID: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(CGPoint(x: point.x, y: point.y), 1, &displayID, &count) == .success, count > 0,
+           let rate = CGDisplayCopyDisplayMode(displayID)?.refreshRate, rate > 0 {
+            return rate
+        }
+        return displayRefreshRateHz
     }
 
     /// Detected main-display refresh rate in Hz (falls back to 60 Hz when headless/unavailable).
@@ -383,19 +424,22 @@ final class EventPoster: @unchecked Sendable {
     /// failing fast in ~50–100 ms if a background drag triggers a macOS CoreDrag session.
     func drag(_ points: [ScreenPoint], pacingMicros: Int?, button: MouseButton, modifiers: Set<Modifier>, target: Target,
               windowId: CGWindowID? = nil, feedback: DragFeedback? = nil,
-              onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
+              onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
+              onTipPoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
         guard let first = points.first else { return }
         let pacing = UInt64(pacingMicros ?? Self.refreshPacingMicros)
         let t = Self.types(button)
         awaitFreeModifiers(target, upToMicros: 1_500_000)
-        let flags = try modifierEvents(modifiers, down: true, target: target)
         var glided = false
         if shouldGlide(target), let cur = currentCursor() {
-            let stepUs = UInt32(max(1, strokeFloorMicros))
+            let stepUs = UInt64(max(1, strokeFloorMicros))
             let began = UserPresence.now()
-            glided = try glide(from: cur, to: first, flags: flags, target: target, seed: 47, began: began,
-                               onGlidePoint: onGlidePoint, pace: { usleep(stepUs) })
+            var glideDeadline = DispatchTime.now().uptimeNanoseconds
+            glided = try glide(from: cur, to: first, flags: [], target: target, seed: 47, began: began,
+                               allowOvershoot: false, onGlidePoint: onGlidePoint,
+                               pace: { Self.advanceDeadline(&glideDeadline, byMicros: stepUs) })
         }
+        let flags = try modifierEvents(modifiers, down: true, target: target)
         if !glided {
             try arrive(at: first, from: points.last ?? first, flags: flags, target: target, windowId: windowId) { if pacing > 0 { usleep(UInt32(pacing)) } }
             try mouse(.mouseMoved, first, t.cg, clicks: 0, flags: flags, target: target, windowId: windowId)
@@ -407,14 +451,17 @@ final class EventPoster: @unchecked Sendable {
         var last = first, previous = first
 
         func paceTick() {
-            guard pacing > 0 else { return }
-            deadline += pacing * 1000
-            let now = DispatchTime.now().uptimeNanoseconds
-            if deadline > now { usleep(UInt32((deadline - now) / 1000)) } else { deadline = now }
+            Self.advanceDeadline(&deadline, byMicros: pacing)
         }
 
         func checkUser() throws {
-            guard watch, let c = UserPresence.cursor() else { return }
+            guard watch else { return }
+            if UserPresence.tapHardwarePointer(since: dragStart) {
+                try mouse(t.up, last, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+                _ = try? modifierEvents(modifiers, down: false, target: target)
+                throw DesktopError.userBusy("the mouse was used during a drag (hardware input detected); it stopped after releasing the button")
+            }
+            guard let c = UserPresence.cursor() else { return }
             let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
             let typed = UserPresence.foreignKeyPress(since: dragStart)
             if off > 3 || typed {
@@ -426,10 +473,11 @@ final class EventPoster: @unchecked Sendable {
         }
 
         guard let fb = feedback, pacing > 0, points.count >= 16 else {
-            for p in points.dropFirst() {
+            for (idx, p) in points.dropFirst().enumerated() {
                 paceTick()
                 try checkUser()
                 try mouse(t.drag, p, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+                if let onTipPoint, (idx & 1) == 1 || idx == points.count - 2 { onTipPoint(p) }
                 previous = last
                 last = p
             }
@@ -501,6 +549,7 @@ final class EventPoster: @unchecked Sendable {
             paceTick()
             try checkUser()
             try mouse(t.drag, p, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+            if let onTipPoint, (idx & 1) == 1 || idx == hoverStart - 1 { onTipPoint(p) }
             previous = last
             last = p
         }
@@ -576,18 +625,31 @@ final class EventPoster: @unchecked Sendable {
         return false
     }
 
-    /// Generates points (excluding `from`, ending exactly at `to`) along a fast minimum-jerk (`10t³ - 15t⁴ + 6t⁵`)
-    /// curve with a subtle deterministic perpendicular bow (`<= maxGlideBowPt`). Returns empty when `< 4 pt`.
-    static func glidePoints(from a: ScreenPoint, to b: ScreenPoint, seed: Int = 0) -> [ScreenPoint] {
+    /// Generates points (excluding `from`, ending exactly at `to`) along a fast asymmetric Sigma-Lognormal-inspired
+    /// minimum-jerk curve (early peak velocity, longer deceleration tail, Fitts's Law scaling when `targetSize` is
+    /// given) with a subtle deterministic perpendicular bow (`<= maxGlideBowPt`). Returns empty when `< 4 pt`.
+    /// When `allowOvershoot` is true, roughly 1 in 8 long glides (`>= 180 pt`) softly overshoots by 1.5–3 pt and settles back.
+    static func glidePoints(from a: ScreenPoint, to b: ScreenPoint, seed: Int = 0,
+                            targetSize: Double? = nil, allowOvershoot: Bool = false) -> [ScreenPoint] {
         let dx = b.x - a.x, dy = b.y - a.y
         let dist = hypot(dx, dy)
         guard dist >= 4.0 else { return [] }
-        let steps = max(3, min(22, Int((sqrt(dist) * 0.75).rounded())))
+        let baseSteps = Int((sqrt(dist) * 0.75).rounded())
+        let steps: Int
+        if let targetSize, targetSize.isFinite, targetSize > 0 {
+            let fittsBonus = Int((log2(dist / max(4.0, targetSize) + 1.0) * 0.9).rounded())
+            steps = max(4, min(26, baseSteps + fittsBonus))
+        } else {
+            steps = max(3, min(22, baseSteps))
+        }
         let hash = (seed &* 2_654_435_761) ^ Int((a.x * 7 + b.y * 13).rounded())
         let sign: Double = (hash & 1) == 0 ? 1.0 : -1.0
         let bowScale = 0.022 + 0.016 * Double(abs(hash >> 1) % 5) / 4.0
         let bow = sign * min(maxGlideBowPt, dist * bowScale)
-        let nx = -dy / dist, ny = dx / dist
+        let ux = dx / dist, uy = dy / dist
+        let nx = -uy, ny = ux
+        let doOvershoot = allowOvershoot && dist >= 180.0 && steps >= 10 && (abs(hash >> 4) % 8) == 0
+        let overshootPt = doOvershoot ? (1.5 + 1.5 * Double(abs(hash >> 7) % 5) / 4.0) : 0.0
         var pts: [ScreenPoint] = []
         pts.reserveCapacity(steps)
         for i in 1...steps {
@@ -596,9 +658,17 @@ final class EventPoster: @unchecked Sendable {
                 continue
             }
             let t = Double(i) / Double(steps)
-            let s = t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+            // Skew time slightly (`t^0.80`) so peak velocity arrives early (`t ≈ 0.36`) with a longer deceleration tail.
+            let u = pow(t, 0.80)
+            let s = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+            var along = dist * s
+            if doOvershoot && t > 0.70 {
+                // Smooth bump peaking near `t ≈ 0.86` and returning cleanly to 0 at `t = 1`.
+                let phase = (t - 0.70) / 0.30
+                along += overshootPt * sin(Double.pi * phase)
+            }
             let arc = sin(Double.pi * s) * bow
-            pts.append(ScreenPoint(x: a.x + dx * s + nx * arc, y: a.y + dy * s + ny * arc))
+            pts.append(ScreenPoint(x: a.x + ux * along + nx * arc, y: a.y + uy * along + ny * arc))
         }
         return pts
     }
@@ -606,23 +676,30 @@ final class EventPoster: @unchecked Sendable {
     /// Smoothly moves the foreground pointer from `origin` to `dest` along `glidePoints`, yielding immediately if the
     /// person takes over the mouse/keyboard or the operation is cancelled. Returns true when at least one move was sent.
     private func glide(from origin: ScreenPoint, to dest: ScreenPoint, flags: CGEventFlags, target: Target,
-                       seed: Int, began: Double, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
+                       seed: Int, began: Double, targetSize: Double? = nil, allowOvershoot: Bool = false,
+                       onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
                        pace: () -> Void) throws -> Bool {
         try checkpoint()
-        let pts = Self.glidePoints(from: origin, to: dest, seed: seed)
+        let pts = Self.glidePoints(from: origin, to: dest, seed: seed, targetSize: targetSize, allowOvershoot: allowOvershoot)
         guard !pts.isEmpty else { return false }
         let watch = usesLiveSink && UserPresence.enabled
         var beforePrev = origin, previous = origin, last = origin
         for (i, p) in pts.enumerated() {
             try checkpoint()
-            if watch, let c = UserPresence.cursor() {
-                let cp = ScreenPoint(x: c.x, y: c.y)
-                let off = min(Self.distance(cp, previous, last), Self.distance(cp, beforePrev, previous))
-                let typed = UserPresence.foreignKeyPress(since: began)
-                if off > 12.0 || typed {
+            if watch {
+                if UserPresence.tapHardwarePointer(since: began) {
                     releaseHeld()
-                    throw DesktopError.userBusy(String(format: "the %@ was used while moving the pointer (cursor %.1f pt off the path)",
-                                                       typed ? "keyboard" : "mouse", off))
+                    throw DesktopError.userBusy("the mouse was used while moving the pointer (hardware input detected)")
+                }
+                if let c = UserPresence.cursor() {
+                    let cp = ScreenPoint(x: c.x, y: c.y)
+                    let off = min(Self.distance(cp, previous, last), Self.distance(cp, beforePrev, previous))
+                    let typed = UserPresence.foreignKeyPress(since: began)
+                    if off > 12.0 || typed {
+                        releaseHeld()
+                        throw DesktopError.userBusy(String(format: "the %@ was used while moving the pointer (cursor %.1f pt off the path)",
+                                                           typed ? "keyboard" : "mouse", off))
+                    }
                 }
             }
             try mouse(.mouseMoved, p, .left, clicks: 0, flags: flags, target: target)
@@ -650,6 +727,12 @@ final class EventPoster: @unchecked Sendable {
             try mouse(.mouseMoved, ScreenPoint(x: p.x + dx * d, y: p.y + dy * d), .left, clicks: 0, flags: flags, target: target, windowId: windowId)
             pace()
         }
+    }
+
+    /// Per-display stroke pacing floor (microseconds) at `point`.
+    static func strokePacingMicros(at point: ScreenPoint) -> Int {
+        let refreshUs = Int(1_000_000 / displayRefreshRateHz(at: point)) + 150
+        return max(8_500, Int(Double(refreshUs) * 1.05))
     }
 
     /// The pace at which an app still receives every point of a stroke: >= 1 full display refresh (~8.9 ms on 120 Hz
@@ -703,33 +786,36 @@ final class EventPoster: @unchecked Sendable {
     /// loses its permission. When `feedback` is supplied for a background batch, checks Stroke 1 for pixel or AX/title
     /// change and fails fast (releasing the button and withdrawing pen proximity) if both remain 0.
     func draw(_ strokes: [Stroke], pacingMicros: Int?, modifiers: Set<Modifier>, target: Target, windowId: CGWindowID? = nil,
+              warmForeground: Bool = false,
               feedback: DrawFeedback? = nil, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
+              onTipPoint: (@Sendable (ScreenPoint) -> Void)? = nil,
               onStrokeStart: (@Sendable (Stroke) -> Void)? = nil) throws {
         let strokes = strokes.filter { !$0.points.isEmpty }
         guard let origin = strokes.first?.points.first else { return }
         // A caller's pace is a wish: no faster than the app still receives every point on this display (a 60 Hz display
         // takes about twice as long between points as a 120 Hz one).
-        let pacing = UInt64(max(strokeFloorMicros, pacingMicros ?? 0))
+        let floorUs = usesLiveSink ? Self.strokePacingMicros(at: origin) : strokeFloorMicros
+        let pacing = UInt64(max(floorUs, pacingMicros ?? 0))
         awaitFreeModifiers(target, upToMicros: 1_500_000)
-        let flags = try modifierEvents(modifiers, down: true, target: target)
         let watch: Bool = { if case .hid = target { return usesLiveSink && UserPresence.enabled }; return false }()
         let began = UserPresence.now()
         var deadline = DispatchTime.now().uptimeNanoseconds
         func pace() {
-            deadline += pacing * 1000
-            let now = DispatchTime.now().uptimeNanoseconds
-            if deadline > now { usleep(UInt32((deadline - now) / 1000)) } else { deadline = now }
+            Self.advanceDeadline(&deadline, byMicros: pacing)
         }
         let anyStylus = strokes.contains { $0.pressures != nil || $0.tiltX != nil || $0.tiltY != nil || $0.rotation != nil }
         let anyRotation = strokes.contains { $0.rotation != nil }
         let natural = shouldGlide(target)
-        let glideStepUs = UInt32(max(1, strokeFloorMicros))
+        let glideStepUs = UInt64(max(1, floorUs))
         var glidedToOrigin = false
         if natural, let cur = currentCursor() {
-            glidedToOrigin = try glide(from: cur, to: origin, flags: flags, target: target, seed: 0, began: began,
-                                       onGlidePoint: onGlidePoint, pace: { usleep(glideStepUs) })
+            var glideDeadline = DispatchTime.now().uptimeNanoseconds
+            glidedToOrigin = try glide(from: cur, to: origin, flags: [], target: target, seed: 0, began: began,
+                                       onGlidePoint: onGlidePoint,
+                                       pace: { Self.advanceDeadline(&glideDeadline, byMicros: glideStepUs) })
             deadline = DispatchTime.now().uptimeNanoseconds
         }
+        let flags = try modifierEvents(modifiers, down: true, target: target)
         if anyStylus {
             try checkpoint()
             proximity(entering: true, at: origin, target: target, windowId: windowId, hasRotation: anyRotation)
@@ -806,9 +892,10 @@ final class EventPoster: @unchecked Sendable {
             }
             var arrivedViaGlide = (strokeIdx == 0 && glidedToOrigin)
             if strokeIdx > 0, natural, let prevEnd = previousStrokeEnd {
+                var glideDeadline = DispatchTime.now().uptimeNanoseconds
                 arrivedViaGlide = try glide(from: prevEnd, to: first, flags: flags, target: target,
                                             seed: strokeIdx, began: began, onGlidePoint: onGlidePoint,
-                                            pace: { usleep(glideStepUs) })
+                                            pace: { Self.advanceDeadline(&glideDeadline, byMicros: glideStepUs) })
                 deadline = DispatchTime.now().uptimeNanoseconds
             }
             if !arrivedViaGlide {
@@ -818,9 +905,10 @@ final class EventPoster: @unchecked Sendable {
             onStrokeStart?(stroke)
             try mouse(.leftMouseDown, first, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                       pressure: pressure(0), tiltX: tiltX(0), tiltY: tiltY(0), rotation: rotation(0))
-            if strokeIdx == 0, strokeFloorMicros > 0, !isRevoked {
-                // Give a freshly background-activated window time to finish first-responder setup on mouseDown
-                // before the first drag point arrives (avoids dropping initial stroke points on cold windows).
+            let isHID: Bool = { if case .hid = target { return true }; return false }()
+            if strokeIdx == 0, strokeFloorMicros > 0, !(isHID && warmForeground), !isRevoked {
+                // Give a freshly background-activated or newly foregrounded window time to finish first-responder setup
+                // on mouseDown before the first drag point arrives (avoids dropping initial stroke points on cold windows).
                 usleep(UInt32(min(36_000, max(24_000, strokeFloorMicros * 3))))
                 deadline = DispatchTime.now().uptimeNanoseconds
             }
@@ -830,19 +918,28 @@ final class EventPoster: @unchecked Sendable {
             for (i, p) in stroke.points.enumerated().dropFirst() where p != last {
                 pace()
                 try checkpoint()
-                if watch, let c = UserPresence.cursor() {
-                    let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
-                    let typed = UserPresence.foreignKeyPress(since: began)
-                    if off > 3 || typed {
+                if watch {
+                    if UserPresence.tapHardwarePointer(since: began) {
                         try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                                   pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
                         releaseHeld()
-                        throw DesktopError.userBusy(String(format: "the %@ was used during a stroke (cursor %.1f pt off the path); it stopped after releasing the button",
-                                                           typed ? "keyboard" : "mouse", off))
+                        throw DesktopError.userBusy("the mouse was used during a stroke (hardware input detected); it stopped after releasing the button")
+                    }
+                    if let c = UserPresence.cursor() {
+                        let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
+                        let typed = UserPresence.foreignKeyPress(since: began)
+                        if off > 3 || typed {
+                            try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                                      pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
+                            releaseHeld()
+                            throw DesktopError.userBusy(String(format: "the %@ was used during a stroke (cursor %.1f pt off the path); it stopped after releasing the button",
+                                                               typed ? "keyboard" : "mouse", off))
+                        }
                     }
                 }
                 try mouse(.leftMouseDragged, p, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                           pressure: pressure(i), tiltX: tiltX(i), tiltY: tiltY(i), rotation: rotation(i))
+                if let onTipPoint, (i & 1) == 1 || i == stroke.points.count - 1 { onTipPoint(p) }
                 // A pen rests at a sharp turn. An app that falls behind merges neighbouring samples; the repeated sample
                 // keeps the corner, where a merged one would cut it off.
                 if Self.turnsSharply(last, p, stroke.points[(i + 1)...].first { $0 != p }) {
@@ -875,15 +972,23 @@ final class EventPoster: @unchecked Sendable {
                 for _ in 0..<stroke.dwellEndTicks {
                     pace()
                     try checkpoint()
-                    if watch, let c = UserPresence.cursor() {
-                        let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
-                        let typed = UserPresence.foreignKeyPress(since: began)
-                        if off > 3 || typed {
+                    if watch {
+                        if UserPresence.tapHardwarePointer(since: began) {
                             try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                                       pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
                             releaseHeld()
-                            throw DesktopError.userBusy(String(format: "the %@ was used during a stroke (cursor %.1f pt off the path); it stopped after releasing the button",
-                                                               typed ? "keyboard" : "mouse", off))
+                            throw DesktopError.userBusy("the mouse was used during a stroke (hardware input detected); it stopped after releasing the button")
+                        }
+                        if let c = UserPresence.cursor() {
+                            let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
+                            let typed = UserPresence.foreignKeyPress(since: began)
+                            if off > 3 || typed {
+                                try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                                          pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
+                                releaseHeld()
+                                throw DesktopError.userBusy(String(format: "the %@ was used during a stroke (cursor %.1f pt off the path); it stopped after releasing the button",
+                                                                   typed ? "keyboard" : "mouse", off))
+                            }
                         }
                     }
                     try mouse(.leftMouseDragged, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
@@ -892,7 +997,24 @@ final class EventPoster: @unchecked Sendable {
             }
             try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                       pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
-            previousStrokeEnd = last
+            if let onTipPoint { onTipPoint(last) }
+            // Airborne tangential follow-through after a tapered pen lift-off so flicks lift cleanly instead of stopping dead.
+            var liftedAt = last
+            if natural, isPenStroke, stroke.dwellEndTicks == 0, (pressure(lastIdx) ?? 1.0) <= 0.25,
+               stroke.points.count >= 2, first.distance(to: last) >= 20.0 {
+                let tx = last.x - previous.x, ty = last.y - previous.y
+                let tLen = hypot(tx, ty)
+                if tLen > 0.5 {
+                    let ux = tx / tLen, uy = ty / tLen
+                    for stepDist in [2.5, 5.0] {
+                        pace()
+                        let fp = ScreenPoint(x: last.x + ux * stepDist, y: last.y + uy * stepDist)
+                        try mouse(.mouseMoved, fp, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
+                        liftedAt = fp
+                    }
+                }
+            }
+            previousStrokeEnd = liftedAt
             lastStrokeEndNs = DispatchTime.now().uptimeNanoseconds
 
             // Post-Stroke-1 canary (~120 ms bounded settle, waking early as soon as any pixel or AX/title delta shows).
@@ -950,26 +1072,46 @@ final class EventPoster: @unchecked Sendable {
         Int32(max(-maxWheelPixels, min(maxWheelPixels, pixels.rounded())))
     }
 
-    /// Splits clamped pixel scroll deltas `(totalX, totalY)` into bounded integer-summing ticks whose sum equals
+    /// Splits clamped pixel scroll deltas `(totalX, totalY)` into eased integer-summing ticks whose sum equals
     /// `(totalX, totalY)` exactly. Small scrolls (`max(|totalX|, |totalY|) <= 60`) stay one event; larger scrolls
-    /// split into `2...6` smooth ticks.
+    /// split into `4...10` decelerating ticks mimicking a natural trackpad/wheel flick.
     static func scrollTicks(totalX: Int32, totalY: Int32) -> [(dx: Int32, dy: Int32)] {
         let maxAbs = max(abs(Int(totalX)), abs(Int(totalY)))
         guard maxAbs > 60 else { return [(totalX, totalY)] }
-        let count = min(6, max(2, (maxAbs + 119) / 120))
-        let baseX = Int(totalX) / count, remX = Int(totalX) % count
-        let baseY = Int(totalY) / count, remY = Int(totalY) % count
-        let signX = remX >= 0 ? 1 : -1, absRemX = abs(remX)
-        let signY = remY >= 0 ? 1 : -1, absRemY = abs(remY)
-        return (0..<count).map { i in
-            (dx: Int32(baseX + (i < absRemX ? signX : 0)),
-             dy: Int32(baseY + (i < absRemY ? signY : 0)))
+        let count = min(10, max(4, (maxAbs + 79) / 80))
+        // Skewed quadratic-out weights (fast initial impulse, smooth deceleration tail).
+        var weights: [Double] = []
+        weights.reserveCapacity(count)
+        var weightSum = 0.0
+        for i in 0..<count {
+            let t = Double(i) / Double(max(1, count - 1))
+            let w = 0.25 + 0.75 * pow(1.0 - t, 1.45)
+            weights.append(w)
+            weightSum += w
         }
+        func split(_ total: Int) -> [Int32] {
+            guard total != 0 else { return Array(repeating: 0, count: count) }
+            let sign = total >= 0 ? 1 : -1
+            let mag = abs(total)
+            var vals = weights.map { Int(floor(Double(mag) * $0 / weightSum)) }
+            var rem = mag - vals.reduce(0, +)
+            var idx = 0
+            while rem > 0 {
+                vals[idx % count] += 1
+                rem -= 1
+                idx += 1
+            }
+            return vals.map { Int32(sign * $0) }
+        }
+        let xs = split(Int(totalX))
+        let ys = split(Int(totalY))
+        return (0..<count).map { (dx: xs[$0], dy: ys[$0]) }
     }
 
     /// A wheel turn with modifiers held is another gesture in many apps (zoom with Command, sideways with Shift).
     /// Addressed to `windowId` when targeting a background process so scroll events reach covered/multi-window apps.
-    func scroll(_ p: ScreenPoint, dx: Double, dy: Double, modifiers: Set<Modifier> = [], target: Target, windowId: CGWindowID? = nil) throws {
+    func scroll(_ p: ScreenPoint, dx: Double, dy: Double, modifiers: Set<Modifier> = [], target: Target,
+                windowId: CGWindowID? = nil, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
         guard dx.isFinite, dy.isFinite else { throw DesktopError.failed("the scroll distance is not a finite number") }
         let totalY = Self.wheelDelta(-dy)
         let totalX = Self.wheelDelta(-dx)
@@ -979,18 +1121,38 @@ final class EventPoster: @unchecked Sendable {
             case .hid: return false
             }
         }()
+        let isHID: Bool = { if case .hid = target { return true }; return false }()
         awaitFreeModifiers(target, upToMicros: 600_000)
+        var glided = false
+        if shouldGlide(target), let cur = currentCursor() {
+            let stepUs = UInt64(max(1, usesLiveSink ? Self.strokePacingMicros(at: p) : strokeFloorMicros))
+            let began = UserPresence.now()
+            var glideDeadline = DispatchTime.now().uptimeNanoseconds
+            glided = try glide(from: cur, to: p, flags: [], target: target, seed: 71, began: began,
+                               onGlidePoint: onGlidePoint,
+                               pace: { Self.advanceDeadline(&glideDeadline, byMicros: stepUs) })
+        }
         let flags = try modifierEvents(modifiers, down: true, target: target)
-        try mouse(.mouseMoved, p, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
+        if !glided {
+            try mouse(.mouseMoved, p, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
+        }
         if !isSyntheticTarget { usleep(2_000) }
         let ticks = isSyntheticTarget ? [(dx: totalX, dy: totalY)] : Self.scrollTicks(totalX: totalX, totalY: totalY)
         let combinedFlags = flags.union(KeyMap.flags(heldModifiers))
         let dest = Self.destination(target, windowId)
+        var scrollDeadline = DispatchTime.now().uptimeNanoseconds
+        let tickUs: UInt64 = isHID ? UInt64(max(4_000, (usesLiveSink ? Self.strokePacingMicros(at: p) : strokeFloorMicros) / 2)) : 4_000
         for (idx, tick) in ticks.enumerated() {
-            if idx > 0 { usleep(4_000) }
+            if idx > 0 { Self.advanceDeadline(&scrollDeadline, byMicros: tickUs) }
             try checkpoint()
             guard let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: tick.dy, wheel2: tick.dx, wheel3: 0) else { continue }
             e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            if !isSyntheticTarget && ticks.count > 1 && isHID {
+                // NSEvent.Phase raw values: began=1, changed=4, ended=8.
+                let phase: Int64 = idx == 0 ? 1 : (idx == ticks.count - 1 ? 8 : 4)
+                e.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+                e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+            }
             e.location = CGPoint(x: p.x, y: p.y)
             e.flags = combinedFlags
             if let windowId {

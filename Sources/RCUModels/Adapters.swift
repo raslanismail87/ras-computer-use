@@ -134,36 +134,72 @@ public final class HybridJudge: Judge, Sendable {
     }
 }
 
-/// Central wiring for `LocalFoundationJudge` + cloud `DecisionJudge`:
-/// - `RCU_LOCAL_JUDGE=1`: prefers `LocalFoundationJudge` first (escalating to OpenRouter via `HybridJudge` when a cloud key is present).
-/// - Zero-key offline fallback: when no OpenRouter cloud client is configured and `LocalFoundationJudge.isAvailable`, automatically provides `LocalFoundationJudge` as both `Judge` and `CandidateHealer`.
+/// Central wiring for `LocalFoundationJudge` + cloud judges (`GeminiDecisionJudge` via `gemini-decision-2` and OpenRouter `DecisionJudge`):
+/// - `RCU_JUDGE_PROVIDER`: `"gemini"` | `"openrouter"` | `"auto"` (default: prefer `GeminiDecisionJudge` when a Gemini key is passed, else OpenRouter `DecisionJudge`).
+/// - `RCU_LOCAL_JUDGE=1`: prefers `LocalFoundationJudge` first (escalating to the cloud judge via `HybridJudge` when configured).
+/// - Zero-key offline fallback: when no cloud judge is configured and `LocalFoundationJudge.isAvailable`, automatically provides `LocalFoundationJudge` as both `Judge` and `CandidateHealer`.
 public enum JudgeFactory {
+    public static let providerVariable = "RCU_JUDGE_PROVIDER"
+
     public static var preferLocalJudge: Bool {
         Secrets.setting("RCU_LOCAL_JUDGE") == "1"
+    }
+
+    /// Resolves `GEMINI_API_KEY` and `RCU_JUDGE_PROVIDER` from config/environment for production callers.
+    public static func makeConfiguredJudge(remoteClient: OpenRouterClient?,
+                                           environment: [String: String] = ProcessInfo.processInfo.environment) -> Judge? {
+        let geminiKey = Secrets.resolveGemini(environment: environment).key
+        let provider = Secrets.setting(providerVariable, environment: environment)
+        let model = Secrets.setting(GeminiDecisionJudge.modelVariable, environment: environment) ?? GeminiDecisionJudge.defaultModel
+        let resolution = GeminiDecisionJudge.ImageResolution.parse(Secrets.setting(GeminiDecisionJudge.resolutionVariable, environment: environment))
+        return makeJudge(
+            remoteClient: remoteClient,
+            geminiKey: geminiKey,
+            provider: provider,
+            makeGemini: { GeminiDecisionJudge(apiKey: $0, model: model, imageResolution: resolution) }
+        )
     }
 
     public static func makeJudge(
         remoteClient: OpenRouterClient?,
         preferLocal: Bool = JudgeFactory.preferLocalJudge,
         localAvailable: Bool = LocalFoundationJudge.isAvailable,
+        geminiKey: String? = nil,
+        provider: String? = nil,
         makeLocal: () -> Judge = { LocalFoundationJudge() },
+        makeGemini: (String) -> Judge = { GeminiDecisionJudge(apiKey: $0) },
         makeRemote: (OpenRouterClient) -> Judge = { DecisionJudge(client: $0) }
     ) -> Judge? {
         let cloudClient: OpenRouterClient? = {
             guard let client = remoteClient, !client.isLocalOpenAI else { return nil }
             return client
         }()
+        let cleanGemini: String? = {
+            guard let k = geminiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty else { return nil }
+            return k
+        }()
+        let pref = provider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "auto"
+        let cloudJudge: Judge? = {
+            switch pref {
+            case "openrouter":
+                return cloudClient.map(makeRemote) ?? cleanGemini.map(makeGemini)
+            case "gemini":
+                return cleanGemini.map(makeGemini) ?? cloudClient.map(makeRemote)
+            default:
+                return cleanGemini.map(makeGemini) ?? cloudClient.map(makeRemote)
+            }
+        }()
 
         if preferLocal && localAvailable {
             let local = makeLocal()
-            if let cloudClient {
-                return HybridJudge(local: local, remote: makeRemote(cloudClient))
+            if let cloudJudge {
+                return HybridJudge(local: local, remote: cloudJudge)
             }
             return local
         }
 
-        if let cloudClient {
-            return makeRemote(cloudClient)
+        if let cloudJudge {
+            return cloudJudge
         }
 
         if localAvailable {

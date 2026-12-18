@@ -22,6 +22,15 @@ enum UserPresence {
     nonisolated(unsafe) private static var lastOwnKeyDown = 0.0
     static func noteOwnKeyDown() { lock.withLock { lastOwnKeyDown = now() } }
 
+    nonisolated(unsafe) private static var lastTapHardwarePointer = 0.0
+    /// Recorded by `InterruptMonitor`'s passive `.listenOnly` `CGEventTap` when a non-nonce hardware pointer event arrives.
+    static func noteTapHardwarePointer() { lock.withLock { lastTapHardwarePointer = now() } }
+
+    /// Whether the passive `CGEventTap` observed genuine hardware pointer activity strictly after `t`.
+    static func tapHardwarePointer(since t: Double) -> Bool {
+        lock.withLock { lastTapHardwarePointer } > t
+    }
+
     /// Whether a key was pressed at the hardware level after `t` that was not one of ours.
     static func foreignKeyPress(since t: Double) -> Bool {
         let at = now() - CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)

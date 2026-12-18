@@ -54,6 +54,8 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
     public var fallbacks: [Target]
     /// Native canvas-frame target (`canvas`, `canvas@(u,v)`, `r#`, `r#@seed`), resolved live against `CanvasFrame`.
     public var canvasTarget: CanvasTarget?
+    /// Offset in screen points relative to the live pointer (`cursor` = `(0,0)`, `cursor+(dx,dy)`, `cursor-(dx,dy)`).
+    public var cursorOffset: ScreenPoint?
     /// When true, `label` is matched strictly as literal text (case-insensitive, exact role, no regex/partial/OCR
     /// fallback) so learned parameter-named targets cannot select regex look-alikes (R18-04). Omitted when false.
     public var literalLabel: Bool
@@ -72,7 +74,7 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case ref, role, label, identifier, text, mark, window, point, relative, anchor, scope, fallbacks, canvasTarget, literalLabel, literalItem
+        case ref, role, label, identifier, text, mark, window, point, relative, anchor, scope, fallbacks, canvasTarget, cursorOffset, literalLabel, literalItem
     }
 
     public init(from decoder: any Decoder) throws {
@@ -90,6 +92,7 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
         self.scope = try c.decodeIfPresent(TargetScope.self, forKey: .scope)
         self.fallbacks = try c.decodeIfPresent([Target].self, forKey: .fallbacks) ?? []
         self.canvasTarget = try c.decodeIfPresent(CanvasTarget.self, forKey: .canvasTarget)
+        self.cursorOffset = try c.decodeIfPresent(ScreenPoint.self, forKey: .cursorOffset)
         self.literalLabel = try c.decodeIfPresent(Bool.self, forKey: .literalLabel) ?? false
         self.literalItem = try c.decodeIfPresent(Bool.self, forKey: .literalItem) ?? false
     }
@@ -109,6 +112,7 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
         try c.encodeIfPresent(scope, forKey: .scope)
         if !fallbacks.isEmpty { try c.encode(fallbacks, forKey: .fallbacks) }
         try c.encodeIfPresent(canvasTarget, forKey: .canvasTarget)
+        try c.encodeIfPresent(cursorOffset, forKey: .cursorOffset)
         if literalLabel { try c.encode(true, forKey: .literalLabel) }
         if literalItem { try c.encode(true, forKey: .literalItem) }
     }
@@ -117,19 +121,20 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
         a.ref == b.ref && a.role == b.role && a.label == b.label && a.identifier == b.identifier && a.text == b.text
             && a.mark == b.mark && a.window == b.window && a.point == b.point && a.relative == b.relative
             && a.scope == b.scope && a.fallbacks == b.fallbacks && a.canvasTarget == b.canvasTarget
-            && a.literalLabel == b.literalLabel && a.literalItem == b.literalItem
+            && a.cursorOffset == b.cursorOffset && a.literalLabel == b.literalLabel && a.literalItem == b.literalItem
     }
 
     public func hash(into h: inout Hasher) {
         h.combine(ref); h.combine(role); h.combine(label); h.combine(identifier); h.combine(text)
         h.combine(mark); h.combine(window); h.combine(point); h.combine(relative)
-        h.combine(scope); h.combine(fallbacks); h.combine(canvasTarget); h.combine(literalLabel); h.combine(literalItem)
+        h.combine(scope); h.combine(fallbacks); h.combine(canvasTarget); h.combine(cursorOffset); h.combine(literalLabel); h.combine(literalItem)
     }
 
     public init(ref: String? = nil, role: String? = nil, label: String? = nil, identifier: String? = nil, text: String? = nil,
                 mark: String? = nil, window: String? = nil, point: ScreenPoint? = nil, relative: ScreenPoint? = nil,
                 anchor: Anchor? = nil, scope: TargetScope? = nil, fallbacks: [Target] = [],
-                canvasTarget: CanvasTarget? = nil, literalLabel: Bool = false, literalItem: Bool = false) {
+                canvasTarget: CanvasTarget? = nil, cursorOffset: ScreenPoint? = nil,
+                literalLabel: Bool = false, literalItem: Bool = false) {
         self.anchor = anchor
         self.ref = ref
         self.role = role
@@ -143,6 +148,7 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
         self.scope = scope
         self.fallbacks = fallbacks
         self.canvasTarget = canvasTarget
+        self.cursorOffset = cursorOffset
         self.literalLabel = literalLabel
         self.literalItem = literalItem
     }
@@ -252,6 +258,10 @@ public struct Target: Codable, Hashable, Sendable, CustomStringConvertible {
         var s: String
         if let point {
             s = "(\(PlanDSL.number(point.x)),\(PlanDSL.number(point.y)))"
+        } else if let offset = cursorOffset {
+            s = (offset.x == 0 && offset.y == 0)
+                ? "cursor"
+                : "cursor+(\(PlanDSL.number(offset.x)),\(PlanDSL.number(offset.y)))"
         } else if let canvasTarget {
             switch canvasTarget {
             case .frame: s = "canvas"
@@ -1814,6 +1824,9 @@ public struct Question: Sendable, Hashable {
     public static func yesNo(_ name: String, _ instructions: String) -> Question { Question(name: name, instructions: instructions, kind: .yesNo) }
     public static func choice(_ name: String, _ instructions: String, _ options: [String: String]) -> Question {
         Question(name: name, instructions: instructions, kind: .choice(options))
+    }
+    public static func score(_ name: String, _ instructions: String, _ levels: [String]) -> Question {
+        Question(name: name, instructions: instructions, kind: .score(levels))
     }
 }
 

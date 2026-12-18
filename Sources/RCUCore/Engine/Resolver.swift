@@ -430,6 +430,21 @@ public struct Resolver: Sendable {
         if let p = target.point {
             return (ResolvedTarget(handle: nil, element: nil, frame: nil, point: p, via: "point"), [])
         }
+        if let offset = target.cursorOffset {
+            guard let cur = await desktop.cursorPosition() else {
+                throw ResolveError.notFound("\(target.description) (current cursor position is unavailable)")
+            }
+            let raw = ScreenPoint(x: cur.x + offset.x, y: cur.y + offset.y)
+            let win = snapshot.windows.first(where: \.isFocused) ?? snapshot.windows.first
+            let pt: ScreenPoint
+            if let wf = win?.frame, wf.width > 1, wf.height > 1 {
+                pt = ScreenPoint(x: max(wf.minX, min(wf.maxX - 1, raw.x)), y: max(wf.minY, min(wf.maxY - 1, raw.y)))
+            } else {
+                pt = raw
+            }
+            return (ResolvedTarget(handle: nil, element: nil, frame: nil, point: pt, via: "cursor",
+                                   containerFrame: win?.frame, containerWindow: win?.ref), [])
+        }
         if case .visualMark(let mark)? = target.anchor {
             let win = mark.windowId.flatMap { id in snapshot.windows.first { $0.windowId == id } }
                 ?? snapshot.windows.first(where: \.isFocused) ?? snapshot.windows.first

@@ -47,7 +47,7 @@ enum EngineFactory {
         let ceiling = Models.currentCeiling
         let client = ceiling.allowsRemoteInference ? Models.warmClient() : Models.clientOrNil()
         let allowFull = ceiling.disclosure == .full
-        let judge = allowFull ? JudgeFactory.makeJudge(remoteClient: client) : nil
+        let judge = allowFull ? JudgeFactory.makeConfiguredJudge(remoteClient: client) : nil
         let healer = JudgeFactory.makeHealer()
         let session = client?.sessionId ?? "rcu"
         return TaskEngine(desktop: desktop, planner: allowFull ? client.map { ModelPlanner(client: $0) } : nil,

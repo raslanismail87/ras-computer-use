@@ -774,6 +774,13 @@ extension TaskEngine {
         var targetHandleCache: [String: (snapshotId: UInt64, handle: ElementHandle)] = [:]
         /// Active live-guarded `CanvasFrame` for the current run (initialized from `ShownStates` or updated by `frame canvas = ...`).
         var activeCanvas: CanvasFrame?
+        /// Burst-local cache for `verifyCanvasBorder` across consecutive `draw` steps on the same unchanged canvas.
+        var lastVerifiedCanvas: (windowId: UInt32, windowFrame: ScreenRect, at: DispatchTime, windowEventMark: Int)?
+        /// Union screen-point bounding box and final point of pointer actions executed in this run (for `image: "fovea"`).
+        var pointerBounds: ScreenRect?
+        var lastPointerPoint: ScreenPoint?
+        /// System cursor shape reported right after the most recent `hover` step (e.g. `"resizeLeftRight"`).
+        var lastHoverCursorShape: String?
         let progress: (@Sendable (String) -> Void)?
 
         init(_ r: GoalRequest, app: AppRef, progress: (@Sendable (String) -> Void)?, start: DispatchTime = .now()) {

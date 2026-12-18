@@ -47,7 +47,7 @@ extension RCUBackend {
         } catch ModelError.keyMissing {
             client = nil
         }
-        let judge = JudgeFactory.makeJudge(remoteClient: client)
+        let judge = JudgeFactory.makeConfiguredJudge(remoteClient: client)
         guard let judge else {
             // Zero-key / local-only fallback: capture the focused window locally and hand the JPEG + formatted questions back to the host.
             let jpeg = try await windowJPEG(target, maxSide: 1024)

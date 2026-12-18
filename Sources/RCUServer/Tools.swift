@@ -161,7 +161,7 @@ public enum ToolCatalog {
     public static let all: [ToolDefinition] = [
         ToolDefinition(
             name: "do", title: "Do a task in a Mac app",
-            description: "Delegate a short task to the internal planner (needs model key/local URL). Prefer look+act.",
+            description: "Delegate task to internal planner (needs key). Prefer look+act.",
             inputSchema: [
                 "type": "object",
                 "properties": [
@@ -181,7 +181,7 @@ public enum ToolCatalog {
             readOnly: false, alwaysLoad: false),
         ToolDefinition(
             name: "look", title: "Look at a Mac app",
-            description: "Inspect app UI/refs (e#, w#, m#); zero-key. Supports canvas, zoom, probe, topology, compare. Chain act diffs instead of re-looking.",
+            description: "Inspect UI/refs (e#,w#,m#); zero-key. canvas, zoom, probe, topology, compare, flip_h. Prefer act diffs.",
             inputSchema: [
                 "type": "object",
                 "properties": [
@@ -199,6 +199,7 @@ public enum ToolCatalog {
                     "under": ["type": "string"],
                     "canvas_rect": ["type": "string"],
                     "zoom": ["type": "integer", "enum": [2, 4]],
+                    "flip_h": ["type": "boolean"],
                     "compare": ["type": "string"],
                     "probe": ["type": "array", "maxItems": 32, "items": ["type": "string"]],
                     "topology": [
@@ -220,7 +221,7 @@ public enum ToolCatalog {
             readOnly: true, alwaysLoad: true),
         ToolDefinition(
             name: "ask", title: "Ask about what a Mac app shows",
-            description: "Answer visual yes_no/choice/score questions on focused window (returns JPEG if no vision model).",
+            description: "Visual yes_no/choice/score on window (JPEG without judge).",
             inputSchema: [
                 "type": "object",
                 "properties": [
@@ -261,7 +262,7 @@ public enum ToolCatalog {
                     "image": [
                         "oneOf": [
                             ["type": "boolean"],
-                            ["type": "string", "enum": ["none", "full", "diff", "canvas", "roi"]],
+                            ["type": "string", "enum": ["none", "full", "diff", "canvas", "roi", "fovea"]],
                         ],
                     ],
                     "image_roi": ["type": "string", "description": "[canvas:]x,y,w,h"],
@@ -273,7 +274,7 @@ public enum ToolCatalog {
             readOnly: false, alwaysLoad: true),
         ToolDefinition(
             name: "decompose_image", title: "Decompose reference image",
-            description: "Decompose a local image into $ref strokes and color layers for draw.",
+            description: "Decompose image into $ref strokes/layers for draw.",
             inputSchema: [
                 "type": "object",
                 "properties": [
@@ -305,21 +306,21 @@ public enum ToolCatalog {
     /// Dense PlanDSL 4.0 inline BNF kept compact for always-loaded MCP tool budgets.
     /// docs/plan-language.md is the full specification; the two must match.
     static let actDescription = """
-    Run UI programs in one call (background-first). Returns status+diff (`+`/`~`/`-`).
-    Grammar (step numbers optional; spaces around `:`/`;`; `#` comments):
+    Run UI programs (background-first). Status+diff (`+`/`~`/`-`).
+    BNF (step numbers optional; space around `:`/`;`; `#` comment):
     SUB:=ACT [`->` COND [`within` DUR]]; STEP:=[n](SUB | `if` COND `:` SUB(`;` SUB){0,5})
     DECL:=`template:` t | `param` k `=` v | `on` COND `:` SUB(`;` SUB)* | `done:` COND
     LOOP:=`repeat` N|a..b [`step` s] [`as` {i}] (`:` S;S|end) | `foreach` {k,..} `in` {rows}|[...] (`:` S;S|end) | [`export`] `def` f(a,..) ... `end` · `use` f(v,..)
-    Acts (T=target; `|` <=4 fallbacks):
+    Acts (T=target; `|`<=4):
     press|click|dclick|rclick|hover|focus T (`hover T [ms]`; `with cmd+shift+option+ctrl+fn`)
     type|paste|set|select [T] "text" (\\t=Tab, \\n=Return; paste restores pasteboard; set=popups/sliders)
     key|keydown|keyup <combo> · menu "A › B" [| "C › D"] · drag T T · scroll [T] dy [dx] (dy<0 down, dy>0 up) · scroll_to T [in C] [within DUR]
     wait <ms> · launch "App" · app "App" · activate · read T -> {var} · read color T -> {v} · ensure C : S · fill T="v",.. · scan T -> {v} · adjust T to N · call "skill" · escalate "reason"
-    draw T "<svg|pts|shapes>"|$refN:ink|$refN:layer_k:fill [box=x,y,w,h] [fit=stretch] [fill=w] [pressure=taper|curve(...)|0..1] [quality=smooth] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
-    Targets: e12 · w1 · m1 · canvas · r1@seed · @btn|@field|@chk|@sheet|@Role"label"#id · @"label" · text"OCR" · mark"desc" · T@(0.5,0.5) · (x,y); scopes: `inside`, near|right_of|left_of|below|above, `#1`/`#-1`, `[B2]`, `in "Win"`.
-    Conds (`and`/`or`/`!`): exists|gone|focused T · window|gone window "re" · value|contains T "s" · ocr_contains [T] "s" · style [T] "s" bold,!italic,24pt · color|region_color T "#RRGGBB" [tol=dE] · visual_match [T] "p" [min=s] · file "p" [contains "s"] · front "App" · changed [T] · check "q?" · `{=expr}`.
-    Save: `key cmd+s -> exists @sheet`, `type "/abs/path.ext"`, `press @btn"Save" -> gone @sheet within 10s`, `done: file "/abs/path.ext"`.
-    `succeeded`=`done:` proven; `completed`=steps ran.
+    draw T "<svg|pts|shapes>"|$refN:ink|$refN:layer_k:fill [box=x,y,w,h] [fit=stretch] [fill=w] [pressure=taper|curve(..)|0..1] [quality=smooth] [hand=natural] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
+    Targets: e12·w1·m1·canvas·r1@seed·cursor+(dx,dy)·@btn|@field|@chk|@sheet|@Role"label"#id·@"label"·text"OCR"·mark"desc"·T@(0.5,0.5)·(x,y); `inside`, near|right_of|left_of|below|above, `#1`/`#-1`, `[B2]`, `in "Win"`.
+    Conds (`and`/`or`/`!`): exists|gone|focused T·window|gone window "re"·value|contains T "s"·ocr_contains [T] "s"·style [T] "s" bold,!italic,24pt·color|region_color T "#RRGGBB" [tol=dE]·visual_match [T] "p" [min=s]·file "p" [contains "s"]·front "App"·changed [T]·check "q?"·`{=expr}`.
+    Save: `key cmd+s -> exists @sheet`, `type "/p"`, `press @btn"Save" -> gone @sheet within 10s`, `done: file "/p"`.
+    `succeeded`=`done:`; `completed`=ran.
     """
 
     /// A normalized `0..1` region crop, optionally bound to the active `CanvasFrame` (`"canvas:x,y,w,h"`).

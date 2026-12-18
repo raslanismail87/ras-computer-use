@@ -1216,7 +1216,7 @@ public enum VisualDiffEngine {
             )
             return (summary, jpeg)
 
-        case .roi:
+        case .roi, .fovea:
             let cropRect = roi ?? ScreenRect(x: 0, y: 0, width: 1, height: 1)
             let isSub = roi != nil && cropRect.area < 0.99
             let croppedImg = isSub ? cropNormalized(after, rect: cropRect) : after

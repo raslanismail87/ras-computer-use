@@ -59,6 +59,24 @@ extension PlanDSL {
         case .word(let w) where w.lowercased() == "canvas":
             tokens.removeFirst()
             result = Target(canvasTarget: .frame)
+        case .word(let w) where w.lowercased() == "cursor":
+            tokens.removeFirst()
+            result = Target(cursorOffset: ScreenPoint(x: 0, y: 0))
+        case .word(let w) where w.lowercased().hasPrefix("cursor+(") || w.lowercased().hasPrefix("cursor-("):
+            let sign: Double = w.lowercased().hasPrefix("cursor-(") ? -1.0 : 1.0
+            var text = w
+            var used = 1
+            while !text.hasSuffix(")"), used < tokens.count, case .word(let more) = tokens[used] { text += more; used += 1 }
+            guard text.hasSuffix(")"), let open = text.firstIndex(of: "(") else {
+                throw LineError("bad cursor offset in \(w) (use cursor+(dx,dy) or cursor-(dx,dy))")
+            }
+            let inner = text[text.index(after: open)..<text.index(before: text.endIndex)]
+            let nums = inner.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            guard nums.count == 2, nums.allSatisfy({ $0.isFinite && abs($0) <= 10_000 }) else {
+                throw LineError("bad cursor offset in \(w) (expected finite dx,dy within ±10000)")
+            }
+            tokens.removeFirst(used)
+            result = Target(cursorOffset: ScreenPoint(x: sign * nums[0], y: sign * nums[1]))
         case .word(let w) where w.lowercased().hasPrefix("canvas@("):
             var text = w
             var used = 1

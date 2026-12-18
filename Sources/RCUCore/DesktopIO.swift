@@ -392,6 +392,58 @@ public struct CapturedImage: Sendable {
     public var frame: ScreenRect {
         ScreenRect(x: origin.x, y: origin.y, width: Double(width) / scale, height: Double(height) / scale)
     }
+
+    /// Returns a horizontally mirrored copy of this RGBA8 buffer (display-only; `origin` and `scale` stay unchanged).
+    public func flippedHorizontally() -> CapturedImage {
+        guard width > 1, height > 0, pixels.count >= width * height * 4 else { return self }
+        var out = [UInt8](repeating: 0, count: pixels.count)
+        let rowBytes = width * 4
+        pixels.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let sp = src.baseAddress, let dp = dst.baseAddress else { return }
+                for y in 0..<height {
+                    let sRow = sp + y * rowBytes
+                    let dRow = dp + y * rowBytes
+                    for x in 0..<width {
+                        let so = x * 4
+                        let dOff = (width - 1 - x) * 4
+                        dRow[dOff] = sRow[so]
+                        dRow[dOff + 1] = sRow[so + 1]
+                        dRow[dOff + 2] = sRow[so + 2]
+                        dRow[dOff + 3] = sRow[so + 3]
+                    }
+                }
+            }
+        }
+        return CapturedImage(width: width, height: height, pixels: out, origin: origin, scale: scale)
+    }
+
+    /// Stamps a subtle high-contrast hollow crosshair at screen point `point` (if inside this image) so callers can see
+    /// the exact final pointer tip inside a foveated crop without obscuring the center pixel.
+    public func drawingCrosshair(at point: ScreenPoint) -> CapturedImage {
+        guard width > 4, height > 4, scale > 0, pixels.count >= width * height * 4 else { return self }
+        let (fx, fy) = pixel(of: point)
+        let cx = Int(fx.rounded()), cy = Int(fy.rounded())
+        guard (0..<width).contains(cx), (0..<height).contains(cy) else { return self }
+        var out = pixels
+        let arm = max(5, Int((7.0 * scale).rounded()))
+        let gap = max(2, Int((2.0 * scale).rounded()))
+        func blend(_ x: Int, _ y: Int, r: UInt8, g: UInt8, b: UInt8, a: Double) {
+            guard (0..<width).contains(x), (0..<height).contains(y) else { return }
+            let i = (y * width + x) * 4
+            out[i] = UInt8(max(0, min(255, (Double(out[i]) * (1 - a) + Double(r) * a).rounded())))
+            out[i + 1] = UInt8(max(0, min(255, (Double(out[i + 1]) * (1 - a) + Double(g) * a).rounded())))
+            out[i + 2] = UInt8(max(0, min(255, (Double(out[i + 2]) * (1 - a) + Double(b) * a).rounded())))
+        }
+        for d in gap...arm {
+            for (x, y) in [(cx + d, cy), (cx - d, cy), (cx, cy + d), (cx, cy - d)] {
+                blend(x, y, r: 0, g: 245, b: 255, a: 0.85)
+                if x != cx { blend(x, y - 1, r: 0, g: 0, b: 0, a: 0.45); blend(x, y + 1, r: 0, g: 0, b: 0, a: 0.45) }
+                if y != cy { blend(x - 1, y, r: 0, g: 0, b: 0, a: 0.45); blend(x + 1, y, r: 0, g: 0, b: 0, a: 0.45) }
+            }
+        }
+        return CapturedImage(width: width, height: height, pixels: out, origin: origin, scale: scale)
+    }
 }
 
 public enum UIEventKind: String, Codable, Sendable {
@@ -517,6 +569,10 @@ public protocol DesktopIO: Sendable {
     func locatePopupItem(windowId: UInt32, text: String) async -> ScreenPoint?
     /// Preferred interval (in seconds) between delivered points of a paced `draw` stroke, aligned to display refresh.
     var preferredStrokeInterval: Double { get }
+    /// Current real system pointer position in screen points (`nil` if unavailable on this desktop).
+    func cursorPosition() async -> ScreenPoint?
+    /// Semantic name of the current system cursor shape (e.g. `"arrow"`, `"iBeam"`, `"resizeLeftRight"`), or `nil`.
+    func cursorShape() async -> String?
 }
 
 extension DesktopIO {
@@ -600,6 +656,10 @@ extension DesktopIO {
     public func locatePopupItem(windowId: UInt32, text: String) async -> ScreenPoint? { nil }
 
     public var preferredStrokeInterval: Double { StrokeGeometry.Options().eventInterval }
+
+    public func cursorPosition() async -> ScreenPoint? { nil }
+
+    public func cursorShape() async -> String? { nil }
 
     public func textStyle(_ app: AppRef, element: ElementHandle?, text: String) async throws -> TextStyle {
         throw DesktopError.unsupported("text styles are not available on this desktop")

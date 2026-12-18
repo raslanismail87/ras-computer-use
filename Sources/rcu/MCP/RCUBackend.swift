@@ -33,7 +33,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
             let ceiling = Models.currentCeiling
             let client = ceiling.allowsRemoteInference ? Models.warmClient() : Models.clientOrNil()
             let allowFull = ceiling.disclosure == .full
-            let judge = allowFull ? JudgeFactory.makeJudge(remoteClient: client) : nil
+            let judge = allowFull ? JudgeFactory.makeConfiguredJudge(remoteClient: client) : nil
             let healer = JudgeFactory.makeHealer()
             let session = client?.sessionId ?? "rcu"
             return TaskEngine(desktop: desktop, planner: allowFull ? client.map { ModelPlanner(client: $0) } : nil,
@@ -230,7 +230,8 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                 }
                 let name = GoalPresentation.pictureApp(requested: call.request.app, result: result)
                 let pic = await self.captureAfterPicture(appName: name, mode: effectiveMode, roi: call.imageROI,
-                                                         baseline: baseline, allowanceMs: allowance, engine: engine)
+                                                         baseline: baseline, allowanceMs: allowance, engine: engine,
+                                                         actionBounds: result.pointerBounds, cursorPoint: result.lastPointerPoint)
                 return ActOutcome(result: result, image: pic.image, visualDiff: pic.visualDiff)
             }
         } catch let DesktopError.permissionMissing(detail) {
@@ -252,7 +253,8 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
     static let pictureMs = SharedPictureCapture.defaultTimeoutMs
 
     private func captureAfterPicture(appName: String?, mode: ImageMode, roi: ToolCatalog.RegionSpec?,
-                                     baseline: VisualDiffBaseline?, allowanceMs: Int, engine: TaskEngine) async -> SharedPictureCapture.Outcome {
+                                     baseline: VisualDiffBaseline?, allowanceMs: Int, engine: TaskEngine,
+                                     actionBounds: ScreenRect? = nil, cursorPoint: ScreenPoint? = nil) async -> SharedPictureCapture.Outcome {
         await SharedPictureCapture.captureAfterPicture(
             desktop: desktop,
             appName: appName,
@@ -261,10 +263,12 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
             baselineWindowId: baseline?.windowId,
             allowanceMs: allowanceMs,
             engine: engine,
+            actionBounds: actionBounds,
             captureVisualDiff: { target, windowId, canvasFrame, diffMode, windowROI, quality in
                 try await desktop.captureVisualDiff(
                     baseline: baseline, app: target, windowId: windowId,
-                    canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality
+                    canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality,
+                    cursorPoint: cursorPoint
                 )
             }
         )
