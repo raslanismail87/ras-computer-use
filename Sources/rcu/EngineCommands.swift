@@ -354,6 +354,9 @@ struct Steer: AsyncParsableCommand {
             request.timeBudgetMs = min(runner.chunkBounds.maxElapsedMs, remainingMs())
             guard request.timeBudgetMs > 0 else { throw CancellationError() }
             try OperationContext.checkLive()
+            let deferRestore = capture != nil && judge != nil && allowAutoUndo && delivery == .foreground && request.restoreFocus
+            let previousFront = deferRestore ? await desktop.frontmostApp() : nil
+            if deferRestore { request.restoreFocus = false }
             let result = await engine.run(program: program, request: request, progress: printProgress)
             var exec = MicroSteerRunner.ExecutionResult(
                 succeeded: result.status == .completed || result.status == .succeeded,
@@ -375,6 +378,13 @@ struct Steer: AsyncParsableCommand {
                 exec.criticNote = evaluation.note
                 exec.attemptedUndo = evaluation.attemptedUndo
                 exec.verifiedUndo = evaluation.verifiedUndo
+            }
+            if deferRestore, let prev = previousFront,
+               OperationContext.current?.signal.isRevoked != true, !Task.isCancelled,
+               let now = await desktop.frontmostApp(), prev.pid != now.pid, now.pid == target.pid {
+                await AttentionGate.$current.withValue(AttentionGate(policy: .foreground)) {
+                    try? await desktop.activate(prev)
+                }
             }
             return exec
         }

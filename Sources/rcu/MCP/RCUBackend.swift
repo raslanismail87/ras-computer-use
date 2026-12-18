@@ -224,20 +224,39 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                     desktop: desktop, request: call.request, safety: engine.safety, allowanceMs: remainingMs()
                 ) : nil
                 let baseline = call.imageMode == .diff ? capture?.baseline : nil
-                var result = await engine.run(program: call.program, request: call.request) { context.progress($0) }
+                let deferRestore = capture != nil && criticJudge != nil && call.request.delivery == .foreground
+                    && call.request.after == .none && call.request.restoreFocus
+                let previousFront = deferRestore ? await desktop.frontmostApp() : nil
+                var runRequest = call.request
+                if deferRestore { runRequest.restoreFocus = false }
+                let restorePriorFront: @Sendable (Int32?) async -> Void = { actedPid in
+                    guard deferRestore, let prev = previousFront,
+                          OperationContext.current?.signal.isRevoked != true, !Task.isCancelled,
+                          let now = await desktop.frontmostApp(), prev.pid != now.pid,
+                          let pid = actedPid, now.pid == pid else { return }
+                    await AttentionGate.$current.withValue(AttentionGate(policy: .foreground)) {
+                        try? await desktop.activate(prev)
+                    }
+                }
+                var result = await engine.run(program: call.program, request: runRequest) { context.progress($0) }
+                let actedPid = result.lastDrawAppPid ?? capture?.app.pid
+                let finalize: @Sendable (ActOutcome) async -> ActOutcome = { out in
+                    await restorePriorFront(actedPid)
+                    return out
+                }
                 if self.permissionMissingDetail(in: result) != nil {
-                    return ActOutcome(result: result, image: nil, visualDiff: nil)
+                    return await finalize(ActOutcome(result: result, image: nil, visualDiff: nil))
                 }
                 let effectiveMode: ImageMode = call.imageMode != .none ? call.imageMode
                     : (GoalPresentation.wantsScreenshot(result) ? .full : .none)
                 guard effectiveMode != .none else {
                     if call.critic != nil { result.criticNote = "critic: skipped (no after image)" }
-                    return ActOutcome(result: result, image: nil, visualDiff: nil)
+                    return await finalize(ActOutcome(result: result, image: nil, visualDiff: nil))
                 }
                 let allowance = remainingMs()
                 guard allowance > 0 else {
                     if call.critic != nil { result.criticNote = "critic: skipped (image budget exhausted)" }
-                    return ActOutcome(result: result, image: nil, visualDiff: nil)
+                    return await finalize(ActOutcome(result: result, image: nil, visualDiff: nil))
                 }
                 let name = GoalPresentation.pictureApp(requested: call.request.app, result: result)
                 let measurement = capture?.measurement(for: result)
@@ -256,7 +275,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                     evaluation.apply(to: &result, engine: engine, image: &pic.image, diff: &pic.visualDiff)
                 }
                 result.strokeResidual = measurement?.residual
-                return ActOutcome(result: result, image: pic.image, visualDiff: pic.visualDiff)
+                return await finalize(ActOutcome(result: result, image: pic.image, visualDiff: pic.visualDiff))
             }
         } catch let DesktopError.permissionMissing(detail) {
             return await permissionMissingResult(detail: detail, appQuery: call.request.app, context: context,

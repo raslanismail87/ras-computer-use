@@ -362,8 +362,24 @@ final class KernelToolExecutor: @unchecked Sendable {
                         desktop: self.desktop, request: finalParsed.request, safety: eng.safety, allowanceMs: remainingMs()
                     ) : nil
                     let baseline = finalParsed.imageMode == .diff ? capture?.baseline : nil
-                    var result = await eng.run(program: finalParsed.program, request: finalParsed.request, progress: progress)
+                    let deferRestore = capture != nil && criticJudge != nil && finalParsed.request.delivery == .foreground
+                        && finalParsed.request.after == .none && finalParsed.request.restoreFocus
+                    let previousFront = deferRestore ? await self.desktop.frontmostApp() : nil
+                    var runRequest = finalParsed.request
+                    if deferRestore { runRequest.restoreFocus = false }
+                    let restorePriorFront: @Sendable (Int32?) async -> Void = { actedPid in
+                        guard deferRestore, let prev = previousFront,
+                              !op.signal.isRevoked, !Task.isCancelled,
+                              let now = await self.desktop.frontmostApp(), prev.pid != now.pid,
+                              let pid = actedPid, now.pid == pid else { return }
+                        await AttentionGate.$current.withValue(AttentionGate(policy: .foreground)) {
+                            try? await self.desktop.activate(prev)
+                        }
+                    }
+                    var result = await eng.run(program: finalParsed.program, request: runRequest, progress: progress)
+                    let actedPid = result.lastDrawAppPid ?? capture?.app.pid
                     if let detail = SharedPictureCapture.permissionMissingDetail(in: result) {
+                        await restorePriorFront(actedPid)
                         throw DesktopError.permissionMissing(detail)
                     }
                     let effectiveMode: ImageMode = finalParsed.imageMode != .none ? finalParsed.imageMode
@@ -372,11 +388,13 @@ final class KernelToolExecutor: @unchecked Sendable {
                         if finalParsed.critic != nil {
                             result.criticNote = op.signal.isRevoked ? "critic: skipped (cancelled)" : "critic: skipped (no after image)"
                         }
+                        await restorePriorFront(actedPid)
                         return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
                     }
                     let allowance = Self.pictureAllowanceMs(since: leaseStartNs, budgetMs: budgetMs)
                     guard allowance > 0 else {
                         if finalParsed.critic != nil { result.criticNote = "critic: skipped (image budget exhausted)" }
+                        await restorePriorFront(actedPid)
                         return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
                     }
                     let measurement = capture?.measurement(for: result)
@@ -405,6 +423,7 @@ final class KernelToolExecutor: @unchecked Sendable {
                         evaluation.apply(to: &result, engine: eng, image: &pic.image, diff: &pic.visualDiff)
                     }
                     result.strokeResidual = measurement?.residual
+                    await restorePriorFront(actedPid)
                     return GoalPresentation.toolResult(result, image: pic.image, visualDiff: pic.visualDiff)
                 }
 

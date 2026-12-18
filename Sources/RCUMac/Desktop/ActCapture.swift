@@ -4,7 +4,7 @@ import Synchronization
 
 public struct ActCapture: Sendable {
     public let baseline: VisualDiffBaseline?
-    private let app: AppRef
+    public let app: AppRef
     private let desktop: MacDesktop
     private let started: Double
 
