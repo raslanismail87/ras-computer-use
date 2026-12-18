@@ -116,6 +116,9 @@ public enum GoalPresentation {
         if r.reportsAfter == true, !r.steps.isEmpty || visualDiff != nil {
             body += "\n" + narrativeLine(r, visualDiff: visualDiff)
         }
+        if let criticNote = r.criticNote, !criticNote.isEmpty {
+            body += "\n" + criticNote
+        }
         let attachedImage = (visualDiff?.omittedImage == true) ? nil : image
         var blocks: [ContentBlock] = [.text(body)]
         if let attachedImage { blocks.append(.image(attachedImage, mimeType: "image/jpeg")) }

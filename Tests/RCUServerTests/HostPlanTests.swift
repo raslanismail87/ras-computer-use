@@ -66,7 +66,7 @@ func args(_ json: String) -> [String: JSONValue] {
 
     @Test func theSchemasOfferTheHostPlanParameters() {
         let act = Self.act.inputSchema["properties"]?.object ?? [:]
-        #expect(Set(act.keys) == ["program", "program_file", "app", "inputs", "allow", "foreground", "attention", "time_budget_ms", "max_steps", "image", "image_roi", "observe", "heal"])
+        #expect(Set(act.keys) == ["program", "program_file", "app", "inputs", "allow", "foreground", "attention", "time_budget_ms", "max_steps", "image", "image_roi", "critic", "observe", "heal"])
         #expect(act["attention"]?["enum"] == ["strict_background", "background_first", "foreground"])
         #expect(act["observe"]?["enum"] == ["changes", "full", "none"])
         #expect(act["heal"]?["enum"] == ["off", "safe"])

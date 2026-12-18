@@ -84,12 +84,14 @@ public enum StrokeGeometry {
         public var pressureGamma: Double
         /// Optional organic hand feel (default `.steady` = exact geometry with no wobble or velocity-pressure coupling).
         public var hand: HandFeel
+        /// When true (`snap=edge`), snaps open-stroke endpoints onto the strongest nearby pixel edge (`<= 10 pt`).
+        public var snapEdge: Bool
 
         public init(viewBox: ScreenRect? = nil, stretch: Bool = false, pressure: Pressure = .none, maxSpeed: Double = 2400,
                     eventInterval: Double = 0.012, tolerance: Double = 0.35, minSpacing: Double = 0.4, maxPoints: Int = 200_000,
                     straightStrideMultiplier: Double = 1.0, quality: Quality = .fast, tilt: Tilt = .none,
                     rotation: Double? = nil, dwellEndTicks: Int? = nil, closureOverlapPt: Double? = nil, fill: Double? = nil,
-                    pressureGamma: Double = 1.0, hand: HandFeel = .steady) {
+                    pressureGamma: Double = 1.0, hand: HandFeel = .steady, snapEdge: Bool = false) {
             self.viewBox = viewBox
             self.stretch = stretch
             self.pressure = pressure
@@ -107,6 +109,7 @@ public enum StrokeGeometry {
             self.fill = fill
             self.pressureGamma = pressureGamma
             self.hand = hand
+            self.snapEdge = snapEdge
         }
     }
 
@@ -121,7 +124,7 @@ public enum StrokeGeometry {
     }
 
     /// The names `options(_:)` reads.
-    public static let optionNames = ["box", "fit", "pressure", "pressure_gamma", "hand", "speed", "quality", "tilt", "rotation", "dwell_end", "fill"]
+    public static let optionNames = ["box", "fit", "pressure", "pressure_gamma", "hand", "snap", "speed", "quality", "tilt", "rotation", "dwell_end", "fill"]
 
     /// Reads a draw step's `key=value` settings.
     public static func options(_ settings: [String: String]) throws -> Options {
@@ -205,6 +208,11 @@ public enum StrokeGeometry {
                     throw GeometryError("hand: expected steady, natural, or sketch, got \"\(raw)\"")
                 }
                 o.hand = h
+            case "snap":
+                guard value == "edge" || value == "none" else {
+                    throw GeometryError("snap: expected edge or none, got \"\(raw)\"")
+                }
+                o.snapEdge = (value == "edge")
             default:
                 throw GeometryError("unknown draw option \"\(key)\" (the options are \(optionNames.joined(separator: ", ")))")
             }

@@ -154,6 +154,224 @@ struct Act: AsyncParsableCommand {
     }
 }
 
+struct Steer: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "steer",
+        abstract: "Run an opt-in closed-loop visual micro-steering session (requires RCU_PILOT_MODE=explicit)."
+    )
+
+    @Argument(help: "Short micro-steering goal, e.g. \"Place the cursor on the target and click\".") var goal: String
+    @Option(help: "App name, bundle id, or pid.") var app: String
+    @Option(help: "Maximum steering turns (1..32, default 8).") var maxTurns = 8
+    @Option(help: "Total budget in milliseconds (2000..180000, default 30000).") var budgetMs = 30_000
+    @Flag(help: "Use foreground real pointer and keyboard input.") var foreground = false
+    @Flag(help: "Disable post-action ActionCritic visual checks and auto-undo.") var noCritic = false
+    @Flag var json = false
+
+    func validate() throws {
+        guard (1...32).contains(maxTurns) else { throw ValidationError("--max-turns must be between 1 and 32") }
+        guard (2_000...180_000).contains(budgetMs) else { throw ValidationError("--budget-ms must be between 2000 and 180000") }
+    }
+
+    private struct JSONReport: Encodable {
+        struct Turn: Encodable {
+            var turn: Int
+            var obsSeq: UInt64
+            var status: String
+            var dsl: String?
+            var critic: String?
+            var undone: Bool
+        }
+        var reason: String
+        var summary: String
+        var undoCount: Int
+        var turns: [Turn]
+    }
+
+    private static let systemInstruction = """
+    You are a precision macOS visual micro-steering pilot.
+    Emit concise 1-4 step PlanDSL chunks using relative cursor or canvas steps:
+      hover cursor+(dx,dy) 0
+      click cursor
+      draw canvas "M x y ..." box=0,0,1000,1250 pressure=taper hand=natural
+      key cmd+z
+    Inspect the attached frame (full window on turn 1, fovea crop near the cursor or requested crop afterward).
+    When the goal is achieved, stop and finish with a short summary.
+    """
+
+    private static func captureObservation(
+        target: AppRef, goal: String, obsSeq: UInt64, intentRev: UInt64,
+        feedback: String?, crop: ScreenRect?, allowImages: Bool,
+        ceiling: PrivacyPolicy, attention: AttentionPolicy, deadlineNs: UInt64
+    ) async throws -> ObservationBundle {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        guard deadlineNs > nowNs else { throw CancellationError() }
+        let remainingMs = Int((deadlineNs - nowNs) / 1_000_000)
+        let cursor = await desktop.cursorPosition()
+        let wid = await focusedWindowId(target)
+        var attachments: [ImageAttachment] = []
+        var note = "app=\(target.name)"
+        if let cursor {
+            note += String(format: " cursor=(%.1f,%.1f)", cursor.x, cursor.y)
+        }
+        if allowImages {
+            if let crop {
+                let cap = try await desktop.captureRegionZoom(app: target, windowId: wid, normalizedRect: crop, zoom: 2, maxSide: 768)
+                let jpeg = try desktop.encodeJPEG(cap.image, maxSide: 768, quality: 0.8)
+                attachments.append(ImageAttachment(kind: .crop, data: jpeg, windowId: wid, normalizedRect: cap.normalizedRect, width: cap.image.width, height: cap.image.height))
+                note += String(format: " window=(%.0f,%.0f,%.0f,%.0f) crop", cap.windowFrame.x, cap.windowFrame.y, cap.windowFrame.width, cap.windowFrame.height)
+            } else if obsSeq > 1, let cursor,
+                      let winImg = try? await desktop.capture(.window(target, windowId: wid)) {
+                let wf = winImg.frame
+                if wf.width > 1, wf.height > 1,
+                   cursor.x >= wf.x, cursor.x <= wf.x + wf.width,
+                   cursor.y >= wf.y, cursor.y <= wf.y + wf.height,
+                   let norm = SharedPictureCapture.foveaNormalizedRect(
+                       actionBounds: ScreenRect(x: cursor.x - 160, y: cursor.y - 160, width: 320, height: 320), in: wf
+                   ),
+                   let cap = try? await desktop.captureRegionZoom(app: target, windowId: wid, normalizedRect: norm, zoom: 1, maxSide: 640) {
+                    let jpeg = try desktop.encodeJPEG(cap.image, maxSide: 640, quality: 0.78)
+                    attachments.append(ImageAttachment(kind: .crop, data: jpeg, windowId: wid, normalizedRect: cap.normalizedRect, width: cap.image.width, height: cap.image.height))
+                    note += String(format: " window=(%.0f,%.0f,%.0f,%.0f) fovea", wf.x, wf.y, wf.width, wf.height)
+                } else {
+                    let jpeg = try desktop.encodeJPEG(winImg, maxSide: 768, quality: 0.75)
+                    attachments.append(ImageAttachment(kind: .keyframe, data: jpeg, windowId: wid, width: winImg.width, height: winImg.height))
+                    note += String(format: " window=(%.0f,%.0f,%.0f,%.0f)", wf.x, wf.y, wf.width, wf.height)
+                }
+            } else {
+                let winImg = try await desktop.capture(.window(target, windowId: wid))
+                let jpeg = try desktop.encodeJPEG(winImg, maxSide: 1024, quality: 0.78)
+                attachments.append(ImageAttachment(kind: .keyframe, data: jpeg, windowId: wid, width: winImg.width, height: winImg.height))
+                note += String(format: " window=(%.0f,%.0f,%.0f,%.0f) keyframe", winImg.frame.x, winImg.frame.y, winImg.frame.width, winImg.frame.height)
+            }
+        }
+        return ObservationBundle(
+            obsSeq: obsSeq, baselineGen: obsSeq, intentRevision: intentRev,
+            app: target, goal: goal, semanticDiff: note,
+            images: attachments, privacy: ceiling, attention: attention,
+            remainingMs: remainingMs, lastFeedback: feedback
+        )
+    }
+
+    func run() async throws {
+        guard PilotFactory.routingMode() != .off else {
+            throw ValidationError("rcu steer requires RCU_PILOT_MODE=explicit (default is off)")
+        }
+        let ceiling = Models.currentCeiling
+        guard ceiling.disclosure == .full else {
+            throw ValidationError("rcu steer is disabled under structural disclosure policy")
+        }
+        let adapter: any VisualPilotAdapter
+        do {
+            adapter = try PilotFactory.makeAdapter(privacy: ceiling)
+        } catch {
+            throw ValidationError("\(error)")
+        }
+        let target = try await desktop.resolveApp(app)
+        if AppAccess.refusal(target, safety: SafetyGate()) != nil {
+            throw ValidationError("\(target.name) is on the deny list; drive it through the host's own tools")
+        }
+        let delivery: DeliveryPreference = foreground ? .foreground : .backgroundFirst
+        let attention: AttentionPolicy = foreground ? .foreground : .backgroundFirst
+        let allowImages = !DecisionScreenChecker.remoteImagesDisabled
+        let engine = EngineFactory.make()
+        let judge: (any Judge)? = {
+            guard !noCritic else { return nil }
+            if ceiling.allowsRemoteInference {
+                return JudgeFactory.makeConfiguredJudge(remoteClient: Models.clientOrNil())
+            }
+            return LocalFoundationJudge.isAvailable ? LocalFoundationJudge() : nil
+        }()
+        let critic = judge.map { ActionCritic(judge: $0) }
+        let runner = MicroSteerRunner(maxTurns: maxTurns, privacy: ceiling, attention: attention)
+        let goalText = goal
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(budgetMs) * 1_000_000
+
+        let observeFn: @Sendable (UInt64, UInt64, String?, ScreenRect?) async throws -> ObservationBundle = { obsSeq, intentRev, feedback, crop in
+            try await Self.captureObservation(
+                target: target, goal: goalText, obsSeq: obsSeq, intentRev: intentRev,
+                feedback: feedback, crop: crop, allowImages: allowImages,
+                ceiling: ceiling, attention: attention, deadlineNs: deadlineNs
+            )
+        }
+        let hasCritic = critic != nil
+        let executeFn: @Sendable (String) async throws -> (succeeded: Bool, safetyBlocked: Bool, summary: String, afterJPEG: Data?) = { dsl in
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            guard deadlineNs > nowNs else { throw CancellationError() }
+            let rem = max(1_000, min(15_000, Int((deadlineNs - nowNs) / 1_000_000)))
+            var call = try GoalArguments.act(
+                program: dsl, app: target.name, timeBudgetMs: rem, maxSteps: 16,
+                delivery: delivery, after: .none, refsNeedObservation: false
+            )
+            call.request.privacy = ceiling
+            let res = await engine.run(program: call.program, request: call.request, progress: printProgress)
+            let ok = res.status == .completed || res.status == .succeeded
+            var afterJPEG: Data?
+            if ok && hasCritic && allowImages {
+                let lastPtr = res.lastPointerPoint
+                let pic = await SharedPictureCapture.captureAfterPicture(
+                    desktop: desktop, appName: target.name, mode: .fovea, roi: nil,
+                    baselineWindowId: nil, allowanceMs: min(2_000, rem), engine: engine,
+                    actionBounds: res.pointerBounds,
+                    captureVisualDiff: { t, w, cf, m, r, q in
+                        try await desktop.captureVisualDiff(baseline: nil, app: t, windowId: w, canvasFrame: cf, mode: m, roi: r, quality: q, cursorPoint: lastPtr)
+                    }
+                )
+                afterJPEG = pic.image
+            }
+            return (succeeded: ok, safetyBlocked: res.status == .needsConfirmation, summary: res.summary, afterJPEG: afterJPEG)
+        }
+        let critiqueFn: (@Sendable (Data, String) async throws -> MicroSteerRunner.CriticVerdict?)? = critic.map { activeCritic in
+            { @Sendable jpeg, intent in
+                let verdict = try await activeCritic.evaluate(after: jpeg, intent: intent, sessionId: "rcu.steer")
+                return MicroSteerRunner.CriticVerdict(
+                    shouldUndo: verdict.shouldUndo,
+                    summary: verdict.summaryLine(undone: false),
+                    recommendation: verdict.recommendation.rawValue
+                )
+            }
+        }
+        let undoFn: @Sendable () async throws -> Void = {
+            guard OperationContext.current?.signal.isRevoked != true, !Task.isCancelled else { return }
+            _ = try? await desktop.perform(.key(KeyCombo(key: "z", modifiers: [.command])),
+                                           on: target, preference: delivery, window: nil)
+        }
+
+        let outcome: MicroSteerRunner.Outcome = try await Lifecycle.operation {
+            let session = try await adapter.openSession(
+                goal: goalText, systemInstruction: Self.systemInstruction,
+                privacy: ceiling, attention: attention
+            )
+            let result = await runner.run(
+                goal: goalText, app: target, session: session,
+                observe: observeFn, execute: executeFn, critique: critiqueFn, undo: undoFn
+            )
+            await session.close()
+            return result
+        }
+
+        if json {
+            let report = JSONReport(
+                reason: outcome.reason.rawValue,
+                summary: outcome.summary,
+                undoCount: outcome.undoCount,
+                turns: outcome.turns.map {
+                    JSONReport.Turn(turn: $0.turn, obsSeq: $0.obsSeq, status: $0.status,
+                                    dsl: $0.dsl, critic: $0.criticSummary, undone: $0.undone)
+                }
+            )
+            printJSON(report)
+        } else {
+            for t in outcome.turns {
+                let extra = t.criticSummary.map { " | \($0)" } ?? ""
+                print("turn \(t.turn) [\(t.status)]\(t.undone ? " (undone)" : "")\(extra)")
+            }
+            print("steer \(outcome.reason.rawValue): \(outcome.summary) (\(outcome.turns.count) turn(s), \(outcome.undoCount) undo(s))")
+        }
+        if outcome.reason != .done { throw ExitCode(2) }
+    }
+}
+
 struct Skills: AsyncParsableCommand {
     static let configuration = CommandConfiguration(abstract: "List, show or forget learned skills.", subcommands: [SkillsList.self, SkillsShow.self, SkillsForget.self], defaultSubcommand: SkillsList.self)
 }

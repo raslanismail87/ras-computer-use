@@ -573,6 +573,8 @@ public protocol DesktopIO: Sendable {
     func cursorPosition() async -> ScreenPoint?
     /// Semantic name of the current system cursor shape (e.g. `"arrow"`, `"iBeam"`, `"resizeLeftRight"`), or `nil`.
     func cursorShape() async -> String?
+    /// Pixel-only edge snap near `point` inside `windowId` within `radiusPt` (returns `nil` when no strong edge exists).
+    func snapToEdge(app: AppRef, windowId: UInt32?, near point: ScreenPoint, radiusPt: Double) async -> ScreenPoint?
 }
 
 extension DesktopIO {
@@ -660,6 +662,8 @@ extension DesktopIO {
     public func cursorPosition() async -> ScreenPoint? { nil }
 
     public func cursorShape() async -> String? { nil }
+
+    public func snapToEdge(app: AppRef, windowId: UInt32?, near point: ScreenPoint, radiusPt: Double) async -> ScreenPoint? { nil }
 
     public func textStyle(_ app: AppRef, element: ElementHandle?, text: String) async throws -> TextStyle {
         throw DesktopError.unsupported("text styles are not available on this desktop")

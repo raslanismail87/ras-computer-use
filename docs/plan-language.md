@@ -222,6 +222,7 @@ Coordinates live in a box (default `0 0 100 100`) that is mapped into `T`'s fram
 | `pressure_gamma=<0.15..4.0>` | Response-curve gamma applied to emitted pressure (`p -> p^gamma`, default `1.0`). Use `< 1.0` (e.g. `0.5`) to linearize apps whose brush engine applies a quadratic curve. |
 | `quality=fast\|smooth` | `smooth` applies two-thirds power-law curvature pacing, smooth start/end ramps, endpoint dwell, and slight closed-path overlap for brush stabilizers. |
 | `hand=steady\|natural\|sketch` | Optional deterministic organic wobble (zero at endpoints) plus subtle velocity-coupled pressure (`steady` = exact default). |
+| `snap=none\|edge` | When `edge`, pulls open-stroke endpoints onto the strongest nearby image edge within 10 pt (clamped inside the target frame) using a fast local Sobel crop. |
 | `speed=<points per second>` | Fastest pointer travel (default 2400). Points never go out faster than the app receives every one, so a 60 Hz display draws about half as fast as a 120 Hz one. |
 
 Curves are followed within about a third of a point, with as few pointer events as that takes: more where a curve is

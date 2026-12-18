@@ -362,20 +362,25 @@ final class KernelToolExecutor: @unchecked Sendable {
                             baseline = nil
                         }
                     }
-                    let result = await eng.run(program: finalParsed.program, request: finalParsed.request, progress: progress)
+                    var result = await eng.run(program: finalParsed.program, request: finalParsed.request, progress: progress)
                     if let detail = SharedPictureCapture.permissionMissingDetail(in: result) {
                         throw DesktopError.permissionMissing(detail)
                     }
                     let effectiveMode: ImageMode = finalParsed.imageMode != .none ? finalParsed.imageMode
                         : (GoalPresentation.wantsScreenshot(result) ? .full : .none)
                     guard !op.signal.isRevoked, effectiveMode != .none else {
+                        if finalParsed.critic != nil {
+                            result.criticNote = op.signal.isRevoked ? "critic: skipped (cancelled)" : "critic: skipped (no after image)"
+                        }
                         return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
                     }
                     let allowance = Self.pictureAllowanceMs(since: leaseStartNs, budgetMs: budgetMs)
                     guard allowance > 0 else {
+                        if finalParsed.critic != nil { result.criticNote = "critic: skipped (image budget exhausted)" }
                         return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
                     }
                     let capturedBaseline = baseline
+                    let lastPointer = result.lastPointerPoint
                     let name = GoalPresentation.pictureApp(requested: finalParsed.request.app, result: result)
                     let pic = await SharedPictureCapture.captureAfterPicture(
                         desktop: self.desktop, appName: name, mode: effectiveMode, roi: finalParsed.imageROI,
@@ -385,10 +390,32 @@ final class KernelToolExecutor: @unchecked Sendable {
                             try await self.desktop.captureVisualDiff(
                                 baseline: capturedBaseline, app: target, windowId: windowId,
                                 canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality,
-                                cursorPoint: result.lastPointerPoint
+                                cursorPoint: lastPointer
                             )
                         }
                     )
+                    if let criticIntent = finalParsed.critic {
+                        let criticJudge: (any Judge)? = {
+                            guard effectivePrivacy.disclosure == .full else { return nil }
+                            if effectivePrivacy.allowsRemoteInference {
+                                return JudgeFactory.makeConfiguredJudge(remoteClient: self.modelClient(for: effectivePrivacy))
+                            }
+                            return LocalFoundationJudge.isAvailable ? LocalFoundationJudge() : nil
+                        }()
+                        let remainingMs = Self.pictureAllowanceMs(since: leaseStartNs, budgetMs: budgetMs)
+                        if op.signal.isRevoked {
+                            result.criticNote = "critic: skipped (cancelled)"
+                        } else if remainingMs <= 0 {
+                            result.criticNote = "critic: skipped (budget exhausted)"
+                        } else {
+                            result.criticNote = await ActionCritic.evaluateAfterAct(
+                                intent: criticIntent, result: result, program: finalParsed.program, afterJPEG: pic.image,
+                                appName: name, delivery: finalParsed.request.delivery, privacy: effectivePrivacy,
+                                noRemoteImages: session.noRemoteImages || DecisionScreenChecker.remoteImagesDisabled,
+                                judge: criticJudge, desktop: self.desktop, sessionId: "act.critic.\(session.sessionId)"
+                            )
+                        }
+                    }
                     return GoalPresentation.toolResult(result, image: pic.image, visualDiff: pic.visualDiff)
                 }
 

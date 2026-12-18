@@ -118,7 +118,7 @@ struct NaturalCursorAndServoTests {
         let dsl = try plan.toPlanDSL(origin: ScreenPoint(x: 100, y: 100),
                                      windowFrame: ScreenRect(x: 0, y: 0, width: 500, height: 400),
                                      pressureGamma: 0.5)
-        #expect(dsl.contains("hover cursor+(10,-5)"))
+        #expect(dsl.contains("hover cursor+(10,-5) 0"))
         #expect(dsl.contains("pressure_gamma=0.5"))
         #expect(dsl.contains("hand=natural"))
         #expect(dsl.contains("key cmd+z"))
@@ -129,5 +129,109 @@ struct NaturalCursorAndServoTests {
 
         let tooManyUndos = MicroSteerPlan(verbs: [.undo, .undo, .undo, .undo])
         #expect(throws: MicroSteerError.self) { try tooManyUndos.validate() }
+    }
+
+    @Test func snapEdgeOptionParsing() throws {
+        #expect(try StrokeGeometry.options(["snap": "edge"]).snapEdge == true)
+        #expect(try StrokeGeometry.options(["snap": "none"]).snapEdge == false)
+        #expect(try StrokeGeometry.options([:]).snapEdge == false)
+        #expect(throws: StrokeGeometry.GeometryError.self) {
+            _ = try StrokeGeometry.options(["snap": "grid"])
+        }
+    }
+
+    private final class ScriptedPilotSession: PilotSession, @unchecked Sendable {
+        let provider: PilotProviderID = .gemini4Live
+        let capabilities = PilotCapabilities(supportsImages: true)
+        var isConnected: Bool { true }
+        private let lock = NSLock()
+        private var responses: [(UInt64, UInt64) -> PilotResponse]
+        init(_ responses: [(UInt64, UInt64) -> PilotResponse]) { self.responses = responses }
+        func step(bundle: ObservationBundle) async throws -> PilotResponse {
+            lock.withLock {
+                guard !responses.isEmpty else {
+                    return .done(summary: "exhausted", obsSeq: bundle.obsSeq, intentRevision: bundle.intentRevision, toolCallId: nil, usage: PilotUsage(model: "test", latencyMs: 1))
+                }
+                return responses.removeFirst()(bundle.obsSeq, bundle.intentRevision)
+            }
+        }
+        func ackToolCall(id: String, name: String, outcome: [String: String]) async throws {}
+        func updateContext(systemInstruction: String) async throws {}
+        func close() async {}
+    }
+
+    private final class CounterBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _value = 0
+        var value: Int { lock.withLock { _value } }
+        @discardableResult func increment() -> Int { lock.withLock { _value += 1; return _value } }
+    }
+
+    private static let testApp = AppRef(name: "Canvas", bundleId: "com.example.canvas", pid: 42)
+    private static let usage = PilotUsage(model: "test", latencyMs: 5)
+
+    @Test func microSteerRunnerHandlesUndoCropAndDone() async {
+        let undos = CounterBox()
+        let crops = CounterBox()
+        let execs = CounterBox()
+        let session = ScriptedPilotSession([
+            { s, r in .requestCrop(windowId: nil, normalizedRect: ScreenRect(x: 0.2, y: 0.2, width: 0.3, height: 0.3), reason: "zoom", obsSeq: s, intentRevision: r, toolCallId: "c1") },
+            { s, r in .planChunk(dsl: "1 hover cursor+(5,0) 0", obsSeq: s, intentRevision: r, isComplete: true, hasNextBoundary: false, toolCallId: "c2", usage: Self.usage) },
+            { s, r in .planChunk(dsl: "1 hover cursor+(2,0) 0", obsSeq: s, intentRevision: r, isComplete: true, hasNextBoundary: false, toolCallId: "c3", usage: Self.usage) },
+            { s, r in .done(summary: "aligned", obsSeq: s, intentRevision: r, toolCallId: "c4", usage: Self.usage) },
+        ])
+        let runner = MicroSteerRunner(maxTurns: 6)
+        let outcome = await runner.run(
+            goal: "align", app: Self.testApp, session: session,
+            observe: { seq, rev, fb, crop in
+                if crop != nil { crops.increment() }
+                return ObservationBundle(obsSeq: seq, baselineGen: seq, intentRevision: rev, app: Self.testApp, goal: "align", semanticDiff: "", lastFeedback: fb)
+            },
+            execute: { _ in
+                _ = execs.increment()
+                return (true, false, "ok", Data([0xFF, 0xD8]))
+            },
+            critique: { _, _ in
+                if execs.value == 1 {
+                    return .init(shouldUndo: true, summary: "off by 3pt", recommendation: "undo_and_retry")
+                }
+                return .init(shouldUndo: false, summary: "clean", recommendation: "keep")
+            },
+            undo: { undos.increment() }
+        )
+        #expect(outcome.reason == .done)
+        #expect(crops.value == 1)
+        #expect(undos.value == 1)
+        #expect(outcome.undoCount == 1)
+        #expect(outcome.turns.count == 4)
+        #expect(outcome.turns[1].undone == true)
+        #expect(outcome.turns[2].undone == false)
+    }
+
+    @Test func microSteerRunnerHaltsOnSafetyBlockAndCapsConsecutiveUndos() async {
+        let safetySession = ScriptedPilotSession([
+            { s, r in .planChunk(dsl: "1 click cursor", obsSeq: s, intentRevision: r, isComplete: true, hasNextBoundary: false, toolCallId: "s1", usage: Self.usage) },
+        ])
+        let safetyOut = await MicroSteerRunner(maxTurns: 4).run(
+            goal: "test", app: Self.testApp, session: safetySession,
+            observe: { s, r, _, _ in ObservationBundle(obsSeq: s, baselineGen: s, intentRevision: r, app: Self.testApp, goal: "test", semanticDiff: "") },
+            execute: { _ in (false, true, "needs confirmation", nil) },
+            undo: {}
+        )
+        #expect(safetyOut.reason == .circuitBreaker)
+
+        let undos = CounterBox()
+        let repeatSession = ScriptedPilotSession((0..<4).map { i in
+            { (s: UInt64, r: UInt64) in .planChunk(dsl: "1 hover cursor+(1,0) 0", obsSeq: s, intentRevision: r, isComplete: true, hasNextBoundary: false, toolCallId: "u\(i)", usage: Self.usage) }
+        })
+        let capOut = await MicroSteerRunner(maxTurns: 4, bounds: MicroSteerBounds(maxConsecutiveUndos: 2)).run(
+            goal: "test", app: Self.testApp, session: repeatSession,
+            observe: { s, r, _, _ in ObservationBundle(obsSeq: s, baselineGen: s, intentRevision: r, app: Self.testApp, goal: "test", semanticDiff: "") },
+            execute: { _ in (true, false, "ok", Data([1])) },
+            critique: { _, _ in .init(shouldUndo: true, summary: "bad", recommendation: "undo_and_retry") },
+            undo: { undos.increment() }
+        )
+        #expect(capOut.reason == .maxTurns)
+        #expect(undos.value == 2)
     }
 }

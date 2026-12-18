@@ -580,9 +580,19 @@ extension TaskEngine {
         run.lastActionMode = mode
         if step.target?.canvasTarget != nil, [.draw, .click, .drag].contains(step.action),
            let active = run.activeCanvas ?? shown.canvas(for: app) {
-            let refreshed = await desktop.refreshCanvasBorder(windowId: active.windowId, frame: active)
-            run.activeCanvas = refreshed
-            shown.setCanvas(refreshed, for: app)
+            let isMidDrawBurst = step.action == .draw && run.nextStep?.action == .draw
+            let touchesBorder: Bool = {
+                guard let pb = run.pointerBounds else { return true }
+                let cf = active.screenRect
+                let margin = 8.0
+                return pb.minX <= cf.minX + margin || pb.maxX >= cf.maxX - margin
+                    || pb.minY <= cf.minY + margin || pb.maxY >= cf.maxY - margin
+            }()
+            if !isMidDrawBurst || touchesBorder {
+                let refreshed = await desktop.refreshCanvasBorder(windowId: active.windowId, frame: active)
+                run.activeCanvas = refreshed
+                shown.setCanvas(refreshed, for: app)
+            }
         }
         // A background menu shortcut whose `EffectProbe` already returned `.applied` has been processed and settled
         // by the app: do not force a redundant 200 ms input barrier or 120 ms `observeAfter` wait on top of it.
@@ -1947,8 +1957,29 @@ extension TaskEngine {
             run.stale = true
             return .accessibility
         case .draw:
-            let (clamped, options) = try Self.drawing(step, resolved: resolved, in: run.snapshot, planning: run.planningSnapshot,
+            var (clamped, options) = try Self.drawing(step, resolved: resolved, in: run.snapshot, planning: run.planningSnapshot,
                                                       strokes: strokes, eventInterval: desktop.preferredStrokeInterval)
+            if options.snapEdge, !clamped.isEmpty {
+                let snapWindow = window ?? (run.activeCanvas?.windowId)
+                let clipFrame = resolved?.frame ?? resolved?.element?.frame ?? run.activeCanvas?.screenRect
+                for idx in clamped.indices where clamped[idx].points.count >= 2 {
+                    let first = clamped[idx].points[0]
+                    let last = clamped[idx].points[clamped[idx].points.count - 1]
+                    guard first.distance(to: last) > 4.0 else { continue }
+                    if var s = await desktop.snapToEdge(app: app, windowId: snapWindow, near: first, radiusPt: 10.0) {
+                        if let f = clipFrame {
+                            s = ScreenPoint(x: max(f.minX, min(f.maxX - 1, s.x)), y: max(f.minY, min(f.maxY - 1, s.y)))
+                        }
+                        clamped[idx].points[0] = s
+                    }
+                    if var e = await desktop.snapToEdge(app: app, windowId: snapWindow, near: last, radiusPt: 10.0) {
+                        if let f = clipFrame {
+                            e = ScreenPoint(x: max(f.minX, min(f.maxX - 1, e.x)), y: max(f.minY, min(f.maxY - 1, e.y)))
+                        }
+                        clamped[idx].points[clamped[idx].points.count - 1] = e
+                    }
+                }
+            }
             run.lastDrawStrokeCount = clamped.count
             // When caller leaves `speed` at default, pass `pacingMicros: nil` so the display's native refresh pacing
             // (`EventPoster.strokePacingMicros`, ~8.9 ms @ 120 Hz ProMotion) governs instead of a 12 ms clamp.

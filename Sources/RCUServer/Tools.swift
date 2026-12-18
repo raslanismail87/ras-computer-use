@@ -266,6 +266,7 @@ public enum ToolCatalog {
                         ],
                     ],
                     "image_roi": ["type": "string", "description": "[canvas:]x,y,w,h"],
+                    "critic": ["type": "string"],
                     "observe": ["type": "string", "enum": ["changes", "full", "none"]],
                     "heal": ["type": "string", "enum": ["off", "safe"]],
                 ],
@@ -290,7 +291,7 @@ public enum ToolCatalog {
             readOnly: true, alwaysLoad: false),
         ToolDefinition(
             name: "job", title: "Follow a long-running job",
-            description: "Check, wait (<=40 s) or cancel a do/act job; omit job_id to list jobs.",
+            description: "Check/wait (<=40s)/cancel a job; omit job_id to list.",
             inputSchema: [
                 "type": "object",
                 "properties": [
@@ -315,8 +316,8 @@ public enum ToolCatalog {
     press|click|dclick|rclick|hover|focus T (`hover T [ms]`; `with cmd+shift+option+ctrl+fn`)
     type|paste|set|select [T] "text" (\\t=Tab, \\n=Return; paste restores pasteboard; set=popups/sliders)
     key|keydown|keyup <combo> · menu "A › B" [| "C › D"] · drag T T · scroll [T] dy [dx] (dy<0 down, dy>0 up) · scroll_to T [in C] [within DUR]
-    wait <ms> · launch "App" · app "App" · activate · read T -> {var} · read color T -> {v} · ensure C : S · fill T="v",.. · scan T -> {v} · adjust T to N · call "skill" · escalate "reason"
-    draw T "<svg|pts|shapes>"|$refN:ink|$refN:layer_k:fill [box=x,y,w,h] [fit=stretch] [fill=w] [pressure=taper|curve(..)|0..1] [quality=smooth] [hand=natural] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
+    wait <ms>·launch "App"·app "App"·activate·read T -> {var}·read color T -> {v}·ensure C : S·fill T="v",..·scan T -> {v}·adjust T to N·call "skill"·escalate "reason"
+    draw T "<svg|pts|shapes>"|$refN:ink|$refN:layer_k:fill [box=x,y,w,h] [fit=stretch] [fill=w] [pressure=taper|curve(..)|0..1] [quality=smooth] [hand=natural] [snap=edge] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
     Targets: e12·w1·m1·canvas·r1@seed·cursor+(dx,dy)·@btn|@field|@chk|@sheet|@Role"label"#id·@"label"·text"OCR"·mark"desc"·T@(0.5,0.5)·(x,y); `inside`, near|right_of|left_of|below|above, `#1`/`#-1`, `[B2]`, `in "Win"`.
     Conds (`and`/`or`/`!`): exists|gone|focused T·window|gone window "re"·value|contains T "s"·ocr_contains [T] "s"·style [T] "s" bold,!italic,24pt·color|region_color T "#RRGGBB" [tol=dE]·visual_match [T] "p" [min=s]·file "p" [contains "s"]·front "App"·changed [T]·check "q?"·`{=expr}`.
     Save: `key cmd+s -> exists @sheet`, `type "/p"`, `press @btn"Save" -> gone @sheet within 10s`, `done: file "/p"`.

@@ -10,7 +10,7 @@ struct RCU: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "rcu",
         abstract: "Fast macOS computer use for Claude Code and Codex.",
-        subcommands: [MCP.self, Doctor.self, Setup.self, Launch.self, Look.self, Ask.self, Do.self, Act.self, Skills.self,
+        subcommands: [MCP.self, Doctor.self, Setup.self, Launch.self, Look.self, Ask.self, Do.self, Act.self, Steer.self, Skills.self,
                       MenuCmd.self, CaptureCmd.self, OCRCmd.self])
 }
 

@@ -29,7 +29,10 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
     /// Created on first use so the server answers the handshake immediately, and once more on the first call after a
     /// model key became available to an engine made without one.
     var engine: TaskEngine {
-        engines.value(isComplete: { $0.planner != nil }, canComplete: { Models.clientOrNil() != nil && Models.currentCeiling.disclosure == .full }, make: {
+        engines.value(
+            isComplete: { $0.planner != nil || ($0.checker != nil && Models.clientOrNil() == nil) },
+            canComplete: { (Models.clientOrNil() != nil || Secrets.resolveGemini().key != nil) && Models.currentCeiling.disclosure == .full },
+            make: {
             let ceiling = Models.currentCeiling
             let client = ceiling.allowsRemoteInference ? Models.warmClient() : Models.clientOrNil()
             let allowFull = ceiling.disclosure == .full
@@ -215,23 +218,44 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                         baseline = nil
                     }
                 }
-                let result = await engine.run(program: call.program, request: call.request) { context.progress($0) }
+                var result = await engine.run(program: call.program, request: call.request) { context.progress($0) }
                 if self.permissionMissingDetail(in: result) != nil {
                     return ActOutcome(result: result, image: nil, visualDiff: nil)
                 }
                 let effectiveMode: ImageMode = call.imageMode != .none ? call.imageMode
                     : (GoalPresentation.wantsScreenshot(result) ? .full : .none)
                 guard effectiveMode != .none else {
+                    if call.critic != nil { result.criticNote = "critic: skipped (no after image)" }
                     return ActOutcome(result: result, image: nil, visualDiff: nil)
                 }
                 let allowance = context.allowanceMs(cap: Self.pictureMs)
                 guard allowance > 0 else {
+                    if call.critic != nil { result.criticNote = "critic: skipped (image budget exhausted)" }
                     return ActOutcome(result: result, image: nil, visualDiff: nil)
                 }
                 let name = GoalPresentation.pictureApp(requested: call.request.app, result: result)
                 let pic = await self.captureAfterPicture(appName: name, mode: effectiveMode, roi: call.imageROI,
                                                          baseline: baseline, allowanceMs: allowance, engine: engine,
                                                          actionBounds: result.pointerBounds, cursorPoint: result.lastPointerPoint)
+                if let criticIntent = call.critic {
+                    let ceiling = call.request.privacy
+                    let judge: (any Judge)? = {
+                        guard ceiling.disclosure == .full else { return nil }
+                        if ceiling.allowsRemoteInference {
+                            return JudgeFactory.makeConfiguredJudge(remoteClient: Models.clientOrNil())
+                        }
+                        return LocalFoundationJudge.isAvailable ? LocalFoundationJudge() : nil
+                    }()
+                    if context.allowanceMs(cap: 4_000) <= 0 {
+                        result.criticNote = "critic: skipped (budget exhausted)"
+                    } else {
+                        result.criticNote = await ActionCritic.evaluateAfterAct(
+                            intent: criticIntent, result: result, program: call.program, afterJPEG: pic.image,
+                            appName: name, delivery: call.request.delivery, privacy: ceiling,
+                            judge: judge, desktop: desktop, sessionId: "act.critic"
+                        )
+                    }
+                }
                 return ActOutcome(result: result, image: pic.image, visualDiff: pic.visualDiff)
             }
         } catch let DesktopError.permissionMissing(detail) {

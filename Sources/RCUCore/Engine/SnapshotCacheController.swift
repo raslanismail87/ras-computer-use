@@ -19,10 +19,14 @@ extension TaskEngine {
         // expectations or bare-ref targets verified live via `desktop.refresh(handle)` below.
         let toleratesElementDestroyed: Bool = {
             if rawStep.target == nil && rawStep.expect == nil && Self.actsOnFocus(rawStep) { return true }
-            if let t = rawStep.target, t.ref != nil, t.role == nil, t.label == nil, t.identifier == nil,
-               t.mark == nil, t.text == nil, t.point == nil, t.scope == nil, t.fallbacks.isEmpty,
-               !Self.isVisualMarkRef(t.ref) {
-                return true
+            if let t = rawStep.target, t.role == nil, t.label == nil, t.identifier == nil,
+               t.mark == nil, t.text == nil, t.scope == nil, t.fallbacks.isEmpty {
+                if t.ref != nil, t.point == nil, !Self.isVisualMarkRef(t.ref) {
+                    return true
+                }
+                if t.point != nil || t.cursorOffset != nil || t.canvasTarget != nil {
+                    return true
+                }
             }
             return false
         }()
@@ -206,10 +210,15 @@ extension TaskEngine {
 
         // Fence 2: Live action-specific verification.
         if let target = rawStep.target {
-            if target.mark != nil || target.text != nil || target.point != nil || target.canvasTarget != nil || Self.isVisualMarkRef(target.ref) {
+            if target.mark != nil || target.text != nil || Self.isVisualMarkRef(target.ref) {
                 return nil
             }
-            if target.relative != nil {
+            if (target.point != nil || target.cursorOffset != nil || target.canvasTarget != nil),
+               target.role == nil, target.label == nil, target.identifier == nil,
+               target.scope == nil, target.fallbacks.isEmpty {
+                // Pure coordinate, live-cursor, and canvas-frame targets depend only on live window geometry verified
+                // by Fence 1 (plus `verifyCanvasBorder` inside `resolveCanvasTarget` for canvas targets).
+            } else if target.relative != nil {
                 // Window-relative targets (e.g. `draw w1@(0.2,0.3)`) only depend on live window geometry verified by Fence 1.
                 guard let bound = try? Resolver.rebound(target, in: cached, planning: run.planningSnapshot),
                       let ref = bound.container.ref, bound.container.role == nil, bound.container.label == nil,

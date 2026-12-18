@@ -974,6 +974,25 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         UserPresence.cursor().map { ScreenPoint(x: $0.x, y: $0.y) }
     }
 
+    public func snapToEdge(app: AppRef, windowId: UInt32?, near point: ScreenPoint, radiusPt: Double) async -> ScreenPoint? {
+        guard radiusPt > 0, point.x.isFinite, point.y.isFinite else { return nil }
+        guard (try? ensureScreenRecording()) != nil else { return nil }
+        guard let wid = windowId ?? Background.focusedWindowId(pid: app.pid),
+              let bounds = Background.window(wid)?.bounds,
+              bounds.width > 1, bounds.height > 1 else { return nil }
+        let pad = radiusPt + 8.0
+        let x0 = max(0.0, (point.x - pad - Double(bounds.minX)) / Double(bounds.width))
+        let y0 = max(0.0, (point.y - pad - Double(bounds.minY)) / Double(bounds.height))
+        let x1 = min(1.0, (point.x + pad - Double(bounds.minX)) / Double(bounds.width))
+        let y1 = min(1.0, (point.y + pad - Double(bounds.minY)) / Double(bounds.height))
+        guard x1 > x0 + 1e-4, y1 > y0 + 1e-4 else { return nil }
+        let norm = ScreenRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        guard let cap = try? await Capture.captureRegion(pid: app.pid, windowId: wid, normalizedRect: norm, zoom: 1, maxSide: 128) else {
+            return nil
+        }
+        return EdgeSnapper.snap(near: point, in: cap.image, radiusPt: radiusPt)?.point
+    }
+
     public func cursorShape() async -> String? {
         (try? await bounded(ms: 80, "cursor shape") {
             await MainActor.run { Self.readSystemCursorShape() }

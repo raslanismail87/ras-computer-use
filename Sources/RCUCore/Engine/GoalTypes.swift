@@ -243,6 +243,8 @@ public struct GoalResult: Codable, Sendable {
     public var pointerBounds: ScreenRect?
     /// Final pointer coordinate (screen points) delivered during the run (used for foveated crosshair overlay).
     public var lastPointerPoint: ScreenPoint?
+    /// Optional single-line post-action visual critic summary when `act(critic:)` ran (including auto-undo status).
+    public var criticNote: String?
 
     public init(status: GoalStatus, summary: String, steps: [StepRecord] = [], timing: Timing = Timing(), observation: String? = nil,
                 pending: String? = nil, skill: SkillUse? = nil, app: String? = nil) {

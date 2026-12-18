@@ -23,4 +23,27 @@ struct NaturalCursorServerTests {
         #expect(opts.flipHorizontal)
         #expect(GoalArguments.parseImageMode(.string("fovea")) == .fovea)
     }
+
+    @Test func actCriticPromotesImageModeToFovea() throws {
+        let promoted = try GoalArguments.act([
+            "program": .string("1 hover cursor+(5,0) 0"),
+            "critic": .string("  check cursor alignment  "),
+        ])
+        #expect(promoted.critic == "check cursor alignment")
+        #expect(promoted.imageMode == .fovea)
+
+        let explicitFull = try GoalArguments.act([
+            "program": .string("1 hover cursor+(5,0) 0"),
+            "image": .string("full"),
+            "critic": .string("check whole window"),
+        ])
+        #expect(explicitFull.imageMode == .full)
+
+        let blankCritic = try GoalArguments.act([
+            "program": .string("1 hover cursor+(5,0) 0"),
+            "critic": .string("   "),
+        ])
+        #expect(blankCritic.critic == nil)
+        #expect(blankCritic.imageMode == .none)
+    }
 }

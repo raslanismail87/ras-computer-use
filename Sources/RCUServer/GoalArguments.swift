@@ -23,6 +23,9 @@ public enum GoalArguments {
         public var imageMode: ImageMode
         /// Optional region of interest for `image: "roi"` (`"canvas:x,y,w,h"` or `"x,y,w,h"`).
         public var imageROI: ToolCatalog.RegionSpec?
+        /// Optional plain-language intent for post-action visual critique (`ActionCritic` via `gemini-decision-2`),
+        /// promoting `image` to `.fovea` and sending `cmd+z` automatically when `shouldUndo` holds.
+        public var critic: String?
         /// Backward-compatible view: true whenever any image mode other than `.none` was requested.
         public var image: Bool { imageMode != .none }
     }
@@ -362,9 +365,12 @@ public enum GoalArguments {
         let roi = try imageROI(a)
         let healMode = try heal(a)
         let attentionPolicy = try attention(a)
+        let criticIntent = a["critic"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveMode: ImageMode = (mode == .none && criticIntent?.isEmpty == false) ? .fovea : mode
         return try act(program: text, app: a["app"]?.string, timeBudgetMs: a["time_budget_ms"]?.int ?? defaultBudgetMs,
                        maxSteps: a["max_steps"]?.int ?? defaultActSteps, allow: try allow(a), delivery: delivery(a),
-                       inputs: try inputs(a), image: mode != .none, imageMode: mode, imageROI: roi, after: try after(a),
+                       inputs: try inputs(a), image: effectiveMode != .none, imageMode: effectiveMode, imageROI: roi,
+                       critic: criticIntent?.isEmpty == true ? nil : criticIntent, after: try after(a),
                        refsNeedObservation: true, fromFile: fromFile, heal: healMode, atlasMacros: atlasMacros,
                        targetBundleId: targetBundleId, attention: attentionPolicy)
     }
@@ -372,7 +378,7 @@ public enum GoalArguments {
     public static func act(program written: String, app: String?, timeBudgetMs: Int = defaultBudgetMs, maxSteps: Int = defaultActSteps,
                            allow: Set<RiskClass> = [], delivery: DeliveryPreference = .backgroundFirst, inputs: [String: String] = [:],
                            image: Bool = false, imageMode: ImageMode? = nil, imageROI: ToolCatalog.RegionSpec? = nil,
-                           after: AfterObservation = .none, refsNeedObservation: Bool = false,
+                           critic: String? = nil, after: AfterObservation = .none, refsNeedObservation: Bool = false,
                            fromFile: Bool = false, heal: HealMode = .off,
                            atlasMacros: [AtlasMacro] = [], targetBundleId: String? = nil,
                            attention: AttentionPolicy? = nil) throws -> Act {
@@ -413,7 +419,9 @@ public enum GoalArguments {
                                   allow: allow, delivery: delivery, inputs: inputs, explicit: true, after: after,
                                   refsNeedObservation: refsNeedObservation, heal: heal, attention: attention)
         let resolvedMode = imageMode ?? (image ? .full : .none)
-        return Act(program: program, request: request, imageMode: resolvedMode, imageROI: imageROI)
+        let cleanCritic = critic?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Act(program: program, request: request, imageMode: resolvedMode, imageROI: imageROI,
+                   critic: cleanCritic?.isEmpty == true ? nil : cleanCritic)
     }
 
     /// Actionable one-line syntax hint for common inline PlanDSL mistakes (never quotes file content).

@@ -119,7 +119,7 @@ public struct MicroSteerPlan: Codable, Equatable, Sendable {
         for verb in verbs {
             switch verb {
             case .moveRel(let dx, let dy):
-                lines.append("\(stepNo) hover cursor+(\(fmt(dx)),\(fmt(dy)))")
+                lines.append("\(stepNo) hover cursor+(\(fmt(dx)),\(fmt(dy))) 0")
                 cur = ScreenPoint(x: max(windowFrame.minX, min(windowFrame.maxX - 1, cur.x + dx)),
                                   y: max(windowFrame.minY, min(windowFrame.maxY - 1, cur.y + dy)))
                 stepNo += 1

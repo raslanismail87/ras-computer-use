@@ -278,6 +278,14 @@ public struct ActionCritic: Sendable {
             if recommendation == .undoAndRetry && recommendationConfidence >= 0.65 { return true }
             return landedProbability <= 0.25 && qualityScore < 1.0 && qualityConfidence >= 0.55
         }
+
+        /// Compact one-line summary suitable for `act(critic:)` responses.
+        public func summaryLine(undone: Bool) -> String {
+            let suffix = undone ? " -> auto-undid (cmd+z)" : ""
+            return String(format: "critic: landed=%.2f quality=%.2f/3 (conf=%.2f) next=%@ (conf=%.2f, %.0f ms)%@",
+                          landedProbability, qualityScore, qualityConfidence,
+                          recommendation.rawValue, recommendationConfidence, latencyMs, suffix)
+        }
     }
 
     public let judge: any Judge
@@ -329,5 +337,80 @@ public struct ActionCritic: Sendable {
             recommendationConfidence: recConf,
             latencyMs: verdict.usage.latencyMs
         )
+    }
+
+    /// True when any step (including nested `if`/`ensure` branches or handlers) performs a mutating pointer action
+    /// (`draw`, `drag`, `click`, `dclick`, `rclick`) that makes `cmd+z` auto-undo safe to consider.
+    public static func containsMutatingPointerAction(_ program: Program) -> Bool {
+        func hasMutating(_ steps: [Step]) -> Bool {
+            for step in steps {
+                switch step.action {
+                case .draw, .drag, .click, .dclick, .rclick:
+                    return true
+                default:
+                    if let branch = step.branchSteps, hasMutating(branch) { return true }
+                }
+            }
+            return false
+        }
+        return hasMutating(program.steps) || hasMutating(program.handlers.flatMap(\.steps))
+    }
+
+    /// Shared post-`act` visual critic hook used by both `RCUBackend` and `KernelXPCServer`.
+    /// Evaluates `afterJPEG` against `intent` under the active `privacy` policy and sends `cmd+z` on `target`
+    /// only when `shouldUndo` holds, a mutating pointer action ran, and the enclosing `OperationContext` is live.
+    public static func evaluateAfterAct(
+        intent: String,
+        result: GoalResult,
+        program: Program,
+        afterJPEG: Data?,
+        appName: String?,
+        delivery: DeliveryPreference,
+        privacy: PrivacyPolicy,
+        noRemoteImages: Bool = DecisionScreenChecker.remoteImagesDisabled,
+        judge: (any Judge)?,
+        desktop: any DesktopIO,
+        sessionId: String
+    ) async -> String {
+        guard result.status == .completed || result.status == .succeeded else {
+            return "critic: skipped (run \(result.status.rawValue))"
+        }
+        guard privacy.disclosure == .full else {
+            return "critic: skipped (structural disclosure)"
+        }
+        guard OperationContext.current?.signal.isRevoked != true && !Task.isCancelled else {
+            return "critic: skipped (cancelled)"
+        }
+        guard let jpeg = afterJPEG, !jpeg.isEmpty else {
+            return "critic: skipped (no after image)"
+        }
+        guard let judge else {
+            return "critic: skipped (no judge configured)"
+        }
+        let isLocal = judge is LocalFoundationJudge
+        if !privacy.allowsRemoteInference && !isLocal {
+            return "critic: skipped (local_only privacy policy)"
+        }
+        if noRemoteImages && !isLocal {
+            return "critic: skipped (RCU_NO_REMOTE_IMAGES)"
+        }
+        let critique: Critique
+        do {
+            critique = try await ActionCritic(judge: judge).evaluate(after: jpeg, intent: intent, sessionId: sessionId)
+        } catch {
+            return "critic: error (\(error))"
+        }
+        var undone = false
+        if critique.shouldUndo,
+           result.pointerBounds != nil,
+           containsMutatingPointerAction(program),
+           OperationContext.current?.signal.isRevoked != true,
+           !Task.isCancelled,
+           let target = try? await desktop.resolveApp(appName) {
+            _ = try? await desktop.perform(.key(KeyCombo(key: "z", modifiers: [.command])),
+                                           on: target, preference: delivery, window: nil)
+            undone = true
+        }
+        return critique.summaryLine(undone: undone)
     }
 }
