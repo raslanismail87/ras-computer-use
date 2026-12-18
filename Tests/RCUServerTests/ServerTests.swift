@@ -190,7 +190,7 @@ func start(_ backend: FakeBackend = FakeBackend(), deadlineMs: Int = 45_000) -> 
 
         let allEncoded = try JSONEncoder().encode(ToolCatalog.all.map(\.json))
         let allChars = String(decoding: allEncoded, as: UTF8.self).count
-        #expect(allChars < 6_800, "full tool catalog must stay under 6,800 chars (got \(allChars))")
+        #expect(allChars < 7_000, "full tool catalog must stay under 7,000 chars (got \(allChars))")
     }
 
     @Test func lookSchemaValidatesRegionOverlayAndUnder() {

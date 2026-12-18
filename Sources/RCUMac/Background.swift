@@ -25,6 +25,7 @@ enum Background {
     /// Asks the window server to make the app the front process, as a click on one of its windows would (on `window`,
     /// when it is given: that window comes forward with it).
     static func setFrontProcess(_ pid: pid_t, window: CGWindowID = 0) {
+        guard AttentionGate.allowsActive(.foregroundActivation) else { return }
         guard let setFront, var p = psn(pid) else { return }
         // kCPSUserGenerated: the request counts as the person's, which cooperative activation does not decline.
         _ = setFront(&p, window, 0x200)

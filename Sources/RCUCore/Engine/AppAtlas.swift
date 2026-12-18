@@ -177,22 +177,55 @@ public struct AtlasMacro: Codable, Hashable, Sendable {
     public var anchors: [AtlasAnchor]
     public var verifiedCount: Int
     public var lastVerified: Date
+    public var bundleId: String?
+    public var appVersion: String?
+    public var toolkit: String?
+    public var canonicalHash: String?
+    public var dependencyHashes: [String: String]?
+    public var branchCounts: [String: Int]?
 
     public init(name: String, params: [String] = [], paramTypes: [String: String] = [:],
                 bodyLines: [String], anchors: [AtlasAnchor] = [], verifiedCount: Int = 1,
-                lastVerified: Date = Date()) {
+                lastVerified: Date = Date(), bundleId: String? = nil, appVersion: String? = nil,
+                toolkit: String? = nil, canonicalHash: String? = nil,
+                dependencyHashes: [String: String]? = nil, branchCounts: [String: Int]? = nil) {
         self.name = name
         self.params = params
         self.paramTypes = paramTypes
         self.bodyLines = bodyLines
         self.anchors = anchors
-        self.verifiedCount = max(1, verifiedCount)
+        self.verifiedCount = max(0, verifiedCount)
         self.lastVerified = lastVerified
+        self.bundleId = bundleId
+        self.appVersion = appVersion
+        self.toolkit = toolkit
+        self.canonicalHash = canonicalHash
+        self.dependencyHashes = dependencyHashes
+        self.branchCounts = branchCounts
     }
 
     /// Compact signature for `look` advertisement, e.g. `set_color(hex)`.
     public var signature: String {
         "\(name)(\(params.joined(separator: ", ")))"
+    }
+
+    /// Content-addressed identity covering app scope, body, params, anchors, and nested dependencies.
+    public func computedHash(for fallbackBundleId: String? = nil) -> String {
+        ProcedureEligibility.macroDigest(
+            bundleId: bundleId ?? fallbackBundleId,
+            appVersion: appVersion,
+            toolkit: toolkit,
+            name: name,
+            params: params,
+            paramTypes: paramTypes,
+            bodyLines: bodyLines,
+            anchors: anchors,
+            dependencyHashes: dependencyHashes ?? [:]
+        )
+    }
+
+    public var eligibilityTier: ProcedureEligibility.Tier {
+        ProcedureEligibility.macroTier(self)
     }
 }
 
@@ -203,14 +236,47 @@ public struct ExportedMacro: Codable, Hashable, Sendable {
     public var paramTypes: [String: String]
     public var bodyLines: [String]
     public var anchors: [AtlasAnchor]
+    public var dependencies: [String]
+    public var invoked: Bool
+    /// Expanded step IDs emitted under this macro invocation so promotion requires verified proof from its own steps.
+    public var expandedStepIds: [Int]
+    /// Originating execution pass (`run.pass`) when expanded, preventing cross-pass step-ID collisions (R4-03).
+    public var pass: Int?
+    /// Canonical `(params, bodyLines)` SHA-256 digests of the dependency definitions actually expanded (R4-05).
+    public var dependencySignatures: [String: String]
 
     public init(name: String, params: [String] = [], paramTypes: [String: String] = [:],
-                bodyLines: [String], anchors: [AtlasAnchor] = []) {
+                bodyLines: [String], anchors: [AtlasAnchor] = [],
+                dependencies: [String] = [], invoked: Bool = true, expandedStepIds: [Int] = [],
+                pass: Int? = nil, dependencySignatures: [String: String] = [:]) {
         self.name = name
         self.params = params
         self.paramTypes = paramTypes
         self.bodyLines = bodyLines
         self.anchors = anchors
+        self.dependencies = dependencies
+        self.invoked = invoked
+        self.expandedStepIds = expandedStepIds
+        self.pass = pass
+        self.dependencySignatures = dependencySignatures
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, params, paramTypes, bodyLines, anchors, dependencies, invoked, expandedStepIds, pass, dependencySignatures
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.params = try c.decodeIfPresent([String].self, forKey: .params) ?? []
+        self.paramTypes = try c.decodeIfPresent([String: String].self, forKey: .paramTypes) ?? [:]
+        self.bodyLines = try c.decode([String].self, forKey: .bodyLines)
+        self.anchors = try c.decodeIfPresent([AtlasAnchor].self, forKey: .anchors) ?? []
+        self.dependencies = try c.decodeIfPresent([String].self, forKey: .dependencies) ?? []
+        self.invoked = try c.decodeIfPresent(Bool.self, forKey: .invoked) ?? true
+        self.expandedStepIds = try c.decodeIfPresent([Int].self, forKey: .expandedStepIds) ?? []
+        self.pass = try c.decodeIfPresent(Int.self, forKey: .pass)
+        self.dependencySignatures = try c.decodeIfPresent([String: String].self, forKey: .dependencySignatures) ?? [:]
     }
 }
 
@@ -245,21 +311,23 @@ public final class AppAtlas: @unchecked Sendable {
         public var fingerprints: [Int: Fingerprint]
         public var verified: Bool
         public var timestamp: Date
+        public var runId: String
 
         public init(goal: String, appKey: String, steps: [Step], fingerprints: [Int: Fingerprint] = [:],
-                    verified: Bool, timestamp: Date = Date()) {
+                    verified: Bool, timestamp: Date = Date(), runId: String = UUID().uuidString.lowercased()) {
             self.goal = goal
             self.appKey = appKey
             self.steps = steps
             self.fingerprints = fingerprints
             self.verified = verified
             self.timestamp = timestamp
+            self.runId = runId
         }
 
         public init(goal: String, appKey: String, program: Program, fingerprints: [Int: Fingerprint] = [:],
-                    verified: Bool, timestamp: Date = Date()) {
+                    verified: Bool, timestamp: Date = Date(), runId: String = UUID().uuidString.lowercased()) {
             self.init(goal: goal, appKey: appKey, steps: program.steps, fingerprints: fingerprints,
-                      verified: verified, timestamp: timestamp)
+                      verified: verified, timestamp: timestamp, runId: runId)
         }
     }
 
@@ -341,13 +409,33 @@ public final class AppAtlas: @unchecked Sendable {
     }
 
     public func recordMacro(_ macro: AtlasMacro, for bundleId: String) {
-        guard let clean = Self.sanitize(macro) else { return }
         let key = Self.sanitizeBundleId(bundleId)
+        var stamped = macro
+        if stamped.bundleId == nil || stamped.bundleId?.isEmpty == true { stamped.bundleId = bundleId }
+        guard var clean = Self.sanitize(stamped) else { return }
+        clean.bundleId = bundleId
+        let incomingHash = clean.computedHash(for: bundleId)
+        clean.canonicalHash = incomingHash
         store.modify(key, defaultValue: { AtlasRecord(bundleId: bundleId) }, sanitize: Self.sanitize) { rec in
             if let idx = rec.macros.firstIndex(where: { $0.name.lowercased() == clean.name.lowercased() }) {
+                let existing = rec.macros[idx]
+                let existingHash = existing.computedHash(for: bundleId)
                 var updated = clean
-                updated.verifiedCount = rec.macros[idx].verifiedCount + clean.verifiedCount
-                updated.lastVerified = max(rec.macros[idx].lastVerified, clean.lastVerified)
+                if existingHash == incomingHash && existing.appVersion == updated.appVersion {
+                    // Only accumulate reputation when the canonical macro identity and app version match.
+                    updated.verifiedCount = existing.verifiedCount + clean.verifiedCount
+                    var mergedBranches = existing.branchCounts ?? [:]
+                    if let incomingBranches = clean.branchCounts, !incomingBranches.isEmpty {
+                        for (k, v) in incomingBranches { mergedBranches[k, default: 0] += v }
+                    } else if clean.verifiedCount > 0, !mergedBranches.isEmpty {
+                        mergedBranches[ProcedureEligibility.defaultBranch, default: 0] += clean.verifiedCount
+                    }
+                    updated.branchCounts = mergedBranches.isEmpty ? nil : mergedBranches
+                } else {
+                    // Any semantic change resets reputation to the incoming run's own count (never inherited).
+                    updated.verifiedCount = max(0, clean.verifiedCount)
+                }
+                updated.lastVerified = max(existing.lastVerified, clean.lastVerified)
                 rec.macros[idx] = updated
             } else {
                 rec.macros.append(clean)
@@ -494,7 +582,7 @@ public final class AppAtlas: @unchecked Sendable {
 
     /// Sanitizes a single PlanDSL macro body line so literal user text, paths, emails, URLs, document titles,
     /// and delivery-mode quirks can NEVER leak into persisted atlas JSON.
-    public static func sanitizeBodyLine(_ raw: String) -> String? {
+    public static func sanitizeBodyLine(_ raw: String, allowedParams: Set<String>? = nil) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("\n"), !trimmed.contains("\r") else { return nil }
         let lower = trimmed.lowercased()
@@ -510,39 +598,251 @@ public final class AppAtlas: @unchecked Sendable {
         range = NSRange(location: 0, length: (line as NSString).length)
         line = emailRegex.stringByReplacingMatches(in: line, range: range, withTemplate: "{email}")
 
-        // For value-entering steps (`type`, `set`, `paste`, `open`), ensure the payload is a pure `{param}`
-        // placeholder or a safe short token rather than arbitrary user text or document titles.
-        let words = line.split(separator: " ", maxSplits: 2).map(String.init)
-        let actionWord: String = {
-            guard let first = words.first else { return "" }
-            if Int(first.trimmingCharacters(in: CharacterSet(charactersIn: ".):"))) != nil, words.count >= 2 {
-                return words[1].lowercased()
-            }
-            return first.lowercased()
-        }()
-        if ["type", "set", "paste", "open"].contains(actionWord) {
-            let matches = quotedValueRegex.matches(in: line, range: NSRange(line.startIndex..., in: line))
-            if let lastMatch = matches.last, let innerRange = Range(lastMatch.range(at: 1), in: line) {
-                let payload = String(line[innerRange])
-                let isPurePlaceholder = payload.hasPrefix("{") && payload.hasSuffix("}")
-                    && !payload.dropFirst().dropLast().contains("{")
-                    && !payload.dropFirst().dropLast().contains("}")
-                    && !payload.contains(" ")
-                if !isPurePlaceholder, payload.count > 12 || looksLikeDocumentTitle(payload) || payload.contains(" ") || payload.contains("{") {
-                    let replacement = actionWord == "open" ? "{path}" : "{value}"
-                    line.replaceSubrange(innerRange, with: replacement)
-                }
-            }
-        }
-
-        // Scrub any remaining window-title `in "DocName.ext"` references.
-        if let inRange = line.range(of: #" in "[^"]+""#, options: .regularExpression) {
+        // Scrub any remaining window-title `in "DocName.ext"` references before parsing so legacy lines parse cleanly.
+        while let inRange = line.range(of: #"\s+in\s+"[^"]+""#, options: .regularExpression) {
             let segment = String(line[inRange])
             if looksLikeDocumentTitle(segment) || containsForbiddenContent(segment) {
                 line.removeSubrange(inRange)
+            } else {
+                break
             }
         }
-        return line.trimmingCharacters(in: .whitespacesAndNewlines)
+        line = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return nil }
+
+        // Tokenize on arbitrary whitespace (matching `PlanLexer`, so tabs/non-breaking spaces cannot bypass — R3-14).
+        let words = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        guard let first = words.first else { return nil }
+        let hasStepNumber = Int(first.trimmingCharacters(in: CharacterSet(charactersIn: ".):"))) != nil
+        let actionWord = (hasStepNumber && words.count >= 2 ? words[1] : first).lowercased()
+
+        // Macro `use helper(...)` directives are not standalone PlanDSL steps; parse with the DSL's actual macro-call
+        // grammar and sanitize EVERY argument (both quoted and unquoted — R4-12).
+        if actionWord == "use" {
+            let afterUse: String
+            if hasStepNumber {
+                let noNum = line.drop(while: { !$0.isWhitespace }).drop(while: { $0.isWhitespace })
+                afterUse = String(noNum.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            } else {
+                afterUse = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            }
+            guard let (callee, args) = try? PlanDSL.parseMacroCall(afterUse), !callee.isEmpty else { return nil }
+            let cleanArgs = args.map { PlanDSL.quote(sanitizePayload($0, isPath: false, strict: true, allowedParams: allowedParams)) }
+            let prefix = hasStepNumber ? "\(words[0]) " : ""
+            return "\(prefix)use \(callee)(\(cleanArgs.joined(separator: ", ")))"
+        }
+
+        // Parse the line via `PlanDSL.parse`, sanitize the full Step and Condition AST, and serialize back (R3-14).
+        // Reject statements that fail to parse as a single valid step so sensitive payloads cannot evade sanitization.
+        let parseInput = hasStepNumber ? line : "1 \(line)"
+        guard let parsed = try? PlanDSL.parse(parseInput),
+              parsed.steps.count == 1,
+              parsed.handlers.isEmpty,
+              parsed.doneWhen == nil,
+              parsed.exportedMacros.isEmpty,
+              let cleanStep = sanitizeStep(parsed.steps[0], allowedParams: allowedParams) else {
+            return nil
+        }
+        let serialized = PlanDSL.serialize(cleanStep)
+        let rendered = hasStepNumber ? serialized : String(serialized.drop(while: { $0 != " " }).dropFirst())
+        return rendered.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static let safeBoolLiterals: Set<String> = ["true", "false", "on", "off", "0", "1", "checked", "unchecked"]
+    private static let syntheticPlaceholders: Set<String> = ["value", "path", "url", "email"]
+
+    private static func sanitizePayload(_ raw: String, isPath: Bool, strict: Bool,
+                                        allowedParams: Set<String>?) -> String {
+        if raw.isEmpty || isPurePlaceholder(raw, allowedParams: allowedParams) { return raw }
+        if isPath { return "{path}" }
+        if safeBoolLiterals.contains(raw.lowercased()) { return raw }
+        if strict { return "{value}" }
+        if raw.count > 12 || looksLikeDocumentTitle(raw) || raw.contains(where: \.isWhitespace)
+            || raw.contains("{") || containsForbiddenContent(raw) {
+            return "{value}"
+        }
+        return raw
+    }
+
+    private static func targetContainsBareRef(_ t: Target?) -> Bool {
+        guard let t else { return false }
+        if t.ref != nil && t.role == nil && t.label == nil && t.identifier == nil && t.anchor == nil { return true }
+        if let scope = t.scope {
+            switch scope {
+            case .inside(let inner), .spatial(_, let inner):
+                if targetContainsBareRef(inner) { return true }
+            case .ordinal, .cell:
+                break
+            }
+        }
+        return t.fallbacks.contains(where: targetContainsBareRef)
+    }
+
+    private static func sanitizeStep(_ step: Step, allowedParams: Set<String>?) -> Step? {
+        var s = step
+        // Reject unpinned procedure calls in persisted atlas macros (R6-04).
+        if s.action == .call { return nil }
+        switch s.action {
+        case .type, .set, .paste, .openFile:
+            if let text = s.text {
+                s.text = sanitizePayload(text, isPath: s.action == .openFile, strict: false, allowedParams: allowedParams)
+            }
+        case .fill:
+            guard let entries = s.fillEntries else { return nil }
+            // Reject ephemeral bare refs (direct, scoped, or fallback) inside persisted macro `fill` targets (R6-05).
+            if entries.contains(where: { targetContainsBareRef($0.target) }) { return nil }
+            s.fillEntries = entries.map { entry in
+                FillEntry(target: entry.target, value: sanitizePayload(entry.value, isPath: false, strict: true, allowedParams: allowedParams))
+            }
+        case .conditional, .ensure:
+            guard let branch = s.branchSteps, !branch.isEmpty else { return nil }
+            var cleanBranch: [Step] = []
+            for child in branch {
+                guard let c = sanitizeStep(child, allowedParams: allowedParams) else { return nil }
+                cleanBranch.append(c)
+            }
+            s.branchSteps = cleanBranch
+        default:
+            break
+        }
+        if let g = s.guardCondition {
+            s.guardCondition = sanitizeCondition(g, allowedParams: allowedParams)
+        }
+        if let e = s.expect {
+            s.expect = sanitizeCondition(e, allowedParams: allowedParams)
+        }
+        return s
+    }
+
+    private static func sanitizeCondition(_ c: Condition, allowedParams: Set<String>?) -> Condition {
+        switch c {
+        case .valueEquals(let t, let v):
+            return .valueEquals(t, sanitizePayload(v, isPath: false, strict: true, allowedParams: allowedParams))
+        case .contains(let t, let v):
+            return .contains(t, sanitizePayload(v, isPath: false, strict: true, allowedParams: allowedParams))
+        case .ocrContains(let t, let v):
+            return .ocrContains(t, sanitizePayload(v, isPath: false, strict: true, allowedParams: allowedParams))
+        case .styled(let t, let v, let traits):
+            return .styled(t, sanitizePayload(v, isPath: false, strict: true, allowedParams: allowedParams), traits)
+        case .fileExists(let p):
+            return .fileExists(sanitizePayload(p, isPath: true, strict: true, allowedParams: allowedParams))
+        case .fileContains(let p, let v):
+            return .fileContains(sanitizePayload(p, isPath: true, strict: true, allowedParams: allowedParams),
+                                 sanitizePayload(v, isPath: false, strict: true, allowedParams: allowedParams))
+        case .visualMatch(let t, let p, let score):
+            return .visualMatch(t, sanitizePayload(p, isPath: true, strict: true, allowedParams: allowedParams), score)
+        case .windowAppears(let w):
+            return .windowAppears(sanitizePayload(w, isPath: false, strict: false, allowedParams: allowedParams))
+        case .windowGone(let w):
+            return .windowGone(sanitizePayload(w, isPath: false, strict: false, allowedParams: allowedParams))
+        case .check(let q):
+            return .check(sanitizePayload(q, isPath: false, strict: true, allowedParams: allowedParams))
+        case .all(let cs):
+            return .all(cs.map { sanitizeCondition($0, allowedParams: allowedParams) })
+        case .any(let cs):
+            return .any(cs.map { sanitizeCondition($0, allowedParams: allowedParams) })
+        case .not(let inner):
+            return .not(sanitizeCondition(inner, allowedParams: allowedParams))
+        case .exists, .gone, .focused, .frontmost, .regionChanged, .colorIs, .regionColor:
+            return c
+        }
+    }
+
+    /// Canonicalizes a single macro body line via `PlanDSL` WITHOUT scrubbing payloads so formatting-only
+    /// normalization (e.g. `wait 300ms` -> `wait 300`) is distinguished from semantic edits (R4-14).
+    static func canonicalizeUnscrubbed(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\n"), !trimmed.contains("\r") else { return nil }
+        let words = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        guard let first = words.first else { return nil }
+        let hasStepNumber = Int(first.trimmingCharacters(in: CharacterSet(charactersIn: ".):"))) != nil
+        let actionWord = (hasStepNumber && words.count >= 2 ? words[1] : first).lowercased()
+        if actionWord == "use" {
+            let afterUse: String
+            if hasStepNumber {
+                let noNum = trimmed.drop(while: { !$0.isWhitespace }).drop(while: { $0.isWhitespace })
+                afterUse = String(noNum.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            } else {
+                afterUse = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            }
+            guard let (callee, args) = try? PlanDSL.parseMacroCall(afterUse), !callee.isEmpty else { return nil }
+            let canonicalArgs = args.map { PlanDSL.quote($0) }
+            let prefix = hasStepNumber ? "\(words[0]) " : ""
+            return "\(prefix)use \(callee)(\(canonicalArgs.joined(separator: ", ")))"
+        }
+        let parseInput = hasStepNumber ? trimmed : "1 \(trimmed)"
+        guard let parsed = try? PlanDSL.parse(parseInput),
+              parsed.steps.count == 1,
+              parsed.handlers.isEmpty,
+              parsed.doneWhen == nil,
+              parsed.exportedMacros.isEmpty else {
+            return nil
+        }
+        let serialized = PlanDSL.serialize(parsed.steps[0])
+        let rendered = hasStepNumber ? serialized : String(serialized.drop(while: { $0 != " " }).dropFirst())
+        return rendered.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// SHA-256 signature of a macro's parameters and canonicalized body lines (for pinning executed dependencies — R4-05).
+    public static func macroBodySignature(params: [String], bodyLines: [String]) -> String {
+        let canonical = bodyLines.map { canonicalizeUnscrubbed($0) ?? $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return ProcedureEligibility.sha256Hex("v1-body\u{00}" + params.joined(separator: ",") + "\u{00}" + canonical.joined(separator: "\n"))
+    }
+
+    /// Transitive closure digest combining a macro's own body signature with the lowercased dependency closure signatures (R5-06).
+    public static func macroClosureDigest(bodySignature: String, dependencySignatures: [String: String]) -> String {
+        let sorted = dependencySignatures
+            .map { (key: $0.key.lowercased(), value: $0.value) }
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: ",")
+        return ProcedureEligibility.sha256Hex("v2-closure\u{00}\(bodySignature)\u{00}\(sorted)")
+    }
+
+    /// Computes the transitive closure signature for a persisted atlas macro, returning `nil` on cycle, missing
+    /// dependency, or mismatched pinned dependency hash (R5-06).
+    public static func macroClosureSignature(for name: String, in macrosByLowerName: [String: AtlasMacro],
+                                             bundleId: String?, visiting: Set<String> = []) -> String? {
+        let lower = name.lowercased()
+        guard !visiting.contains(lower), let macro = macrosByLowerName[lower] else { return nil }
+        var nextVisiting = visiting
+        nextVisiting.insert(lower)
+        var depSigs: [String: String] = [:]
+        if let deps = macro.dependencyHashes {
+            for (depName, expectedHash) in deps {
+                let dk = depName.lowercased()
+                guard let depMacro = macrosByLowerName[dk],
+                      depMacro.computedHash(for: bundleId) == expectedHash,
+                      let depSig = macroClosureSignature(for: dk, in: macrosByLowerName, bundleId: bundleId, visiting: nextVisiting) else {
+                    return nil
+                }
+                depSigs[dk] = depSig
+            }
+        }
+        let bodySig = macroBodySignature(params: macro.params, bodyLines: macro.bodyLines)
+        return macroClosureDigest(bodySignature: bodySig, dependencySignatures: depSigs)
+    }
+
+    private static func isPurePlaceholder(_ payload: String, allowedParams: Set<String>?) -> Bool {
+        guard payload.hasPrefix("{"), payload.hasSuffix("}"), payload.count >= 3 else { return false }
+        let inner = String(payload.dropFirst().dropLast())
+        guard !inner.contains("{"), !inner.contains("}"), !inner.contains(where: \.isWhitespace) else { return false }
+        let base: String
+        if inner.hasSuffix(":name") {
+            base = String(inner.dropLast(5))
+        } else if inner.hasSuffix(":number") {
+            base = String(inner.dropLast(7))
+        } else {
+            base = inner
+        }
+        guard !base.isEmpty,
+              paramTokenRegex.firstMatch(in: base, range: NSRange(base.startIndex..., in: base)) != nil else {
+            return false
+        }
+        if let allowedParams {
+            return allowedParams.contains(base) || syntheticPlaceholders.contains(base)
+        }
+        return true
     }
 
     public static func sanitize(_ control: AtlasControl) -> AtlasControl? {
@@ -596,18 +896,61 @@ public final class AppAtlas: @unchecked Sendable {
         let cleanTypes = macro.paramTypes.filter { k, v in
             cleanParams.contains(k) && !containsForbiddenContent(v) && v.count <= 24
         }
-        let cleanBody = macro.bodyLines.compactMap(sanitizeBodyLine)
+        // Reject the entire macro if any parameter or body line fails sanitization so dropping a rejected line
+        // can never silently alter the surviving program's semantics.
+        guard cleanParams.count == macro.params.count else { return nil }
+        let allowedParams = Set(cleanParams)
+        var cleanBody: [String] = []
+        cleanBody.reserveCapacity(macro.bodyLines.count)
+        for rawLine in macro.bodyLines {
+            guard let sanitized = sanitizeBodyLine(rawLine, allowedParams: allowedParams) else { return nil }
+            cleanBody.append(sanitized)
+        }
         guard !cleanBody.isEmpty else { return nil }
         let cleanAnchors = macro.anchors.compactMap(sanitize)
-        return AtlasMacro(
+        let cleanBundle = macro.bundleId.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        var result = AtlasMacro(
             name: name,
             params: cleanParams,
             paramTypes: cleanTypes,
             bodyLines: cleanBody,
             anchors: cleanAnchors,
             verifiedCount: macro.verifiedCount,
-            lastVerified: macro.lastVerified
+            lastVerified: macro.lastVerified,
+            bundleId: cleanBundle,
+            appVersion: macro.appVersion,
+            toolkit: macro.toolkit,
+            canonicalHash: macro.canonicalHash,
+            dependencyHashes: macro.dependencyHashes,
+            branchCounts: macro.branchCounts
         )
+        let expectedHash = result.computedHash(for: cleanBundle)
+        let rawLines = macro.bodyLines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        // Compare canonicalized AST semantics rather than raw syntax so harmless normalization
+        // (e.g. `wait 300ms` -> `wait 300`) does not wipe valid verification counts (R4-14).
+        let bodyModified: Bool = {
+            guard cleanBody.count == rawLines.count else { return true }
+            return zip(cleanBody, rawLines).contains { clean, raw in
+                guard let canonicalRaw = canonicalizeUnscrubbed(raw) else { return clean != raw }
+                return clean != canonicalRaw
+            }
+        }()
+        let metadataModified = (cleanAnchors != macro.anchors)
+            || (cleanTypes != macro.paramTypes)
+            || (name != macro.name)
+            || (cleanParams != macro.params)
+            || (cleanBundle != macro.bundleId)
+        let rawHashMatches = macro.canonicalHash != nil && macro.canonicalHash == macro.computedHash(for: cleanBundle)
+        let hashMismatched = macro.canonicalHash != nil
+            && macro.canonicalHash != expectedHash
+            && !(rawHashMatches && !bodyModified && !metadataModified)
+        if bodyModified || metadataModified || hashMismatched {
+            // Reset inherited reputation whenever sanitization altered semantics/metadata or persisted digest mismatched (R2-21, R4-14, R5-13).
+            result.verifiedCount = 0
+            result.branchCounts = nil
+        }
+        result.canonicalHash = expectedHash
+        return result
     }
 
     public static func sanitize(_ record: AtlasRecord) -> AtlasRecord {
@@ -631,24 +974,31 @@ public final class AppAtlas: @unchecked Sendable {
     /// Unverified episodes are strictly ignored. Typed/set literals are parameterized (`#RRGGBB` → `{hex}`,
     /// numeric values → `{px}`/`{n}`, file paths → `{path}`).
     public static func mineDialogMacros(from episodes: [Episode]) -> [AtlasMacro] {
-        var byName: [String: AtlasMacro] = [:]
+        var byDigest: [String: AtlasMacro] = [:]
         var order: [String] = []
+        var seenRunIds: Set<String> = []
 
         for episode in episodes where episode.verified && episode.steps.count >= 2 {
+            guard seenRunIds.insert(episode.runId).inserted else { continue }
+            var seenInEpisode: Set<String> = []
             let slices = dialogEnvelopeSlices(in: episode.steps)
             for slice in slices {
-                guard let macro = buildMacro(from: slice, episode: episode) else { continue }
-                if var existing = byName[macro.name] {
+                guard var macro = buildMacro(from: slice, episode: episode) else { continue }
+                let digest = macro.computedHash(for: episode.appKey)
+                // Deduplicate by (runId, canonicalDigest) so two matching slices in one run yield at most 1 credit (R2-23).
+                guard seenInEpisode.insert(digest).inserted else { continue }
+                macro.canonicalHash = digest
+                if var existing = byDigest[digest] {
                     existing.verifiedCount += 1
                     existing.lastVerified = max(existing.lastVerified, macro.lastVerified)
-                    byName[macro.name] = existing
+                    byDigest[digest] = existing
                 } else {
-                    byName[macro.name] = macro
-                    order.append(macro.name)
+                    byDigest[digest] = macro
+                    order.append(digest)
                 }
             }
         }
-        return order.compactMap { byName[$0] }
+        return order.compactMap { byDigest[$0] }
     }
 
     private struct DialogSlice {
@@ -774,9 +1124,8 @@ public final class AppAtlas: @unchecked Sendable {
                 }
             }
             let serialized = PlanDSL.serialize(s)
-            if let cleanLine = sanitizeBodyLine(serialized) {
-                bodyLines.append(cleanLine)
-            }
+            guard let cleanLine = sanitizeBodyLine(serialized) else { return nil }
+            bodyLines.append(cleanLine)
         }
 
         guard !bodyLines.isEmpty else { return nil }

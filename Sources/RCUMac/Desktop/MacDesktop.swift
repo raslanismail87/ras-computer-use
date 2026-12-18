@@ -12,6 +12,8 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     var focusWatch: [pid_t: (task: Task<Void, Never>, changed: Bool)] = [:]
     /// Per app: live-fenced baseline for O(1) targeted refreshes across rapid observe-act loops.
     private var fastBaselines: [pid_t: AXSnapshotter.FastBaseline] = [:]
+    /// Per app: dirty-element generation acknowledged by `fastBaselines[pid]` (prevents stale concurrent publish — R2-13).
+    private var baselineDirtyGen: [pid_t: UInt64] = [:]
     /// Per app: whether RCU performed any action since `fastBaselines[pid]` was captured.
     private var actedSinceBaseline: [pid_t: Bool] = [:]
     /// Per app: whether the last action was a menu/command cue that could open a sheet or Powerbox panel.
@@ -22,11 +24,19 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     private var lastUnlisted: [pid_t: (ids: Set<CGWindowID>, at: UInt64, events: Int)] = [:]
     /// Per app: cached `PathTextField` AX element from Go-to-folder sheets for ~0.3 ms dismissal checks.
     var activePathField: [pid_t: AXUIElement] = [:]
-    private let assistive = AssistiveClientTracker()
+    private let assistive = AssistiveClientTracker(lockDirectory: AssistiveClientTracker.defaultLockDirectory)
     private var assistiveSweeper: Task<Void, Never>?
     private var exitHookInstalled = false
+    /// Supplies host-scoped protected secret/key file paths for inode-level exclusion during image reads (R3-15).
+    private let protectedKeyFilesProvider: (@Sendable () -> [String])?
+    /// Disabled on the shared XPC kernel until the bridge can supply host-scoped reference-file handling (R3-15).
+    private let allowReferenceImageReads: Bool
 
-    public init() {}
+    public init(protectedKeyFilesProvider: (@Sendable () -> [String])? = nil,
+                allowReferenceImageReads: Bool = true) {
+        self.protectedKeyFilesProvider = protectedKeyFilesProvider
+        self.allowReferenceImageReads = allowReferenceImageReads
+    }
 
     private func installExitHookIfNeeded() {
         let shouldInstall = lock.withLock { () -> Bool in
@@ -47,6 +57,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         let task: Task<Void, Never>? = lock.withLock {
             refTables[pid] = nil
             fastBaselines[pid] = nil
+            baselineDirtyGen[pid] = nil
             actedSinceBaseline[pid] = nil
             lastActionWasDialogCue[pid] = nil
             latestSnapshots[pid] = nil
@@ -114,23 +125,53 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         return try Apps.resolve(query)
     }
 
+    public func inspectApplication(_ query: String) -> (name: String, bundleId: String?)? {
+        Apps.inspectApplication(query)
+    }
+
     public func launch(_ query: String) async throws -> AppRef {
         try ensureAccessibility()
-        return try await Apps.launch(query)
+        try live()
+        // Resolve the exact application target and authorize its identity BEFORE launching (R3-06).
+        let target = try Apps.resolveForLaunch(query)
+        let gate = SafetyGate()
+        let identity = target.identity
+        if gate.isDenied(name: query) || gate.isDenied(identity) {
+            throw DesktopError.refused("\(identity.name) is on the deny list; drive it through the host's own tools")
+        }
+        if case .installed(let url, _, _) = target,
+           AppNames.of(url).contains(where: { gate.isDenied(name: $0) }) {
+            throw DesktopError.refused("\(identity.name) is on the deny list; drive it through the host's own tools")
+        }
+        if let signal = OperationContext.current?.signal {
+            return try await signal.mutation { try await Apps.launch(target) }
+        }
+        return try await Apps.launch(target)
     }
 
     public func activate(_ app: AppRef) async throws {
         try await yieldToUser()
         try live()
-        try await Apps.activate(app.pid)
-        try await Spaces.follow(pid: app.pid, window: nil, name: app.name)
+        if let signal = OperationContext.current?.signal {
+            try await signal.mutation {
+                try await Apps.activate(app.pid)
+                try await Spaces.follow(pid: app.pid, window: nil, name: app.name)
+            }
+        } else {
+            try await Apps.activate(app.pid)
+            try await Spaces.follow(pid: app.pid, window: nil, name: app.name)
+        }
     }
 
     public func openFile(path: String, inApp app: AppRef) async throws {
         try ensureAccessibility()
         try live()
         installExitHookIfNeeded()
-        try await Apps.openFile(path: path, inApp: app)
+        if let signal = OperationContext.current?.signal {
+            try await signal.mutation { try await Apps.openFile(path: path, inApp: app) }
+        } else {
+            try await Apps.openFile(path: path, inApp: app)
+        }
         lock.withLock { actedSinceBaseline[app.pid] = true }
     }
 
@@ -139,13 +180,13 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     public func pathFieldClosed(pid: Int32) async -> Bool? {
-        guard pid > 0, AXIsProcessTrusted() else { return nil }
+        guard pid > 0, Permissions.isAccessibilityTrusted() else { return nil }
         if let cached = lock.withLock({ activePathField[pid] }) {
             switch AX.answer(cached, [kAXRoleAttribute, "AXIdentifier", kAXPositionAttribute]) {
             case .gone:
                 lock.withLock { activePathField[pid] = nil }
                 return true
-            case .stalled:
+            case .stalled, .permissionDenied:
                 return nil
             case .values(let v):
                 if AX.stringValue(v[0]) == "AXTextField", AX.point(v[2]) != nil {
@@ -165,7 +206,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 if AX.stringValue(fv[0]) == "AXTextField", AX.stringValue(fv[1]) == "PathTextField" {
                     return false
                 }
-            case .stalled:
+            case .stalled, .permissionDenied:
                 return nil
             case .gone:
                 break
@@ -189,7 +230,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             visited += 1
             let attrs = depth < maxDepth ? [kAXRoleAttribute, "AXIdentifier", kAXChildrenAttribute] : [kAXRoleAttribute, "AXIdentifier"]
             switch AX.answer(node, attrs) {
-            case .stalled:
+            case .stalled, .permissionDenied:
                 return nil
             case .gone:
                 continue
@@ -219,12 +260,12 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     // MARK: Perception
 
     public func snapshot(_ app: AppRef, options: SnapshotOptions) async throws -> Snapshot {
-        try ensureAccessibility()
+        try ensureAccessibility(for: app)
         installExitHookIfNeeded()
         // Ensure AXObserver is active before reading/capturing baselines so dirty-element incremental refresh works
         // from the very first `look` or `act` on this process.
         AXEventCenter.shared.ensureObserved(pid: app.pid)
-        let id: UInt64 = lock.withLock { snapshotCounter += 1; return snapshotCounter }
+        var id: UInt64 = lock.withLock { snapshotCounter += 1; return snapshotCounter }
         // Proactively announce assistive access on lazy-AX toolkits (Chromium, Electron, JVM) before the first walk
         // so the accessibility tree is materialized without wasting a hollow first pass.
         let proactiveAnnounced = (app.toolkit == "chromium" || app.toolkit == "electron" || app.toolkit == "jvm")
@@ -232,26 +273,52 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         assistive.touch(pid: app.pid)
 
         // Attempt O(1) live-fenced dirty-element refresh before falling back to a full BFS walk.
-        let (prevBaseline, acted) = lock.withLock { (fastBaselines[app.pid], actedSinceBaseline[app.pid] ?? true) }
-        if !proactiveAnnounced, let prev = prevBaseline,
-           let fast = AXSnapshotter.fastRefresh(app: app, id: id, options: options, baseline: prev, actedSinceBaseline: acted) {
-            let events = AXEventCenter.shared.eventCount(pid: app.pid)
-            let now = DispatchTime.now().uptimeNanoseconds
-            lock.withLock {
-                fastBaselines[app.pid] = fast.baseline
-                actedSinceBaseline[app.pid] = false
-                latestSnapshots[app.pid] = fast.result.snapshot
-                lastUnlisted[app.pid] = (fast.unlisted, now, events)
-                registries[id] = fast.result.registry
-                registryOrder.append(id)
-                while registryOrder.count > 24 { registries[registryOrder.removeFirst()] = nil }
+        // Verify the input baseline identity (`prev.snapshot.id`) still matches at publication so a slower
+        // concurrent refresh cannot overwrite a newer published baseline with stale data (R3-09).
+        if !proactiveAnnounced {
+            for attempt in 0..<2 {
+                let (prevBaseline, acted) = lock.withLock { (fastBaselines[app.pid], actedSinceBaseline[app.pid] ?? true) }
+                guard let prev = prevBaseline else { break }
+                if attempt > 0 {
+                    id = lock.withLock { snapshotCounter += 1; return snapshotCounter }
+                }
+                guard let fast = AXSnapshotter.fastRefresh(app: app, id: id, options: options, baseline: prev, actedSinceBaseline: acted) else {
+                    break
+                }
+                let events = AXEventCenter.shared.eventCount(pid: app.pid)
+                let now = DispatchTime.now().uptimeNanoseconds
+                let published: Bool = lock.withLock {
+                    guard let current = fastBaselines[app.pid], current.snapshot.id == prev.snapshot.id else {
+                        return false
+                    }
+                    let prevGen = baselineDirtyGen[app.pid] ?? 0
+                    guard id > current.snapshot.id && fast.dirtyGen >= prevGen else {
+                        return false
+                    }
+                    fastBaselines[app.pid] = fast.baseline
+                    baselineDirtyGen[app.pid] = fast.dirtyGen
+                    actedSinceBaseline[app.pid] = false
+                    latestSnapshots[app.pid] = fast.result.snapshot
+                    lastUnlisted[app.pid] = (fast.unlisted, now, events)
+                    AXEventCenter.shared.acknowledgeDirtyElements(pid: app.pid, generation: fast.dirtyGen)
+                    registries[id] = fast.result.registry
+                    registryOrder.append(id)
+                    while registryOrder.count > 24 { registries[registryOrder.removeFirst()] = nil }
+                    return true
+                }
+                if published { return fast.result.snapshot }
             }
-            return fast.result.snapshot
+            id = lock.withLock { snapshotCounter += 1; return snapshotCounter }
         }
 
         let refs = refTable(app.pid)
         let first = refs.isUnused
+        var preWalkDirtyGen = AXEventCenter.shared.peekDirtyElements(pid: app.pid).generation
         var result = AXSnapshotter.snapshot(app: app, id: id, options: options, refs: refs)
+        if result.permissionDenied {
+            invalidatePermissionCaches(pid: app.pid)
+            throw permissionDeniedError(for: app)
+        }
         // Some apps build their document or DOM accessibility tree only for assistive technology that announces itself
         // (iWork document views show a hollow scroll area; Chromium/Electron/Java show a hollow web area or group):
         // announce once per process, then wait event-driven (bounded) for the tree to populate before re-reading.
@@ -265,7 +332,12 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 await Self.waitForTreePopulation(pid: app.pid, withinMs: min(120, remainingMs))
                 // The hollow read's refs went to nobody: the full tree is numbered as a first read numbers it.
                 if first { refs.reset() }
+                preWalkDirtyGen = AXEventCenter.shared.peekDirtyElements(pid: app.pid).generation
                 result = AXSnapshotter.snapshot(app: app, id: id, options: options, refs: refs)
+                if result.permissionDenied {
+                    invalidatePermissionCaches(pid: app.pid)
+                    throw permissionDeniedError(for: app)
+                }
                 attempts += 1
                 if !escalated, Self.hollowContent(result.snapshot),
                    (app.toolkit == "chromium" || app.toolkit == "electron"),
@@ -290,22 +362,32 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                 WindowServer.mark(&result.snapshot.windows, shown: shown)
             }
             let onScreenIds = Set(shown.filter { $0.placement == .onScreen }.map(\.id))
-            let cap = AXSnapshotter.captureBaseline(app: app, result: result, options: options, onScreenIds: onScreenIds)
+            let cap = AXSnapshotter.captureBaseline(app: app, result: result, options: options, onScreenIds: onScreenIds,
+                                                    dirtyGenerationBeforeWalk: preWalkDirtyGen)
             capturedBaseline = cap.baseline
             capturedUnlisted = cap.unlisted
         }
         let events = AXEventCenter.shared.eventCount(pid: app.pid)
         let now = DispatchTime.now().uptimeNanoseconds
         lock.withLock {
+            let prevId = fastBaselines[app.pid]?.snapshot.id ?? 0
+            let prevGen = baselineDirtyGen[app.pid] ?? 0
             if let capturedBaseline {
-                fastBaselines[app.pid] = capturedBaseline
-                actedSinceBaseline[app.pid] = false
-                lastActionWasDialogCue[app.pid] = false
-            } else if options.maxElements > 0 {
+                if id > prevId && preWalkDirtyGen >= prevGen {
+                    fastBaselines[app.pid] = capturedBaseline
+                    baselineDirtyGen[app.pid] = preWalkDirtyGen
+                    actedSinceBaseline[app.pid] = false
+                    lastActionWasDialogCue[app.pid] = false
+                    AXEventCenter.shared.acknowledgeDirtyElements(pid: app.pid, generation: preWalkDirtyGen)
+                }
+            } else if options.maxElements > 0, id > prevId {
                 fastBaselines[app.pid] = nil
+                baselineDirtyGen[app.pid] = nil
             }
-            if options.maxElements > 0 { latestSnapshots[app.pid] = result.snapshot }
-            if let capturedUnlisted { lastUnlisted[app.pid] = (capturedUnlisted, now, events) }
+            if options.maxElements > 0, id >= (latestSnapshots[app.pid]?.id ?? 0) {
+                latestSnapshots[app.pid] = result.snapshot
+            }
+            if let capturedUnlisted, id >= prevId { lastUnlisted[app.pid] = (capturedUnlisted, now, events) }
             registries[id] = result.registry
             registryOrder.append(id)
             while registryOrder.count > 24 { registries[registryOrder.removeFirst()] = nil }
@@ -403,12 +485,12 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     public func menuIndex(_ app: AppRef) async throws -> [MenuCommand] {
-        try ensureAccessibility()
+        try ensureAccessibility(for: app)
         return menuIndex(pid: app.pid, refresh: ProcessInfo.processInfo.environment["RCU_DEBUG_SELECTION"] == "1").commands
     }
 
     public func menuTopLevelTitles(_ app: AppRef) async throws -> [String] {
-        try ensureAccessibility()
+        try ensureAccessibility(for: app)
         return menuCache.topLevelTitles(pid: app.pid)
     }
 
@@ -505,7 +587,7 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     /// on-screen non-desktop windows, AX window list/focus/main IDs (matching `LiveAXSource.appHeader` focus semantics),
     /// window frames, and dialog/sheet presence without walking any elements.
     public func windowHeaderCheck(_ app: AppRef) async -> WindowHeaderCheck? {
-        guard AXIsProcessTrusted() else { return nil }
+        guard Permissions.isAccessibilityTrusted(bundleId: app.bundleId) else { return nil }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         // Exclude negative-layer desktop windows (e.g. Finder Desktop layer=-2147483603) to match `WindowServer.windows`.
         let liveWS = Background.onScreenWindows(pid: app.pid).filter { $0.layer >= 0 }
@@ -515,7 +597,12 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         let liveOnScreenIds = Set(liveWS.map(\.id))
 
         let appEl = AX.app(app.pid)
-        guard case .values(let hv) = AX.answer(appEl, [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXFocusedUIElementAttribute]) else {
+        let headerAnswer = AX.answer(appEl, [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXFocusedUIElementAttribute])
+        if case .permissionDenied = headerAnswer {
+            invalidatePermissionCaches(pid: app.pid)
+            return nil
+        }
+        guard case .values(let hv) = headerAnswer else {
             return nil
         }
         let axWins = (hv[0] as? [AXUIElement]) ?? []
@@ -587,6 +674,10 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             [kAXRoleAttribute, kAXSubroleAttribute, kAXModalAttribute, kAXPositionAttribute, kAXSizeAttribute],
             workers: min(4, axWins.count)
         )
+        if winAnswers.contains(where: { if case .permissionDenied = $0 { return true }; return false }) {
+            invalidatePermissionCaches(pid: app.pid)
+            return nil
+        }
         var entries: [WindowHeaderCheck.WindowEntry] = []
         entries.reserveCapacity(axWins.count)
         var hasDialogOrSheet = false
@@ -738,9 +829,13 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     public func compareImage(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String]) async throws -> VisualComparison {
+        guard allowReferenceImageReads else {
+            throw DesktopError.refused("reference-image comparisons (`visual_match`) are disabled on this kernel boundary; use RCU_KERNEL=portable")
+        }
         try ensureScreenRecording()
+        let effectiveKeyFiles = keyFiles + (protectedKeyFilesProvider?() ?? [])
         return try await bounded(ms: 4000, "visual image comparison") {
-            try await VisionPerception.compareImage(windowId: windowId, normalizedRect: normalizedRect, referencePath: referencePath, keyFiles: keyFiles)
+            try await VisionPerception.compareImage(windowId: windowId, normalizedRect: normalizedRect, referencePath: referencePath, keyFiles: effectiveKeyFiles)
         }
     }
 
@@ -892,6 +987,13 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         }
     }
 
+    public func regionFreshness(app: AppRef, windowId: UInt32, normalizedRect: ScreenRect, sinceHostTime: UInt64,
+                                epoch: UInt64?, streamInstanceId: UInt64?) async -> RegionFreshness {
+        await WindowStreamPool.shared.regionFreshness(windowId: CGWindowID(windowId), normalizedRect: normalizedRect,
+                                                      sinceHostTime: sinceHostTime, epoch: epoch,
+                                                      streamInstanceId: streamInstanceId)
+    }
+
     public func isRegionUnchanged(app: AppRef, windowId: UInt32, normalizedRect: ScreenRect, sinceHostTime: UInt64, epoch: UInt64?) async -> Bool {
         await WindowStreamPool.shared.isRegionUnchanged(windowId: CGWindowID(windowId), normalizedRect: normalizedRect, sinceHostTime: sinceHostTime, epoch: epoch)
     }
@@ -915,15 +1017,15 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     func live() throws { try OperationContext.checkLive() }
 
     public func perform(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference, window: UInt32?) async throws -> ActionOutcome {
-        try ensureAccessibility()
-        installExitHookIfNeeded()
         if case .keyUp(let combo) = action {
-            // A release is cleanup, allowed after cancellation; it goes wherever the key was pressed.
+            // A release is cleanup, allowed even after cancellation or per-app accessibility loss; goes where pressed.
             let start = DispatchTime.now()
             try await EventPoster.shared.releaseKey(combo, fallback: Apps.isFrontmost(app.pid) ? .hid : .process(app.pid))
             return ActionOutcome(mode: Apps.isFrontmost(app.pid) ? .foreground : .background,
                                  durationMs: Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6)
         }
+        try ensureAccessibility(for: app)
+        installExitHookIfNeeded()
         // The whole action counts as one mutation of its operation: ownership is not handed on while it runs.
         let signal = OperationContext.current?.signal
         try live()
@@ -996,8 +1098,30 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         return el
     }
 
-    func ensureAccessibility() throws {
-        guard AXIsProcessTrusted() else { throw DesktopError.permissionMissing("Accessibility for \(Permissions.responsibleHost())") }
+    private func invalidatePermissionCaches(pid: pid_t) {
+        lock.withLock {
+            fastBaselines[pid] = nil
+            baselineDirtyGen[pid] = nil
+            latestSnapshots[pid] = nil
+            lastUnlisted[pid] = nil
+            activePathField[pid] = nil
+        }
+        menuCache.evict(pid)
+    }
+
+    private func permissionDeniedError(for app: AppRef) -> DesktopError {
+        let target = app.bundleId ?? app.name
+        return .permissionMissing("Accessibility denied for \(app.name) (grant \(Permissions.responsibleHost()) access to \(target))")
+    }
+
+    func ensureAccessibility(for app: AppRef? = nil) throws {
+        guard Permissions.isAccessibilityTrusted(bundleId: app?.bundleId) else {
+            if let app {
+                invalidatePermissionCaches(pid: app.pid)
+                throw permissionDeniedError(for: app)
+            }
+            throw DesktopError.permissionMissing("Accessibility for \(Permissions.responsibleHost())")
+        }
     }
 
     func ensureScreenRecording() throws {

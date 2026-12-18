@@ -463,11 +463,13 @@ extension TaskEngine {
     /// Bounded in-memory ring buffer tracking recent `act` episodes per app for verified-only skill promotion.
     final class EpisodeBuffer: @unchecked Sendable {
         struct Entry: Sendable {
+            var runId: String = UUID().uuidString.lowercased()
             var goal: String
             var appKey: String
             var program: Program
             var fingerprints: [Int: Fingerprint]
             var timestamp: Date
+            var mined: Bool = false
         }
 
         private let lock = NSLock()
@@ -491,6 +493,20 @@ extension TaskEngine {
         func recent(for app: AppRef) -> [Entry] {
             let key = app.bundleId ?? app.name
             return lock.withLock { entries.filter { $0.appKey == key } }
+        }
+
+        /// Returns only episodes for `app` that have not yet been mined and marks them mined so subsequent runs
+        /// cannot re-credit the same recorded episode to manufacture a second verified run.
+        func takeUnmined(for app: AppRef) -> [Entry] {
+            let key = app.bundleId ?? app.name
+            return lock.withLock {
+                var out: [Entry] = []
+                for i in entries.indices where entries[i].appKey == key && !entries[i].mined {
+                    entries[i].mined = true
+                    out.append(entries[i])
+                }
+                return out
+            }
         }
     }
 
@@ -606,6 +622,28 @@ extension TaskEngine {
         var comparables: [Int: String] = [:]
         var app: AppRef
         var touchedApps: [AppRef] = []
+        /// True after any `.app` or `.launch` step (even when targeting the same PID) so post-switch bare refs
+        /// skipped by upfront validation are always verified against caller-visible state (R2-19).
+        var hasSwitchedApp = false
+        /// Step IDs verified on the main program path (excluding `on` handlers and `call` procedures), keyed by `run.pass`.
+        var verifiedMainStepIds: [Int: Set<Int>] = [:]
+        /// Main-program step ID currently executing (used to attribute nested failures to their enclosing macro — R7-04).
+        var currentMainStepId: Int?
+        /// Enclosing main-program step IDs that failed or stopped at a checkpoint, keyed by `run.pass` (R7-04, R8-02).
+        var failedMainStepIds: [Int: Set<Int>] = [:]
+        /// Main-program step IDs that completed cleanly on the main path, keyed by `run.pass` (R8-02).
+        var completedMainStepIds: [Int: Set<Int>] = [:]
+        /// True whenever any nested descendant (`if`, `ensure`, `call`, `on` handler) continued unverified (R10-02).
+        var hasNestedUnverified = false
+        /// Ordered typed branch decisions (`"\(step.id):run"` / `"\(step.id):skip"`) recorded as `if`/`ensure` execute (R3-03).
+        var branchDecisions: [String] = []
+        /// Per-execution-key branch outcome (`"run"` / `"skip"`) so renumbered learned steps derive matching branch signatures (R4-13).
+        var stepBranchOutcomes: [Int: String] = [:]
+        /// Complete resolved parameter environment (`program.params` merged with `request.inputs`) for the active scope (R4-16).
+        var activeParams: [String: String] = [:]
+        /// Predicted per-step branch decisions (`step.id -> "stepId:run"|"stepId:skip"`) verified at replay admission;
+        /// enforced immediately before entering `if`/`ensure` during autonomous replay to prevent branch TOCTOU (R3-03).
+        var expectedBranchDecisions: (decisions: [Int: String], label: String)?
         var snapshot: Snapshot?
         var stale = true
         var planningSnapshot: Snapshot?
@@ -668,8 +706,26 @@ extension TaskEngine {
         var appliedUnverified: String?
         /// Execution pass (the first plan is 0, each replan adds one); fingerprint keys are unique per pass.
         var pass = 0
-        /// Template steps whose action took effect, in order, with their fingerprint keys: what a learned skill replays.
-        var performed: [(step: Step, key: Int, unverified: Bool)] = []
+        /// Template steps whose action took effect, paired with their immutable execution-time resolved step snapshot,
+        /// in order, with their fingerprint keys: what a learned skill replays and replan prompts describe (R15-01, R15-04).
+        var performed: [(step: Step, resolved: Step, key: Int, unverified: Bool)] = []
+        /// Shared immutable per-`execute` resolved handler arrays plus the `(snapshot, index)` of each handler that
+        /// fired, avoiding quadratic prefix copies when many handlers execute in one pass (R17-01, R18-01, R19-06).
+        var executedHandlerSnapshots: [[Handler]] = []
+        var executedHandlers: [(snapshot: Int, index: Int)] = []
+
+        /// Lazily appends `handlers` once per execution pass and records `handlerIndex` against that shared snapshot (R19-06).
+        func recordExecutedHandler(_ handlerIndex: Int, in handlers: [Handler], snapshotIndex: inout Int?) {
+            let snapIdx: Int
+            if let existing = snapshotIndex {
+                snapIdx = existing
+            } else {
+                snapIdx = executedHandlerSnapshots.count
+                executedHandlerSnapshots.append(handlers)
+                snapshotIndex = snapIdx
+            }
+            executedHandlers.append((snapIdx, handlerIndex))
+        }
         /// Procedures that failed in this run: not offered or run again (the UI they were recorded on has changed).
         var failedProcedures: Set<String> = []
         /// Window titles seen in any snapshot of the run (a document the goal opens shows its name in one), and those of
@@ -726,9 +782,17 @@ extension TaskEngine {
             self.progress = progress
         }
 
-        /// Text the run typed, pasted or set itself, in every step that took effect.
+        /// Text the run typed, pasted, set, or filled itself, in every step that took effect.
         var enteredTexts: [String] {
-            timeline.compactMap { [.type, .paste, .set].contains($0.step.action) ? $0.step.text : nil }
+            timeline.flatMap { entry -> [String] in
+                if [.type, .paste, .set].contains(entry.step.action) {
+                    return entry.step.text.map { [$0] } ?? []
+                }
+                if entry.step.action == .fill {
+                    return entry.step.fillEntries?.map(\.value) ?? []
+                }
+                return []
+            }
         }
 
         /// The steps that took effect, as `comparable` writes them; a step whose target cannot be identified matches nothing.

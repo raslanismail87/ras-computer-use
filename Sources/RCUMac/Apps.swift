@@ -139,19 +139,61 @@ enum Apps {
         return ref(app)
     }
 
+    /// Resolves the candidate bundle identifier and name for `query` without launching it (for pre-launch deny-list checks).
+    static func inspectApplication(_ query: String) -> (name: String, bundleId: String?)? {
+        if let app = running(query) {
+            return (app.localizedName ?? query, app.bundleIdentifier)
+        }
+        guard let url = installedURL(query) else { return nil }
+        let bundle = Bundle(url: url)
+        let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? url.deletingPathExtension().lastPathComponent
+        return (name, bundle?.bundleIdentifier)
+    }
+
+    /// Resolved launch target so callers can authorize the exact bundle identity before invoking Launch Services (R3-06).
+    enum LaunchTarget: @unchecked Sendable {
+        case running(NSRunningApplication)
+        case installed(url: URL, name: String, bundleId: String?)
+
+        var identity: AppRef {
+            switch self {
+            case .running(let app): return Apps.ref(app)
+            case .installed(_, let name, let bundleId): return AppRef(name: name, bundleId: bundleId, pid: 0)
+            }
+        }
+    }
+
+    static func resolveForLaunch(_ query: String) throws -> LaunchTarget {
+        if let app = running(query) { return .running(app) }
+        guard let url = installedURL(query) else { throw DesktopError.appNotFound("'\(query)' is not installed") }
+        let bundle = Bundle(url: url)
+        let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? url.deletingPathExtension().lastPathComponent
+        return .installed(url: url, name: name, bundleId: bundle?.bundleIdentifier)
+    }
+
     /// Launches without activating (the user keeps their frontmost app) and waits until the app is ready.
     static func launch(_ query: String, timeout: TimeInterval = 30) async throws -> AppRef {
-        if let app = running(query) {
+        try await launch(try resolveForLaunch(query), timeout: timeout)
+    }
+
+    static func launch(_ target: LaunchTarget, timeout: TimeInterval = 30) async throws -> AppRef {
+        switch target {
+        case .running(let app):
             try await waitReady(app.processIdentifier, timeout: timeout, freshlyLaunched: false)
             return ref(app)
+        case .installed(let url, _, _):
+            try OperationContext.checkLive()
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            config.addsToRecentItems = false
+            let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+            try await waitReady(app.processIdentifier, timeout: timeout, freshlyLaunched: true)
+            return ref(app)
         }
-        guard let url = installedURL(query) else { throw DesktopError.appNotFound("'\(query)' is not installed") }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        config.addsToRecentItems = false
-        let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-        try await waitReady(app.processIdentifier, timeout: timeout, freshlyLaunched: true)
-        return ref(app)
     }
 
     /// Opens `path` in `app` via the sanctioned `NSWorkspace.shared.open(_:withApplicationAt:configuration:)` API
@@ -168,6 +210,7 @@ enum Apps {
         guard let appURL else {
             throw DesktopError.appNotFound("could not locate application bundle for '\(app.name)'")
         }
+        try OperationContext.checkLive()
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
         config.addsToRecentItems = false
@@ -182,12 +225,24 @@ enum Apps {
         let el = AX.app(pid, timeout: 1.0)
         var responsiveSince: Date?
         while Date() < deadline {
-            let finished = NSRunningApplication(processIdentifier: pid)?.isFinishedLaunching ?? false
-            if finished, AX.attribute(el, kAXRoleAttribute) != nil {
-                if !AX.elements(el, kAXWindowsAttribute).isEmpty { return }
-                if !freshlyLaunched { return }
-                if responsiveSince == nil { responsiveSince = Date() }
-                if let since = responsiveSince, Date().timeIntervalSince(since) > 4, AX.element(el, kAXMenuBarAttribute) != nil { return }
+            try OperationContext.checkLive()
+            let running = NSRunningApplication(processIdentifier: pid)
+            let finished = running?.isFinishedLaunching ?? false
+            if finished {
+                if let bundleId = running?.bundleIdentifier, !Permissions.isAccessibilityTrusted(bundleId: bundleId) {
+                    throw DesktopError.permissionMissing("Accessibility permission is required for \(running?.localizedName ?? bundleId) (\(bundleId))")
+                }
+                switch AX.answer(el, [kAXRoleAttribute]) {
+                case .permissionDenied:
+                    throw DesktopError.permissionMissing("Accessibility permission denied for \(running?.localizedName ?? "pid \(pid)")")
+                case .values(let vals) where vals.first.flatMap({ $0 }) != nil:
+                    if !AX.elements(el, kAXWindowsAttribute).isEmpty { return }
+                    if !freshlyLaunched { return }
+                    if responsiveSince == nil { responsiveSince = Date() }
+                    if let since = responsiveSince, Date().timeIntervalSince(since) > 4, AX.element(el, kAXMenuBarAttribute) != nil { return }
+                case .values, .gone, .stalled:
+                    break
+                }
             }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
@@ -198,14 +253,21 @@ enum Apps {
 
     /// Brings the app to the front until it has the keys. Setting `AXFrontmost` comes last: on its own it marks the app
     /// frontmost for Launch Services while the keys stay with the app before it.
-    static func activate(_ pid: pid_t) async throws {
+    static func activate(_ pid: pid_t, consumeAttention: Bool = true) async throws {
         if isFrontmost(pid) { return }
+        try OperationContext.checkLive()
+        if consumeAttention {
+            try AttentionGate.require(.foregroundActivation, reason: "activate pid \(pid)")
+        }
+        try OperationContext.checkLive()
         NSRunningApplication(processIdentifier: pid)?.activate()
         for i in 0..<150 {
             if isFrontmost(pid) { return }
+            try OperationContext.checkLive()
             if i == 30 { Background.setFrontProcess(pid) }
             if i == 80 { AX.set(AX.app(pid), kAXFrontmostAttribute, kCFBooleanTrue) }
             try await Task.sleep(nanoseconds: 10_000_000)
+            try OperationContext.checkLive()
         }
         throw DesktopError.failed("could not bring pid \(pid) to the front: the keys stayed with another app")
     }
@@ -339,8 +401,20 @@ public struct PermissionReport: Codable, Sendable {
 }
 
 public enum Permissions {
-    public static func report() -> PermissionReport {
-        PermissionReport(accessibility: AXIsProcessTrusted(), screenRecording: CGPreflightScreenCaptureAccess(),
+    /// Advisory, uncached Accessibility trust check. On macOS 27.3+, when `bundleId` is provided, checks trust
+    /// specifically for that target application via `kAXTrustedCheckOptionTargetBundleIdentifier` (since bare
+    /// `AXIsProcessTrusted()` returns `true` when even a single app is allowed).
+    public static func isAccessibilityTrusted(bundleId: String? = nil) -> Bool {
+        if #available(macOS 27.3, *), let bundleId, !bundleId.isEmpty {
+            let options = ["AXTrustedCheckOptionTargetBundleIdentifier": bundleId] as CFDictionary
+            return AXIsProcessTrustedWithOptions(options)
+        }
+        return AXIsProcessTrusted()
+    }
+
+    public static func report(forBundleId bundleId: String? = nil) -> PermissionReport {
+        PermissionReport(accessibility: isAccessibilityTrusted(bundleId: bundleId),
+                         screenRecording: CGPreflightScreenCaptureAccess(),
                          host: responsibleHost(), backgroundDelivery: Background.isAvailable)
     }
 

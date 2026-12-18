@@ -319,20 +319,33 @@ public enum GoalArguments {
     }
 
     private static func delivery(_ a: [String: JSONValue]) -> DeliveryPreference {
-        a["foreground"]?.bool == true ? .foreground : .backgroundFirst
+        if let raw = a["attention"]?.string, let parsed = AttentionPolicy.parse(raw) {
+            if parsed == .strictBackground { return .backgroundFirst }
+            if parsed == .foreground && a["foreground"] == nil { return .foreground }
+        }
+        return a["foreground"]?.bool == true ? .foreground : .backgroundFirst
+    }
+
+    public static func attention(_ a: [String: JSONValue]) throws -> AttentionPolicy? {
+        guard let value = a["attention"] else { return nil }
+        guard let raw = value.string, let parsed = AttentionPolicy.parse(raw) else {
+            throw Problem("`attention` must be strict_background, background_first, or foreground (got \(value.debugText))")
+        }
+        return parsed
     }
 
     public static func goal(_ a: [String: JSONValue]) throws -> GoalRequest {
         guard let goal = a["goal"]?.string, !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Problem("`goal` is required") }
         return GoalRequest(app: a["app"]?.string, goal: goal, successCriterion: a["success_criterion"]?.string,
                            timeBudgetMs: a["time_budget_ms"]?.int ?? defaultBudgetMs, maxSteps: a["max_steps"]?.int ?? defaultDoSteps,
-                           allow: try allow(a), delivery: delivery(a), inputs: try inputs(a))
+                           allow: try allow(a), delivery: delivery(a), inputs: try inputs(a),
+                           attention: try attention(a))
     }
 
     /// `read` loads a `program_file`. Inputs fill the program's `{name}` placeholders and win over a `param` line of
     /// the same name, which is that placeholder's default.
     public static func act(_ a: [String: JSONValue], read: (String) throws -> String = ProgramFile.read,
-                           atlasMacros: [AtlasMacro] = []) throws -> Act {
+                           atlasMacros: [AtlasMacro] = [], targetBundleId: String? = nil) throws -> Act {
         let text: String
         let fromFile: Bool
         switch (a["program"]?.string, a["program_file"]?.string) {
@@ -344,10 +357,12 @@ public enum GoalArguments {
         let mode = imageMode(a)
         let roi = try imageROI(a)
         let healMode = try heal(a)
+        let attentionPolicy = try attention(a)
         return try act(program: text, app: a["app"]?.string, timeBudgetMs: a["time_budget_ms"]?.int ?? defaultBudgetMs,
                        maxSteps: a["max_steps"]?.int ?? defaultActSteps, allow: try allow(a), delivery: delivery(a),
                        inputs: try inputs(a), image: mode != .none, imageMode: mode, imageROI: roi, after: try after(a),
-                       refsNeedObservation: true, fromFile: fromFile, heal: healMode, atlasMacros: atlasMacros)
+                       refsNeedObservation: true, fromFile: fromFile, heal: healMode, atlasMacros: atlasMacros,
+                       targetBundleId: targetBundleId, attention: attentionPolicy)
     }
 
     public static func act(program written: String, app: String?, timeBudgetMs: Int = defaultBudgetMs, maxSteps: Int = defaultActSteps,
@@ -355,25 +370,27 @@ public enum GoalArguments {
                            image: Bool = false, imageMode: ImageMode? = nil, imageROI: ToolCatalog.RegionSpec? = nil,
                            after: AfterObservation = .none, refsNeedObservation: Bool = false,
                            fromFile: Bool = false, heal: HealMode = .off,
-                           atlasMacros: [AtlasMacro] = []) throws -> Act {
+                           atlasMacros: [AtlasMacro] = [], targetBundleId: String? = nil,
+                           attention: AttentionPolicy? = nil) throws -> Act {
         // The lines are judged as the caller wrote them, so that a problem names the caller's own line.
         let lines = ProgramLines(written)
         let text = PlanDSL.numbered(written)
         if let problem = lines.problem { throw Problem("the program does not parse: \(problem)") }
-        // The parser checks every `{=…}` against the values it knows, so a number given as an input is declared to it.
-        // The declarations come last: an input wins over the program's own `param` line.
-        let numbers = inputs.filter { $0.value.range(of: #"^-?\d+(\.\d+)?$"#, options: .regularExpression) != nil }.sorted { $0.key < $1.key }
+        // The parser checks every `{=…}` against the values it knows; supply numeric inputs strictly as validation
+        // bindings (never as synthetic `param` declarations) so caller-supplied numbers never pollute `program.params`
+        // or get persisted as fixed defaults in learned skills (R19-01).
+        let validationNumbers = Dictionary(uniqueKeysWithValues: inputs.compactMap { key, value -> (String, String)? in
+            guard value.range(of: #"^-?\d+(\.\d+)?$"#, options: .regularExpression) != nil else { return nil }
+            return (key, value.trimmingCharacters(in: .whitespacesAndNewlines))
+        })
         // Advertised `AppAtlas` macros referenced via `use <name>` (and not shadowed by a caller `def` / `export def`)
         // are appended as plain `def` blocks after `written` so caller line numbers stay unchanged and `exportedMacros`
         // keeps only definitions the caller explicitly marked `export def`.
-        let injectedDefs = atlasMacroDefinitions(for: written, atlasMacros: atlasMacros)
-        let declared = ([text]
-            + numbers.map { "param \($0.key) = \($0.value.trimmingCharacters(in: .whitespacesAndNewlines))" }
-            + injectedDefs
-        ).joined(separator: "\n")
+        let injectedDefs = atlasMacroDefinitions(for: written, atlasMacros: atlasMacros, targetBundleId: targetBundleId ?? app)
+        let declared = ([text] + injectedDefs).joined(separator: "\n")
         let program: Program
         do {
-            program = try PlanDSL.parse(declared, inputs: inputs)
+            program = try PlanDSL.parse(declared, inputs: inputs, validationInputs: validationNumbers)
         } catch let error as PlanDSL.ParseError {
             let named = error.issues.prefix(6).map(brief) + (error.issues.count > 6 ? ["and \(error.issues.count - 6) more"] : [])
             let joined = named.joined(separator: "; ")
@@ -390,7 +407,7 @@ public enum GoalArguments {
         // (a key on a surface that takes no text, a field the goal does not name) do not second-guess it.
         let request = GoalRequest(app: app, goal: program.template ?? "act", timeBudgetMs: timeBudgetMs, maxSteps: maxSteps,
                                   allow: allow, delivery: delivery, inputs: inputs, explicit: true, after: after,
-                                  refsNeedObservation: refsNeedObservation, heal: heal)
+                                  refsNeedObservation: refsNeedObservation, heal: heal, attention: attention)
         let resolvedMode = imageMode ?? (image ? .full : .none)
         return Act(program: program, request: request, imageMode: resolvedMode, imageROI: imageROI)
     }
@@ -466,16 +483,43 @@ public enum GoalArguments {
 
     /// Serializes plain `def` blocks for `atlasMacros` referenced via `use <name>` in `written` (including transitive
     /// macro calls inside injected bodies) and NOT already defined via `def`/`export def` in `written`.
-    static func atlasMacroDefinitions(for written: String, atlasMacros: [AtlasMacro]) -> [String] {
+    static func atlasMacroDefinitions(for written: String, atlasMacros: [AtlasMacro],
+                                      targetBundleId: String? = nil) -> [String] {
         guard !atlasMacros.isEmpty, written.range(of: "use", options: .caseInsensitive) != nil else { return [] }
         let scan = scanMacros(in: PlanDSL.statements(written).map(\.text))
         guard !scan.unbalanced else { return [] }
         let unresolved = scan.usedNames.subtracting(scan.definedNames)
         guard !unresolved.isEmpty else { return [] }
 
+        // Scope macro lookup by `bundleId` when present; refuse ambiguous cross-app name collisions
+        // when two distinct applications supply the same macro name without a matching `targetBundleId`.
+        let wantedBundle = targetBundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var grouped: [String: [AtlasMacro]] = [:]
+        for macro in atlasMacros {
+            grouped[macro.name, default: []].append(macro)
+        }
         var byName: [String: AtlasMacro] = [:]
-        for macro in atlasMacros where byName[macro.name] == nil {
-            byName[macro.name] = macro
+        for (name, candidates) in grouped {
+            let distinctBundles = Set(
+                candidates.compactMap { $0.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { !$0.isEmpty }
+            )
+            if let wantedBundle, !wantedBundle.isEmpty {
+                if let exact = candidates.first(where: { $0.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wantedBundle }) {
+                    byName[name] = exact
+                } else if distinctBundles.isEmpty,
+                          Set(candidates.map(\.bodyLines)).count == 1,
+                          let legacy = candidates.first {
+                    // Accept legacy unscoped macros (no recorded bundleId) only when no bundle-scoped
+                    // candidate exists and all copies agree; any non-empty mismatched bundleId is refused.
+                    byName[name] = legacy
+                }
+                continue
+            }
+            if distinctBundles.count > 1 { continue }
+            if let first = candidates.first {
+                byName[name] = first
+            }
         }
 
         var blocks: [String] = []
@@ -485,6 +529,7 @@ public enum GoalArguments {
             let name = queue.removeFirst()
             guard !scan.definedNames.contains(name), visited.insert(name).inserted,
                   let macro = byName[name],
+                  macro.verifiedCount >= 1,
                   validInputName(macro.name),
                   macro.params.allSatisfy(validInputName),
                   Set(macro.params).count == macro.params.count else { continue }
@@ -493,6 +538,14 @@ public enum GoalArguments {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             guard !body.isEmpty else { continue }
+            if let depHashes = macro.dependencyHashes, !depHashes.isEmpty {
+                let depsMatch = depHashes.allSatisfy { depName, expectedHash in
+                    // Refuse if the caller shadowed a hash-verified dependency with a local `def` (R2-22).
+                    guard !scan.definedNames.contains(depName), let dep = byName[depName] else { return false }
+                    return dep.computedHash(for: dep.bundleId ?? macro.bundleId) == expectedHash
+                }
+                guard depsMatch else { continue }
+            }
             let header = "def \(macro.name)(\(macro.params.joined(separator: ", ")))"
             blocks.append(([header] + body + ["end"]).joined(separator: "\n"))
             let nested = scanMacros(in: body)

@@ -30,7 +30,7 @@ extension TaskEngine {
 
     /// Acts that reach the app through accessibility, or may: they must not overtake keyboard and pointer events the
     /// app has not handled yet.
-    static let overtakesInput: Set<StepAction> = [.press, .menu, .set, .focus, .type, .select, .paste, .scrollTo]
+    static let overtakesInput: Set<StepAction> = [.press, .menu, .set, .focus, .type, .select, .paste, .scrollTo, .fill, .adjust]
     /// Acts that reach the app as events in its queue.
     static let queuedInput: Set<StepAction> = [.key, .keydown, .keyup, .click, .dclick, .rclick, .drag, .draw, .scroll]
 

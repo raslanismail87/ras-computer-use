@@ -25,9 +25,88 @@ struct NativeCapture: @unchecked Sendable {
 enum Capture {
     static func rectCGImage(_ r: ScreenRect) async throws -> NativeCapture {
         let cgRect = CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
-        let cg = try await SCScreenshotManager.captureImage(in: cgRect)
-        let scale = r.width > 0 ? Double(cg.width) / r.width : Double(NSScreenScale.scale(for: cgRect))
-        return NativeCapture(cgImage: cg, origin: ScreenPoint(x: r.x, y: r.y), scale: scale, windowId: nil, windowFrame: cgRect)
+        // Capture atomically against `StageExclusionRegistry.generation` so a capture spanning an exclusion
+        // update (e.g. a newly revealed Stage overlay) is discarded and retried once (R3-11).
+        for _ in 0..<2 {
+            let (excludedIDs, genBefore) = StageExclusionRegistry.shared.snapshot()
+            let capture: NativeCapture
+            if !excludedIDs.isEmpty {
+                capture = try await rectCGImageExcludingStage(cgRect, excludedIDs: excludedIDs)
+            } else {
+                let cg = try await SCScreenshotManager.captureImage(in: cgRect)
+                let scale = r.width > 0 ? Double(cg.width) / r.width : Double(NSScreenScale.scale(for: cgRect))
+                capture = NativeCapture(cgImage: cg, origin: ScreenPoint(x: r.x, y: r.y), scale: scale, windowId: nil, windowFrame: cgRect)
+            }
+            if StageExclusionRegistry.shared.generation == genBefore {
+                return capture
+            }
+        }
+        throw DesktopError.failed("Stage overlay exclusions changed during screen capture")
+    }
+
+    /// Captures a screen rectangle while excluding `Stage` overlay windows via display-local `SCContentFilter`s
+    /// (splitting cross-monitor captures into per-display tiles and compositing them at the maximum intersecting scale).
+    private static func rectCGImageExcludingStage(_ cgRect: CGRect, excludedIDs: Set<CGWindowID>) async throws -> NativeCapture {
+        var content = try await ShareableContentCache.shared.current(forceRefresh: false)
+        var excluded = content.windows.filter { excludedIDs.contains($0.windowID) }
+        if excluded.count < excludedIDs.count {
+            content = try await ShareableContentCache.shared.current(forceRefresh: true)
+            excluded = content.windows.filter { excludedIDs.contains($0.windowID) }
+        }
+        guard excluded.count == excludedIDs.count else {
+            throw DesktopError.failed("could not resolve all excluded Stage overlay windows before capture")
+        }
+        let hits: [(display: SCDisplay, part: CGRect)] = content.displays.compactMap { d in
+            let part = cgRect.intersection(d.frame)
+            guard !part.isNull, part.width >= 1, part.height >= 1 else { return nil }
+            return (d, part)
+        }
+        if hits.count == 1, let (display, part) = hits.first {
+            let scale = Double(NSScreenScale.scale(for: part))
+            let config = SCStreamConfiguration()
+            config.sourceRect = CGRect(x: part.minX - display.frame.minX, y: part.minY - display.frame.minY,
+                                       width: part.width, height: part.height)
+            config.width = max(1, Int((part.width * scale).rounded()))
+            config.height = max(1, Int((part.height * scale).rounded()))
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = CGColorSpace.sRGB
+            config.showsCursor = false
+            let filter = SCContentFilter(display: display, excludingWindows: excluded)
+            let cg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let actualScale = part.width > 0 ? Double(cg.width) / part.width : scale
+            return NativeCapture(cgImage: cg, origin: ScreenPoint(x: part.minX, y: part.minY),
+                                 scale: actualScale, windowId: nil, windowFrame: part)
+        }
+        if hits.count > 1 {
+            let scale = hits.map { Double(NSScreenScale.scale(for: $0.part)) }.max() ?? 1.0
+            let outW = max(1, Int((cgRect.width * scale).rounded()))
+            let outH = max(1, Int((cgRect.height * scale).rounded()))
+            guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else {
+                throw DesktopError.failed("could not allocate composite capture buffer")
+            }
+            for (display, part) in hits {
+                let dScale = Double(NSScreenScale.scale(for: part))
+                let config = SCStreamConfiguration()
+                config.sourceRect = CGRect(x: part.minX - display.frame.minX, y: part.minY - display.frame.minY,
+                                           width: part.width, height: part.height)
+                config.width = max(1, Int((part.width * dScale).rounded()))
+                config.height = max(1, Int((part.height * dScale).rounded()))
+                config.pixelFormat = kCVPixelFormatType_32BGRA
+                config.colorSpaceName = CGColorSpace.sRGB
+                config.showsCursor = false
+                let filter = SCContentFilter(display: display, excludingWindows: excluded)
+                let tile = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                let dx = (part.minX - cgRect.minX) * scale
+                let dy = (cgRect.maxY - part.maxY) * scale
+                ctx.draw(tile, in: CGRect(x: dx, y: dy, width: part.width * scale, height: part.height * scale))
+            }
+            guard let cg = ctx.makeImage() else { throw DesktopError.failed("could not compose display capture") }
+            return NativeCapture(cgImage: cg, origin: ScreenPoint(x: cgRect.minX, y: cgRect.minY),
+                                 scale: scale, windowId: nil, windowFrame: cgRect)
+        }
+        throw DesktopError.failed("capture rect does not intersect any display while excluding Stage overlays")
     }
 
     static func rect(_ r: ScreenRect, maxSide: Int? = nil) async throws -> CapturedImage {
@@ -613,7 +692,7 @@ final class ShareableContentCache: @unchecked Sendable {
         let wanted = windowId == nil ? Self.inputWindows(pid: pid) : []
         for attempt in 0..<2 {
             let content = try await current(forceRefresh: attempt == 1)
-            if let id = windowId, let w = content.windows.first(where: { $0.windowID == id }) {
+            if let id = windowId, let w = content.windows.first(where: { $0.windowID == id && $0.owningApplication?.processID == pid }) {
                 if attempt == 0, Self.outdated(w) { continue }
                 return w
             }
@@ -728,7 +807,7 @@ final class ShareableContentCache: @unchecked Sendable {
         return nil
     }
 
-    private func current(forceRefresh: Bool) async throws -> SCShareableContent {
+    func current(forceRefresh: Bool) async throws -> SCShareableContent {
         let shouldHook = lock.withLock { () -> Bool in
             if watchingEvents { return false }
             watchingEvents = true

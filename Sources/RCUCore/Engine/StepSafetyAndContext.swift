@@ -4,7 +4,8 @@ extension TaskEngine {
     /// What an action operates, independent of transport: the resolved element, or the control under a mark, OCR hit or
     /// point; for Return, the dialog it would confirm. Wires `VisualMark` OCR + enclosing panel context into `ActionIntent`.
     static func intent(of step: Step, resolved: ResolvedTarget?, destination: ResolvedTarget?, in snap: Snapshot, app: AppRef,
-                       held: [KeyCombo] = [], planning: Snapshot? = nil) -> SafetyGate.ActionIntent {
+                       held: [KeyCombo] = [], planning: Snapshot? = nil,
+                       strokes bank: StrokeBank = .shared) -> SafetyGate.ActionIntent {
         var names = resolved?.element?.names ?? []
         var descriptions: [String] = []
         var element = resolved?.element
@@ -19,7 +20,7 @@ extension TaskEngine {
         }
         // A stroke that starts on a control presses it: what lies under each stroke's first point is what the drawing
         // may act on (a canvas has nothing there).
-        if step.action == .draw, let strokes = try? drawing(step, resolved: resolved, in: snap, planning: planning).strokes {
+        if step.action == .draw, let strokes = try? Self.drawing(step, resolved: resolved, in: snap, planning: planning, strokes: bank).strokes {
             for start in strokes.prefix(64).compactMap(\.points.first) {
                 if let under = control(at: start, in: snap), under.ref != resolved?.element?.ref { names += under.names }
             }

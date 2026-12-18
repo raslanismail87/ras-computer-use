@@ -107,9 +107,24 @@ public struct SafetyGate: Sendable {
     }
 
     /// Whether a launch or activation query names a denied app (by bundle id or app name).
+    /// Strips default-ignorable characters and folds case, diacritics, and width to match `AppMatch.fold` (R3-06).
     public func isDenied(name query: String) -> Bool {
-        let q = query.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ".app", with: "")
-        return Self.deniedApps.contains(q) || extraDenied.contains(q) || Self.deniedNames.contains(q.lowercased())
+        let visible = query.unicodeScalars.lazy
+            .filter { !$0.properties.isDefaultIgnorableCodePoint }
+            .map { $0.properties.isWhitespace ? " " : $0 }
+        var q = String(String.UnicodeScalarView(visible)).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip only an actual trailing `.app` suffix (never corrupting `com.apple.*` bundle identifiers).
+        if q.lowercased().hasSuffix(".app") {
+            q = String(q.dropLast(4))
+        }
+        let lower = q.lowercased()
+        if Self.deniedApps.contains(where: { $0.lowercased() == lower }) { return true }
+        if extraDenied.contains(where: { $0.lowercased() == lower }) { return true }
+        let folded = q.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        if Self.deniedNames.contains(lower) { return true }
+        return Self.deniedNames.contains(where: {
+            $0.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil) == folded
+        })
     }
 
     /// Lowercased and composed: a name typed with combining marks ("o" + "¨") is the same word as its composed form.
@@ -255,6 +270,13 @@ public struct SafetyGate: Sendable {
             return operatesControl()
         case .type, .paste, .set:
             return Self.openPanelChoice(step.text, buttons: intent.dialogButtons, goal: intent.goal)
+        case .fill:
+            for entry in step.fillEntries ?? [] {
+                if let d = Self.openPanelChoice(entry.value, buttons: intent.dialogButtons, goal: intent.goal) { return d }
+            }
+            return nil
+        case .adjust:
+            return operatesControl()
         case .app, .launch:
             if let name = step.text, isDenied(name: name) {
                 return Decision(risk: .system, reason: "'\(name)' is a denied app (passwords, keychain or terminal)", refused: true)
@@ -263,12 +285,12 @@ public struct SafetyGate: Sendable {
         case .openFile:
             if let path = step.text, let d = sensitivePathDecision(path) { return d }
             return Self.openFileChoice(step.text, goal: intent.goal)
-        case .read:
+        case .read, .scan:
             if role == "AXSecureTextField" {
                 return Decision(risk: .system, reason: "refused to read text from a secure password field", refused: true)
             }
             return nil
-        case .scrollTo, .conditional:
+        case .scrollTo, .conditional, .ensure:
             return nil
         default:
             return nil
@@ -286,7 +308,7 @@ public struct SafetyGate: Sendable {
         return undoRedo.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil
     }
 
-    static func menuDecision(_ path: [String]) -> Decision? {
+    public static func menuDecision(_ path: [String]) -> Decision? {
         guard let leaf = path.last, !undoesOrRedoes(leaf) else { return nil }
         if opensSettings(leaf) { return Decision(risk: .settings, reason: "opens the app's preferences ('\(path.joined(separator: " › "))')") }
         if !onlyReplaces(leaf), let (risk, w) = match(leaf) {

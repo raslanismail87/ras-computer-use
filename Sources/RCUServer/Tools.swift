@@ -154,6 +154,9 @@ public enum ToolCatalog {
     static let foregroundProperty: JSONValue = [
         "type": "boolean",
     ]
+    static let attentionProperty: JSONValue = [
+        "type": "string", "enum": ["strict_background", "background_first", "foreground"],
+    ]
 
     public static let all: [ToolDefinition] = [
         ToolDefinition(
@@ -168,6 +171,7 @@ public enum ToolCatalog {
                     "inputs": inputsProperty,
                     "allow": allowProperty,
                     "foreground": foregroundProperty,
+                    "attention": attentionProperty,
                     "time_budget_ms": budgetProperty,
                     "max_steps": ["type": "integer", "minimum": 1, "maximum": .number(Double(GoalArguments.maxSteps))],
                 ],
@@ -188,6 +192,7 @@ public enum ToolCatalog {
                     "focused_only": ["type": "boolean"],
                     "all_windows": ["type": "boolean"],
                     "find": ["type": "string"],
+                    "need": ["type": "string"],
                     "budget": ["type": "integer", "minimum": 200, "maximum": 20000],
                     "region": ["type": "string", "description": "[canvas:]x,y,w,h"],
                     "overlay": ["type": "string", "enum": ["none", "grid", "marks", "grid+marks", "canvas", "canvas+grid"]],
@@ -250,6 +255,7 @@ public enum ToolCatalog {
                     "inputs": inputsProperty,
                     "allow": allowProperty,
                     "foreground": foregroundProperty,
+                    "attention": attentionProperty,
                     "time_budget_ms": budgetProperty,
                     "max_steps": ["type": "integer", "minimum": 1, "maximum": .number(Double(GoalArguments.maxSteps))],
                     "image": [
@@ -299,8 +305,8 @@ public enum ToolCatalog {
     /// Dense PlanDSL 4.0 inline BNF kept compact for always-loaded MCP tool budgets.
     /// docs/plan-language.md is the full specification; the two must match.
     static let actDescription = """
-    Run multi-step UI programs in ONE call (background-first; cursor untouched). Returns status+diff (`+`/`~`/`-`); chain without re-looking.
-    Grammar (step numbers optional; spaces around `:` and `;`; `#` comments):
+    Run UI programs in one call (background-first). Returns status+diff (`+`/`~`/`-`).
+    Grammar (step numbers optional; spaces around `:`/`;`; `#` comments):
     SUB:=ACT [`->` COND [`within` DUR]]; STEP:=[n](SUB | `if` COND `:` SUB(`;` SUB){0,5})
     DECL:=`template:` t | `param` k `=` v | `on` COND `:` SUB(`;` SUB)* | `done:` COND
     LOOP:=`repeat` N|a..b [`step` s] [`as` {i}] (`:` S;S|end) | `foreach` {k,..} `in` {rows}|[...] (`:` S;S|end) | [`export`] `def` f(a,..) ... `end` · `use` f(v,..)
@@ -308,7 +314,7 @@ public enum ToolCatalog {
     press|click|dclick|rclick|hover|focus T (`hover T [ms]`; `with cmd+shift+option+ctrl+fn`)
     type|paste|set|select [T] "text" (\\t=Tab, \\n=Return; paste restores pasteboard; set=popups/sliders)
     key|keydown|keyup <combo> · menu "A › B" [| "C › D"] · drag T T · scroll [T] dy [dx] (dy<0 down, dy>0 up) · scroll_to T [in C] [within DUR]
-    wait <ms> · launch "App" · app "App" · activate · read T -> {var} · read color T -> {v} · call "skill" · escalate "reason"
+    wait <ms> · launch "App" · app "App" · activate · read T -> {var} · read color T -> {v} · ensure C : S · fill T="v",.. · scan T -> {v} · adjust T to N · call "skill" · escalate "reason"
     draw T "<svg|pts|shapes>"|$refN:ink|$refN:layer_k:fill [box=x,y,w,h] [fit=stretch] [fill=w] [pressure=taper|0..1] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
     Targets: e12 · w1 · m1 · canvas · r1@seed · @btn|@field|@chk|@sheet|@Role"label"#id · @"label" · text"OCR" · mark"desc" · T@(0.5,0.5) · (x,y); scopes: `inside`, near|right_of|left_of|below|above, `#1`/`#-1`, `[B2]`, `in "Win"`.
     Conds (`and`/`or`/`!`): exists|gone|focused T · window|gone window "re" · value|contains T "s" · ocr_contains [T] "s" · style [T] "s" bold,!italic,24pt · color|region_color T "#RRGGBB" [tol=dE] · visual_match [T] "p" [min=s] · file "p" [contains "s"] · front "App" · changed [T] · check "q?" · `{=expr}`.
@@ -361,6 +367,9 @@ public enum ToolCatalog {
             if let problem = invalid(value, property, name: "`\(key)`") { return problem }
         }
         if tool == "look" {
+            if let need = arguments["need"]?.string, ObservationRenderer.parseNeed(need) == nil {
+                return "`need` must be a comma-separated list of controls, text, windows, menu, all (got \"\(need.prefix(40))\")"
+            }
             if let region = arguments["region"]?.string, parseRegionSpec(region) == nil {
                 return "`region` must be normalized \"[canvas:]x,y,w,h\" in 0..1 with positive width and height (got \"\(region.prefix(40))\")"
             }

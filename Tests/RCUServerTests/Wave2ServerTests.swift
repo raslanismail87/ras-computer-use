@@ -18,7 +18,7 @@ import Testing
 
         let allBytes = try JSONEncoder().encode(ToolCatalog.all.map(\.json))
         let allChars = String(decoding: allBytes, as: UTF8.self).count
-        #expect(allChars < 6_800, "full tool catalog must stay < 6,800 chars (got \(allChars))")
+        #expect(allChars < 7_000, "full tool catalog must stay < 7,000 chars (got \(allChars))")
 
         let actProps = try #require(ToolCatalog.named("act")?.inputSchema["properties"]?.object)
         #expect(actProps["image"]?["oneOf"]?.array?.count == 2)

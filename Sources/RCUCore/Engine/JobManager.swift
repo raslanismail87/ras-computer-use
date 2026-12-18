@@ -17,11 +17,32 @@ public struct JobOutcome: Sendable {
 /// Long-running work as background jobs, so tool calls always return within the host's timeout.
 public actor JobManager {
     public enum State: String, Codable, Sendable {
-        case running, succeeded, failed, cancelled
+        case running, paused, succeeded, failed, cancelled
         /// A caller-written program ran to its end and its own checks held; it named no outcome to verify.
         case completed
         case needsConfirmation = "needs_confirmation"
+        case needsAttention = "needs_attention"
         case needsHelp = "needs_help"
+
+        /// True only when the job reached a final outcome and may be evicted without losing an active/pending state.
+        public var isTerminal: Bool {
+            switch self {
+            case .succeeded, .completed, .failed, .cancelled:
+                return true
+            case .running, .paused, .needsConfirmation, .needsAttention, .needsHelp:
+                return false
+            }
+        }
+
+        /// True while the job has not ended and may still run or be resumed/cancelled.
+        public var isActive: Bool {
+            switch self {
+            case .running, .paused, .needsAttention:
+                return true
+            case .succeeded, .completed, .failed, .cancelled, .needsConfirmation, .needsHelp:
+                return false
+            }
+        }
     }
 
     public struct Status: Sendable {
@@ -159,21 +180,35 @@ public actor JobManager {
         waiters[id]?.removeValue(forKey: key)?.resume()
     }
 
-    /// Cancels a running job; a job that already ended keeps its terminal state.
+    /// Transitions an unfinished job between active states (e.g. `.paused` or `.needsAttention` under user takeover).
+    public func setState(_ id: String, _ state: State, progress: String? = nil) {
+        guard let job = jobs[id], job.ended == nil else { return }
+        jobs[id]?.state = state
+        if let progress { job.context.report(progress) }
+        if state != .running {
+            for waiter in (waiters.removeValue(forKey: id) ?? [:]).values { waiter.resume() }
+        }
+    }
+
+    /// Cancels a running, paused, or attention-waiting job; a job that already ended keeps its terminal state.
     public func cancel(_ id: String) -> Status? {
-        if jobs[id]?.state == .running {
+        if let job = jobs[id], job.ended == nil, job.state.isActive {
             jobs[id]?.cancelRequested = true
             jobs[id]?.task.cancel()
+            if job.state != .running {
+                jobs[id]?.state = .cancelled
+                for waiter in (waiters.removeValue(forKey: id) ?? [:]).values { waiter.resume() }
+            }
         }
         return status(id)
     }
 
-    /// Cancels every running job (the server is shutting down); returns how many there were.
+    /// Cancels every active job (the server is shutting down); returns how many there were.
     @discardableResult
     public func cancelAll() -> Int {
-        let running = jobs.filter { $0.value.state == .running }.map(\.key)
-        for id in running { _ = cancel(id) }
-        return running.count
+        let active = jobs.filter { $0.value.ended == nil && $0.value.state.isActive }.map(\.key)
+        for id in active { _ = cancel(id) }
+        return active.count
     }
 
     /// Records that a caller received the finished job's result. Its entry stays for late readers until newer
@@ -185,9 +220,11 @@ public actor JobManager {
     }
 
     private func evict() {
-        let finished = jobs.filter { $0.value.state != .running }.sorted { ($0.value.ended ?? $0.value.started) < ($1.value.ended ?? $1.value.started) }
-        let read = finished.filter(\.value.delivered).map(\.key)
-        let unread = finished.filter { !$0.value.delivered }.map(\.key)
+        let evictable = jobs.filter {
+            $0.value.state.isTerminal || $0.value.ended != nil
+        }.sorted { ($0.value.ended ?? $0.value.started) < ($1.value.ended ?? $1.value.started) }
+        let read = evictable.filter(\.value.delivered).map(\.key)
+        let unread = evictable.filter { !$0.value.delivered }.map(\.key)
         for id in read.dropLast(keepDelivered) + unread.dropLast(keepUnread) { jobs[id] = nil }
     }
 

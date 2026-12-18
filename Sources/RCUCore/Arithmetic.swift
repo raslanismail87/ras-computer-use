@@ -21,15 +21,17 @@ public enum Arithmetic {
     }
 
     /// Replaces every `{=expression}` in `s` by its value, innermost first (`{={=12+30}*2}` is 84); an expression that does
-    /// not evaluate is left as written.
-    public static func substitute(_ s: String) -> String {
+    /// not evaluate (or exceeds `maxExpressionBytes` when specified) is left as written.
+    public static func substitute(_ s: String, maxExpressionBytes: Int? = nil) -> String {
         var current = s
         while current.contains("{=") {
             let ns = current as NSString
             var next = current
             var changed = false
             for m in innermost.matches(in: current, range: NSRange(location: 0, length: ns.length)).reversed() {
-                guard let v = evaluate(ns.substring(with: m.range(at: 1))) else { continue }
+                let body = ns.substring(with: m.range(at: 1))
+                if let limit = maxExpressionBytes, body.utf8.count > limit { continue }
+                guard let v = evaluate(body) else { continue }
                 next = (next as NSString).replacingCharacters(in: m.range, with: format(v))
                 changed = true
             }

@@ -289,3 +289,12 @@ Write numbers without thousands separators. A separator is read only where it ca
 `1,234.5`, `1.234,5`, the decimal comma of `1,5`); `1,234` could be 1234 or 1.234 and is rejected.
 
 A plan with any other kind of expression is rejected.
+
+## Compound verbs
+
+Four declarative compound verbs compile into the typed execution IR alongside primitive actions:
+
+- **`ensure <condition> [within <ms>] : <step> [; <step> ...]`** — evaluates a deterministic condition with a 3-valued verdict: skips with zero mutations when `.true`, fails without mutating when `.unknown` (unreadable, unanswered, or truncated snapshot), and executes the flat branch then verifies when `.false`.
+- **`fill <target> = "value", <target2> = "value2"`** — assigns up to 32 fields in order, using `press` (only when state differs) for toggles (`AXCheckBox`, `AXSwitch`, `AXRadioButton`) and `set` (with `select` fallback for popups) for value controls, then verifies readback. Supports `{var}` tainted sinks with file-panel traversal checks.
+- **`scan <target> [limit N] -> {var}`** — read-only enumeration of up to `N` rows/items (default 50, max 500) written as compact JSON `{"complete":bool,"reason":str?,"total":int,"items":[...]}` into a **tainted** variable `{var}`. `complete` is `false` whenever the snapshot is unanswered/truncated, the container reports hidden virtualized rows, or `limit` was reached.
+- **`adjust <target> to <number> [tolerance <eps>] [max <N>]`** — bounded local feedback loop (defaults: `tolerance 1`, `max 12`, cap `40`) that tries direct `set` first, then proportional/bisection updates with range and stall guards.

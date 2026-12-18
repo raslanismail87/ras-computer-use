@@ -102,13 +102,14 @@ extension TaskEngine {
             width: max(2, nr.width * wf.width),
             height: max(2, nr.height * wf.height)
         )
-        let unchanged = await desktop.isRegionUnchanged(
+        let freshness = await desktop.regionFreshness(
             app: app, windowId: winId, normalizedRect: nr,
-            sinceHostTime: mark.observedHostTime, epoch: mark.observedEpoch
+            sinceHostTime: mark.observedHostTime, epoch: mark.observedEpoch,
+            streamInstanceId: mark.streamInstanceId
         )
-        if !unchanged {
-            guard !mark.patchHash.isEmpty else {
-                throw ResolveError.notFound("\(ref) could not be verified visually (missing patch hash); re-observe first")
+        if freshness != .observedUnchanged {
+            guard mark.signature != nil || !mark.patchHash.isEmpty else {
+                throw ResolveError.notFound("\(ref) could not be verified visually (missing signature); re-observe first")
             }
             let padX = min(0.25, 4.0 / wf.width)
             let padY = min(0.25, 4.0 / wf.height)
@@ -125,10 +126,20 @@ extension TaskEngine {
             }
             let intersects = screenRect.intersection(crop.frame) != nil
             let sampleRect = intersects ? screenRect : crop.frame
-            let livePatch = VisualMark.patch16x16(from: crop, rect: sampleRect, borderPt: intersects ? 4 : 0)
-            let similarity = VisualMark.ncc(mark.patchHash, livePatch)
-            guard similarity >= 0.85 else {
-                throw ResolveError.notFound("\(ref) changed on screen (visual similarity \(String(format: "%.2f", similarity)) < 0.85); re-observe before acting")
+            let border = intersects ? 4.0 : 0.0
+            if let expectedSig = mark.signature {
+                let liveSig = VisualSignature.sample(from: crop, rect: sampleRect, borderPt: border)
+                let match = VisualSignature.compare(expectedSig, liveSig)
+                guard match.matched else {
+                    let detail = match.reason ?? String(format: "visual similarity %.2f < 0.85", match.lumaNCC)
+                    throw ResolveError.notFound("\(ref) changed on screen (\(detail)); re-observe before acting")
+                }
+            } else {
+                let livePatch = VisualMark.patch16x16(from: crop, rect: sampleRect, borderPt: border)
+                let similarity = VisualMark.ncc(mark.patchHash, livePatch)
+                guard similarity >= 0.85 else {
+                    throw ResolveError.notFound("\(ref) changed on screen (visual similarity \(String(format: "%.2f", similarity)) < 0.85); re-observe before acting")
+                }
             }
         }
         return ResolvedTarget(handle: nil, element: nil, frame: screenRect, point: screenRect.center,

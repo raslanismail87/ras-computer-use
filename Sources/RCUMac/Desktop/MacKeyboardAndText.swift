@@ -91,6 +91,10 @@ extension MacDesktop {
         let saved = Pasteboard.save()
         let loan = PasteLoan<Pasteboard.Loan>(lend: { try Pasteboard.lend($0, over: saved) }, settle: { Pasteboard.settle($0) },
                                               mark: { Self.pasteFocus(pid: pid) })
+        if StageHub.shared.hasSink, let gen = OperationContext.current?.generation,
+           let focused = AX.element(AX.app(pid), kAXFocusedUIElementAttribute), let f = AX.frame(focused) {
+            StageHub.shared.emit(.textEdit(opGen: gen, frame: f, windowId: window))
+        }
         let outcome: ActionOutcome
         do {
             outcome = try await keyboardBatch(app: app, preference: preference, window: window, start: start, text: true,
@@ -145,24 +149,62 @@ extension MacDesktop {
     /// Writes `value` as the element's value; `prepare` runs right before the write. Nil when the value cannot be set,
     /// else whether it reads back as written. For numeric `AXIncrementor` / `AXSlider` controls, retries with a
     /// `CFNumber` when the initial `CFString` write fails or is coerced.
+    enum ValueWriteResult: Equatable {
+        case unsupported
+        case matched
+        /// The AX setter was accepted (or readback moved/was unreadable), so retrying with another transport
+        /// could produce a duplicate mutation on delayed or quantized controls (R4-17).
+        case acceptedUnconfirmed
+        case rejected
+    }
+
     static func writeValue(_ value: String, into el: AXUIElement, access: ElementAccess = ElementAccess(),
                            prepare: () async throws -> Void) async throws -> Bool? {
+        switch try await writeValueDetailed(value, into: el, access: access, prepare: prepare) {
+        case .unsupported: return nil
+        case .matched: return true
+        case .acceptedUnconfirmed, .rejected: return false
+        }
+    }
+
+    static func writeValueDetailed(_ value: String, into el: AXUIElement, access: ElementAccess = ElementAccess(),
+                                   prepare: () async throws -> Void) async throws -> ValueWriteResult {
         try refuseSecure(el, "write into", access: access)
-        guard access.isSettable(el, kAXValueAttribute) else { return nil }
+        guard access.isSettable(el, kAXValueAttribute) else { return .unsupported }
         try await prepare()
-        _ = access.set(el, kAXValueAttribute, value as CFString)
-        let readBack = access.string(el, kAXValueAttribute) ?? ""
-        if readBack == value { return true }
+        let initial = access.string(el, kAXValueAttribute)
+        let strErr = access.set(el, kAXValueAttribute, value as CFString)
+        guard let readBack = access.string(el, kAXValueAttribute) else {
+            // Readback unavailable after an accepted/uncertain write — preserve uncertainty without a second write (R4-17).
+            return Self.surelyNotPerformed(strErr) ? .rejected : .acceptedUnconfirmed
+        }
+        if readBack == value { return .matched }
+        // If the first write already moved or quantized the control value, return without issuing a second
+        // numeric write so callers such as `adjust` see a single mutation per iteration (R3-22).
+        if let initial, readBack != initial { return .acceptedUnconfirmed }
+        if initial == nil, !readBack.isEmpty { return .acceptedUnconfirmed }
         if let role = access.role(el), ["AXIncrementor", "AXSlider"].contains(role),
            let parsed = Self.parseNumericValue(value) {
-            if access.set(el, kAXValueAttribute, NSNumber(value: parsed)) == .success {
-                let after = access.string(el, kAXValueAttribute) ?? ""
-                if after == value || Self.numericMatches(after, expected: parsed) {
-                    return true
-                }
+            // For `AXSlider`, do NOT send a second `CFNumber` write when the app accepted the `CFString` write
+            // (it may apply asynchronously — R4-17). Keep the `CFNumber` fallback for `AXIncrementor` (Qt spinboxes
+            // report `.success` while silently ignoring string writes) and for explicitly rejected slider writes.
+            if role == "AXSlider", !Self.surelyNotPerformed(strErr) {
+                return .acceptedUnconfirmed
             }
+            let numErr = access.set(el, kAXValueAttribute, NSNumber(value: parsed))
+            if let after = access.string(el, kAXValueAttribute) {
+                if numErr == .success && (after == value || Self.numericMatches(after, expected: parsed)) {
+                    return .matched
+                }
+                if after != readBack || !Self.surelyNotPerformed(numErr) {
+                    return .acceptedUnconfirmed
+                }
+            } else if !Self.surelyNotPerformed(numErr) {
+                return .acceptedUnconfirmed
+            }
+            return .rejected
         }
-        return false
+        return Self.surelyNotPerformed(strErr) ? .rejected : .acceptedUnconfirmed
     }
 
     /// Parses a plain decimal number (`-12`, `3.5`, `3,5`) while rejecting versions/IPs/paths (`1.2.3`).
@@ -484,6 +526,9 @@ extension MacDesktop {
         let shown = observedRec?.onScreen == true
         let route = Self.keyRoute(preference: preference, available: Background.isAvailable, frontmost: frontmost, windowShown: shown)
         if route == .frontmostHID {
+            if AttentionGate.active?.policy == .strictBackground {
+                throw DesktopError.refused("attention policy strict_background forbids foreground HID keyboard delivery")
+            }
             let waited = try await yieldToUser()
             try live()
             await ensureKeyWindow(app.pid)
@@ -502,6 +547,9 @@ extension MacDesktop {
             guard let seen else { return ActionOutcome(mode: .background, durationMs: elapsed()) }
             return ActionOutcome(mode: .background, durationMs: elapsed(), note: seen ? nil : "no effect of the background keystrokes seen yet",
                                  receipt: seen ? .applied : .uncertain)
+        }
+        if AttentionGate.active?.policy == .strictBackground {
+            throw DesktopError.refused("attention policy strict_background forbids foreground activation and HID keyboard delivery")
         }
         let waited = try await yieldToUser()
         try live()
@@ -576,8 +624,11 @@ extension MacDesktop {
         try await Spaces.follow(pid: pid, window: intended.flatMap { AX.windowId($0) }, name: NSRunningApplication(processIdentifier: pid)?.localizedName ?? "the app")
         guard let intended, let id = AX.windowId(intended) else { return }
         if let now = AX.element(appEl, kAXFocusedWindowAttribute), AX.windowId(now) == id { return }
+        try OperationContext.checkLive()
         AX.perform(intended, kAXRaiseAction)
+        try OperationContext.checkLive()
         AX.set(intended, kAXMainAttribute, kCFBooleanTrue)
+        try OperationContext.checkLive()
         AX.set(appEl, kAXFocusedWindowAttribute, intended)
         _ = await Self.waitFocusedWindow(pid: pid, window: id, timeoutMs: 300)
     }
@@ -610,13 +661,19 @@ extension MacDesktop {
         if let element = AX.element(appEl, kAXFocusedUIElementAttribute), AX.element(element, kAXWindowAttribute) == nil { return }
         guard !Task.isCancelled, OperationContext.current?.signal.isRevoked != true else { return }
         guard let other = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first else { return }
+        // Reserve both activations atomically (Finder detour + restore of `pid`) so a 1-slot budget never strands Finder in front.
+        do {
+            try AttentionGate.require(.foregroundActivation, count: 2, reason: "re-activate app pid \(pid) via Finder bounce")
+        } catch {
+            return
+        }
         other.activate()
         for _ in 0..<40 where Apps.isFrontmost(pid) {
             if Task.isCancelled || OperationContext.current?.signal.isRevoked == true { return }
             do { try await Task.sleep(nanoseconds: 10_000_000) } catch { return }
         }
         guard !Task.isCancelled, OperationContext.current?.signal.isRevoked != true else { return }
-        try? await Apps.activate(pid)
+        try? await Apps.activate(pid, consumeAttention: false)
         _ = await Self.waitFocusedWindow(pid: pid, window: fid, timeoutMs: 400)
         if !Task.isCancelled, OperationContext.current?.signal.isRevoked != true {
             try? await Task.sleep(nanoseconds: 60_000_000)

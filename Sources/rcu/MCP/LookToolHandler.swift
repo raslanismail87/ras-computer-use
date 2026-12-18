@@ -126,10 +126,25 @@ extension RCUBackend {
         } catch {
             return .text("error: invalid arguments: \(error)", isError: true)
         }
+        let need: ObservationRenderer.Projection?
+        if let rawNeed = a["need"]?.string {
+            guard let parsed = ObservationRenderer.parseNeed(rawNeed) else {
+                return .text("error: invalid `need` \"\(rawNeed)\" (use controls, text, windows, menu, all)", isError: true)
+            }
+            need = parsed
+        } else {
+            need = nil
+        }
         let target = try await desktop.resolveApp(a["app"]?.string)
         if let refusal = AppAccess.refusal(target, safety: engine.safety) { return refusal }
         let everyWindow = a["focused_only"]?.bool != true
-        let options = SnapshotOptions(allWindows: everyWindow, walkAllWindows: a["all_windows"]?.bool == true)
+        let skipTree = need != nil
+            && !(need!.contains(.controls) || need!.contains(.text))
+            && a["overlay"] == nil && a["image"] != .bool(true) && a["under"] == nil
+            && a["find"] == nil && a["query"] == nil
+        let options = skipTree
+            ? SnapshotOptions(allWindows: everyWindow, maxElements: 0, maxDepth: 0, walkAllWindows: false)
+            : SnapshotOptions(allWindows: everyWindow, walkAllWindows: a["all_windows"]?.bool == true)
         var snap = try await desktop.snapshot(target, options: options)
         // An app busy with what it was just asked (a dialog opening) may not answer at once: it is asked once more.
         if snap.unanswered, snap.windows.isEmpty, let again = try? await desktop.snapshot(target, options: options) { snap = again }
@@ -300,7 +315,11 @@ extension RCUBackend {
         var blocks: [ContentBlock] = []
         var usedFindPath = false
         var shownRefs: Set<String> = []
+        let shownOptions = SnapshotOptions(allWindows: everyWindow, walkAllWindows: a["all_windows"]?.bool == true)
         if let query = a["query"]?.string, !query.isEmpty {
+            if Models.currentCeiling.disclosure == .structural {
+                return .text("error: `look(query:)` is disabled under structural disclosure policy", isError: true)
+            }
             do {
                 let client = try Models.client()
                 Models.keepWarm()
@@ -316,10 +335,10 @@ extension RCUBackend {
                 let menu = a["menu"]?.bool == true ? (try? await desktop.menuIndex(target)) ?? [] : []
                 let seen = ObservationRenderer.compact(tokenBudget: a["budget"]?.int ?? 3000).rendered(
                     snap, menu: menu, language: TaskEngine.language, visual: visualScene, canvas: canvasScene, under: under,
-                    procedures: engine.procedures(for: target), canvasFrame: canvasForRender, topology: topologyResult, atlasHint: atlasHint)
+                    procedures: engine.procedures(for: target), canvasFrame: canvasForRender, topology: topologyResult, atlasHint: atlasHint, need: need)
                 blocks.append(.text(seen.text + "\n(no model key configured for `query`: \"\(query)\" — answer directly from the observation above)"))
                 shownRefs = seen.refs
-                engine.noteShown(snap, refs: seen.refs, marks: seen.visualMarks, options: options, canvas: canvasToPersist)
+                engine.noteShown(snap, refs: seen.refs, marks: seen.visualMarks, options: shownOptions, canvas: canvasToPersist)
             }
         } else if let needle = a["find"]?.string, !needle.trimmingCharacters(in: .whitespaces).isEmpty {
             // The caller is shown the lines that match: their refs are its to use, and the next `act` reports changes
@@ -329,16 +348,18 @@ extension RCUBackend {
             let found = ObservationRenderer.compact().rendered(snap, finding: needle, menu: menu, language: TaskEngine.language)
             blocks.append(.text(found.text))
             shownRefs = found.refs
-            engine.noteShown(snap, refs: found.refs, options: options, canvas: canvasToPersist)
+            engine.noteShown(snap, refs: found.refs, options: shownOptions, canvas: canvasToPersist)
         } else {
-            let menu = a["menu"]?.bool == true ? try await desktop.menuIndex(target) : []
+            let wantMenu = (a["menu"]?.bool == true || (need != nil && need != .all && need!.contains(.menu)))
+                && (need?.contains(.menu) ?? true)
+            let menu = wantMenu ? try await desktop.menuIndex(target) : []
             let seen = ObservationRenderer.compact(tokenBudget: a["budget"]?.int ?? 1500).rendered(
                 snap, menu: menu, language: TaskEngine.language, visual: visualScene, canvas: canvasScene, under: under,
-                procedures: engine.procedures(for: target), canvasFrame: canvasForRender, topology: topologyResult, atlasHint: atlasHint)
+                procedures: engine.procedures(for: target), canvasFrame: canvasForRender, topology: topologyResult, atlasHint: atlasHint, need: need)
             blocks.append(.text(seen.text))
             shownRefs = seen.refs
             // What the caller sees here is what its refs name and what the next `act` reports changes against.
-            engine.noteShown(snap, refs: seen.refs, marks: seen.visualMarks, options: options, canvas: canvasToPersist)
+            engine.noteShown(snap, refs: seen.refs, marks: seen.visualMarks, options: shownOptions, canvas: canvasToPersist)
         }
 
         var supplementary: [String] = []
@@ -396,7 +417,7 @@ extension RCUBackend {
                 attachedJPEG = try encodeWindowJPEG(cap)
             } catch let DesktopError.permissionMissing(detail) {
                 if a["image"]?.bool == true { throw DesktopError.permissionMissing(detail) }
-                supplementary.append("(no picture:\n\(permissionMissingResult(detail: detail).text))")
+                supplementary.append("(no picture:\n\(await permissionMissingResult(detail: detail, appQuery: a["app"]?.string).text))")
             } catch {
                 // What was read is still worth having: an app without a window has nothing to picture.
                 supplementary.append("(no picture: \(error))")

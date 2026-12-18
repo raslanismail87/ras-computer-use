@@ -29,6 +29,40 @@ public struct ObservationRenderer: Sendable {
     /// states its menus had when it was last active).
     public enum MenuState: Sendable { case current, stale }
 
+    /// Compact section projection for `look(need:)`: callers can request only the slices they need instead of paying
+    /// tokens (or full AX walks) for irrelevant sections.
+    public struct Projection: OptionSet, Sendable, Hashable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+
+        public static let controls = Projection(rawValue: 1 << 0)
+        public static let text     = Projection(rawValue: 1 << 1)
+        public static let windows  = Projection(rawValue: 1 << 2)
+        public static let menu     = Projection(rawValue: 1 << 3)
+        public static let all: Projection = [.controls, .text, .windows, .menu]
+    }
+
+    /// Parses a comma- or whitespace-separated `need` specification (`controls`, `text`, `windows`, `menu`, `all`).
+    /// Returns `nil` for empty strings or unrecognized tokens.
+    public static func parseNeed(_ raw: String) -> Projection? {
+        let tokens = raw.split(whereSeparator: { $0 == "," || $0.isWhitespace })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return nil }
+        var out: Projection = []
+        for token in tokens {
+            switch token {
+            case "controls", "control": out.insert(.controls)
+            case "text": out.insert(.text)
+            case "windows", "window": out.insert(.windows)
+            case "menu", "menus": out.insert(.menu)
+            case "all": out.formUnion(.all)
+            default: return nil
+            }
+        }
+        return out
+    }
+
     /// Said of a window that is listed without its elements (another document of the app).
     static let unreadNote = "(another window: its elements are not listed until it is in front, or all windows are looked at)"
     /// The lines an observation lists for one window, in reading order and without a budget or sibling folding.
@@ -58,16 +92,23 @@ public struct ObservationRenderer: Sendable {
                        menuState: MenuState = .current, visual: VisualScene? = nil, canvas: CanvasScene? = nil,
                        under: String? = nil, procedures: [String] = [],
                        canvasFrame: CanvasFrame? = nil, topology: CanvasTopologyResult? = nil,
-                       atlasHint: String? = nil) -> String {
+                       atlasHint: String? = nil, need: Projection? = nil) -> String {
         rendered(snapshot, menu: menu, ocr: ocr, language: language, menuState: menuState, visual: visual, canvas: canvas,
-                 under: under, procedures: procedures, canvasFrame: canvasFrame, topology: topology, atlasHint: atlasHint).text
+                 under: under, procedures: procedures, canvasFrame: canvasFrame, topology: topology, atlasHint: atlasHint,
+                 need: need).text
     }
 
     public func rendered(_ snapshot: Snapshot, menu: [MenuCommand] = [], ocr: [TextBox] = [], language: String? = nil,
                          menuState: MenuState = .current, visual: VisualScene? = nil, canvas: CanvasScene? = nil,
                          under: String? = nil, procedures: [String] = [],
                          canvasFrame: CanvasFrame? = nil, topology: CanvasTopologyResult? = nil,
-                         atlasHint: String? = nil) -> Rendered {
+                         atlasHint: String? = nil, need: Projection? = nil) -> Rendered {
+        let projection = need ?? .all
+        let wantElements = projection.contains(.controls) || projection.contains(.text)
+        let wantWindows = projection.contains(.windows) || wantElements
+        let wantMenu = projection.contains(.menu)
+        let filterElements = wantElements && need != nil && !(projection.contains(.controls) && projection.contains(.text))
+
         var lines: [String] = []
         let appLine = "app: \(snapshot.app.name)" + (!compact ? (snapshot.app.bundleId.map { " (\($0))" } ?? "") : "")
             + (snapshot.app.toolkit.map { " toolkit: \($0)" } ?? "") + (language.map { " language: \($0)" } ?? "")
@@ -85,9 +126,9 @@ public struct ObservationRenderer: Sendable {
                                  procedures: procedures, atlasHint: atlasHint)
         }
 
-        var shown = Set(snapshot.windows.map(\.ref))
+        var shown = wantWindows ? Set(snapshot.windows.map(\.ref)) : Set<String>()
         // A walk cut at its limits still lists every window: an empty list in a snapshot that is not whole was not answered.
-        if snapshot.windows.isEmpty {
+        if wantWindows, snapshot.windows.isEmpty {
             lines.append(snapshot.unanswered || snapshot.truncated ? "windows: not read (the app did not answer in time; look again)"
                          : "windows: none (the app is running and has no open window)")
         }
@@ -96,16 +137,47 @@ public struct ObservationRenderer: Sendable {
         let drawn = Set(Self.drawnWindows(snapshot))
         var pass = Pass(renderer: self, snapshot: snapshot, blocking: blocking, foldSiblings: true)
         var headers: [String] = []
-        for (order, window) in snapshot.windows.enumerated() {
-            let header = windowHeader(window, snapshot: snapshot, blocking: blocking, drawn: drawn, panelHints: pass.panelHints)
-            headers.append(header)
-            used += header.count
-            pass.window(window, order: window.isFocused ? 0 : order + 1)
+        if wantWindows {
+            for (order, window) in snapshot.windows.enumerated() {
+                let header = windowHeader(window, snapshot: snapshot, blocking: blocking, drawn: drawn, panelHints: pass.panelHints)
+                headers.append(header)
+                used += header.count
+                if wantElements {
+                    pass.window(window, order: window.isFocused ? 0 : order + 1)
+                }
+            }
         }
 
-        // 4-tier salience selection: T0 (focus, sheets, canvases) -> T2 content (preserving T1 landmark reserve)
-        // -> T1 spatially stratified interactive landmarks across quadrants -> overflow T2/T3.
-        let entries = pass.entries
+        let entries: [Entry]
+        if filterElements {
+            let byRef = Dictionary(snapshot.elements.map { ($0.ref, $0) }, uniquingKeysWith: { a, _ in a })
+            let raw = pass.entries
+            var keptMap = [Int?](repeating: nil, count: raw.count)
+            var filtered: [Entry] = []
+            filtered.reserveCapacity(raw.count)
+            for (i, var entry) in raw.enumerated() {
+                let matches: Bool
+                if entry.refs.isEmpty {
+                    matches = projection.contains(.controls) && entry.paletteItem != nil
+                } else {
+                    matches = entry.refs.contains { ref in
+                        guard let el = byRef[ref] else { return false }
+                        return Self.matchesProjection(el, projection: projection)
+                    }
+                }
+                guard matches else { continue }
+                var ancestor = entry.parent
+                while let a = ancestor, keptMap[a] == nil {
+                    ancestor = raw[a].parent
+                }
+                entry.parent = ancestor.flatMap { keptMap[$0] }
+                keptMap[i] = filtered.count
+                filtered.append(entry)
+            }
+            entries = filtered
+        } else {
+            entries = pass.entries
+        }
         let chosen = selectEntries(entries, used: &used, budgetChars: budgetChars)
 
         // Count budget-dropped entries under each chosen parent so we can emit inline `[+N collapsed in eX]` hints.
@@ -134,50 +206,75 @@ public struct ObservationRenderer: Sendable {
 
         let indentUnit = compact ? " " : "  "
         let maxIndent = compact ? 4 : 8
-        for (window, header) in zip(snapshot.windows, headers) {
-            lines.append(header)
-            var collapseNotes = 0
-            for i in entries.indices where entries[i].window == window.ref {
-                if chosen[i] {
-                    lines.append(entries[i].text)
-                    shown.formUnion(entries[i].refs)
-                    if let closedParents = closeAt[i] {
-                        for p in closedParents.sorted(by: >) where collapseNotes < Self.maxCollapseNotes {
-                            guard let parentRef = entries[p].refs.first, let count = collapsedUnder[p], count >= 2 else { continue }
-                            let pad = String(repeating: indentUnit, count: min(entries[p].indent + 1, maxIndent))
-                            lines.append("\(pad)[+\(count) collapsed in \(parentRef)]")
-                            collapseNotes += 1
+        if wantWindows {
+            for (window, header) in zip(snapshot.windows, headers) {
+                lines.append(header)
+                var collapseNotes = 0
+                for i in entries.indices where entries[i].window == window.ref {
+                    if chosen[i] {
+                        lines.append(entries[i].text)
+                        shown.formUnion(entries[i].refs)
+                        if let closedParents = closeAt[i] {
+                            for p in closedParents.sorted(by: >) where collapseNotes < Self.maxCollapseNotes {
+                                guard let parentRef = entries[p].refs.first, let count = collapsedUnder[p], count >= 2 else { continue }
+                                let pad = String(repeating: indentUnit, count: min(entries[p].indent + 1, maxIndent))
+                                lines.append("\(pad)[+\(count) collapsed in \(parentRef)]")
+                                collapseNotes += 1
+                            }
                         }
+                    } else {
+                        omitted += 1
+                        omittedByWindow[window.ref, default: 0] += 1
                     }
-                } else {
-                    omitted += 1
-                    omittedByWindow[window.ref, default: 0] += 1
+                }
+                if wantElements, compact, let off = pass.offscreenByWindow[window.ref], off > 0 {
+                    lines.append(" [+\(off) offscreen; use find/scroll_to]")
                 }
             }
-            if compact, let off = pass.offscreenByWindow[window.ref], off > 0 {
-                lines.append(" [+\(off) offscreen; use find/scroll_to]")
-            }
         }
 
-        let visualMarks = appendVisualScene(visual, ocr: ocr, snapshot: snapshot, lines: &lines, shown: &shown,
+        let visualMarks: [VisualMark]
+        if wantElements {
+            visualMarks = appendVisualScene(visual, ocr: ocr, snapshot: snapshot, lines: &lines, shown: &shown,
                                             used: &used, budgetChars: budgetChars, omitted: &omitted)
-        if canvasFrame != nil || topology != nil {
-            appendCanvasFrame(canvasFrame, topology: topology, snapshot: snapshot, lines: &lines, shown: &shown,
-                              used: &used, budgetChars: budgetChars, omitted: &omitted)
+            if canvasFrame != nil || topology != nil {
+                appendCanvasFrame(canvasFrame, topology: topology, snapshot: snapshot, lines: &lines, shown: &shown,
+                                  used: &used, budgetChars: budgetChars, omitted: &omitted)
+            } else {
+                appendCanvasScene(canvas, snapshot: snapshot, lines: &lines, used: &used, budgetChars: budgetChars, omitted: &omitted)
+            }
         } else {
-            appendCanvasScene(canvas, snapshot: snapshot, lines: &lines, used: &used, budgetChars: budgetChars, omitted: &omitted)
+            visualMarks = []
         }
-        appendMenu(menu, menuState: menuState, lines: &lines, omitted: &omitted)
-        appendProcedures(procedures, lines: &lines)
-        appendAtlasHint(atlasHint, lines: &lines)
+        if wantMenu {
+            appendMenu(menu, menuState: menuState, lines: &lines, omitted: &omitted)
+        }
+        if wantElements {
+            appendProcedures(procedures, lines: &lines)
+            appendAtlasHint(atlasHint, lines: &lines)
+        }
 
-        if omitted > 0 || snapshot.truncated {
+        let reportTruncated = wantElements ? snapshot.truncated : snapshot.unanswered
+        if omitted > 0 || reportTruncated {
             let per = omittedByWindow.map { "\($0.key): \($0.value)" }.sorted().joined(separator: ", ")
             let cut = snapshot.unanswered ? "; tree truncated: the app did not answer in time, so what is missing may still be there"
                 : snapshot.truncated ? "; tree truncated" : ""
             lines.append("(omitted \(omitted) lines to fit the budget\(per.isEmpty ? "" : "; " + per)\(cut))")
         }
-        return Rendered(text: lines.joined(separator: "\n"), refs: shown, visualMarks: visualMarks, hasFoldedContainers: pass.hasFoldedContainers)
+        return Rendered(text: lines.joined(separator: "\n"), refs: shown, visualMarks: visualMarks, hasFoldedContainers: wantElements && pass.hasFoldedContainers)
+    }
+
+    private static let textProjectionRoles: Set<String> = ["AXStaticText", "AXHeading", "AXTextArea", "AXCell"]
+
+    static func matchesProjection(_ el: UIElement, projection: Projection) -> Bool {
+        if projection.contains(.text) {
+            if textProjectionRoles.contains(el.role) { return true }
+            if el.role == "AXTextField", !(el.value ?? "").isEmpty { return true }
+        }
+        if projection.contains(.controls) {
+            if el.isInteractive && el.role != "AXStaticText" && el.role != "AXHeading" { return true }
+        }
+        return false
     }
 
     func windowHeader(_ window: WindowInfo, snapshot: Snapshot, blocking: String?, drawn: Set<String>,

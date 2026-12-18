@@ -369,6 +369,7 @@ extension MacDesktop {
         var open = await stillOpen(menus, driver: driver)
         while !open.isEmpty {
             if OperationContext.current?.signal.isRevoked == true { return }
+            if AttentionGate.active?.policy == .strictBackground { return }
             guard driver.escape() else { return }
             let left = await stillOpen(open, driver: driver)
             // An Escape that closed nothing gives no reason to expect the next one to.
@@ -405,12 +406,6 @@ struct AXMenuDriver: MenuDriver {
         !AX.elements(menu, kAXChildrenAttribute).isEmpty && (AX.frame(menu).map { $0.width > 0 } ?? false)
     }
     func escape() -> Bool {
-        guard Apps.isFrontmost(pid) else { return false }
-        let src = CGEventSource(stateID: .privateState)
-        UserPresence.noteOwnInput()
-        UserPresence.noteOwnKeyDown()
-        for down in [true, false] { CGEvent(keyboardEventSource: src, virtualKey: KeyMap.named["escape"]!, keyDown: down)?.post(tap: .cghidEventTap) }
-        usleep(20_000)
-        return true
+        EventPoster.shared.postGuardedHIDEscape(pid: pid)
     }
 }

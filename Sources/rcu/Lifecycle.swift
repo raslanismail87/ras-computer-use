@@ -10,6 +10,9 @@ enum Lifecycle {
     /// How long a stopping process waits for its operations to end.
     static let quiesceMs = 3_000
 
+    /// Shared cross-process desktop lease serializing CLI commands and MCP UI-driving tools.
+    static let desktopLease = DesktopLease(systemLock: CrossProcessDesktopLock.shared)
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var sources: [DispatchSourceSignal] = []
     nonisolated(unsafe) private static var stopping = false
@@ -57,15 +60,16 @@ enum Lifecycle {
         }
     }
 
-    /// Runs command-line work as one registered operation, so a signal revokes it and the run ends with its result.
-    static func operation<T: Sendable>(_ work: @Sendable () async throws -> T) async rethrows -> T {
+    /// Runs command-line work as one registered operation holding the shared cross-process desktop lease, so a signal
+    /// revokes it, concurrent CLI/MCP processes serialize, and the run ends cleanly.
+    static func operation<T: Sendable>(_ work: @Sendable () async throws -> T) async throws -> T {
         install()
         lock.withLock { exitsByItself = true }
-        let context = OperationContext()
+        let context = OperationContext(attention: AttentionGate(policy: Models.currentAttentionCeiling))
         defer { context.signal.revoke("finished") }
         do {
             let result = try await OperationRegistry.shared.track(context) {
-                try await OperationContext.$current.withValue(context) { try await work() }
+                try await desktopLease.run(context) { try await work() }
             }
             await desktop.cleanupAssistiveClients()
             return result

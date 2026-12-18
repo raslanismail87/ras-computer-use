@@ -25,16 +25,27 @@ public struct GoalRequest: Sendable {
     public var refsNeedObservation: Bool
     /// Opt-in selector healing mode (`off` by default; `safe` permits 1 bounded heal attempt on `.notFound`).
     public var heal: HealMode
+    /// Optional per-request attention policy override (tightened against any enclosing `AttentionGate`).
+    public var attention: AttentionPolicy?
+    /// Optional per-request logical-transaction attention budget override.
+    public var attentionBudget: AttentionBudget?
+    /// Effective privacy policy governing admission, planning, progress, and outbound disclosure.
+    public var privacy: PrivacyPolicy
 
     public init(app: String?, goal: String, successCriterion: String? = nil, timeBudgetMs: Int = 45_000, maxSteps: Int = 40,
                 allow: Set<RiskClass> = [], delivery: DeliveryPreference = .backgroundFirst, restoreFocus: Bool = true,
                 inputs: [String: String] = [:], explicit: Bool = false, after: AfterObservation = .none,
-                refsNeedObservation: Bool = false, heal: HealMode = .off) {
+                refsNeedObservation: Bool = false, heal: HealMode = .off,
+                attention: AttentionPolicy? = nil, attentionBudget: AttentionBudget? = nil,
+                privacy: PrivacyPolicy = .full) {
         self.inputs = inputs
         self.explicit = explicit
         self.after = after
         self.refsNeedObservation = refsNeedObservation
         self.heal = heal
+        self.attention = attention
+        self.attentionBudget = attentionBudget
+        self.privacy = privacy
         self.app = app
         self.goal = goal
         self.successCriterion = successCriterion
@@ -66,6 +77,54 @@ public enum GoalStatus: String, Codable, Sendable {
     case needsHelp = "needs_help"
 }
 
+/// Typed execution/effect status of a step so control flow and ledger checks never parse display strings.
+public enum EffectState: Equatable, Hashable, Sendable, Codable {
+    case notIssued
+    case issued
+    case uncertain
+    case observed(String)
+    case verified(String)
+    case disproven(String)
+
+    public var tookEffect: Bool {
+        switch self {
+        case .observed, .verified, .uncertain: return true
+        case .notIssued, .issued, .disproven: return false
+        }
+    }
+
+    /// True when a step either carries explicit `.verified` proof or recorded a concrete, observable action
+    /// execution (used to confirm a macro's own expanded mutating step ran inside a `done:`-verified run).
+    /// Excludes plain inferred `"ok"` (`.observed("")`), `"not observable: ..."`, `.uncertain`, `.notIssued`, and `.disproven`.
+    var isObservableExecutionProof: Bool {
+        switch self {
+        case .verified: return true
+        case .observed(let detail): return !detail.isEmpty && !detail.hasPrefix("not observable:")
+        default: return false
+        }
+    }
+    /// True only when an action's intended effect was independently verified (never `.uncertain` or `.observed`).
+    public var isVerifiedProof: Bool {
+        if case .verified = self { return true }
+        return false
+    }
+
+    /// Compatibility mapping from legacy human-readable `StepRecord.outcome` strings when an explicit `effectState`
+    /// was not supplied (or when decoding older persisted records). Never promotes a plain `"ok"` or
+    /// `"ok (not observable: ...)"` to `.verified` — callers must attach explicit `.verified(...)` proof (R2-20).
+    public static func infer(fromOutcome outcome: String) -> EffectState {
+        if outcome.hasPrefix("ok (no effect") || outcome.hasPrefix("ok (unverified") { return .uncertain }
+        if outcome.hasPrefix("ok (not observable") { return .observed(outcome) }
+        if outcome == "ok" { return .observed("") }
+        if outcome.hasPrefix("ok (") { return .observed(outcome) }
+        if outcome.hasPrefix("unverified") { return .uncertain }
+        if outcome.hasPrefix("skipped:") || outcome.hasPrefix("refused:") || outcome.hasPrefix("gated") {
+            return .notIssued
+        }
+        return .disproven(outcome)
+    }
+}
+
 public struct StepRecord: Codable, Sendable {
     public var id: Int
     public var description: String
@@ -73,14 +132,21 @@ public struct StepRecord: Codable, Sendable {
     public var mode: DeliveryMode?
     public var resolvedVia: String?
     public var ms: Double
+    public var effectState: EffectState?
 
-    public init(id: Int, description: String, outcome: String, mode: DeliveryMode? = nil, resolvedVia: String? = nil, ms: Double) {
+    public init(id: Int, description: String, outcome: String, mode: DeliveryMode? = nil, resolvedVia: String? = nil,
+                ms: Double, effectState: EffectState? = nil) {
         self.id = id
         self.description = description
         self.outcome = outcome
         self.mode = mode
         self.resolvedVia = resolvedVia
         self.ms = ms
+        self.effectState = effectState ?? EffectState.infer(fromOutcome: outcome)
+    }
+
+    public var resolvedEffectState: EffectState {
+        effectState ?? EffectState.infer(fromOutcome: outcome)
     }
 }
 

@@ -66,7 +66,8 @@ func args(_ json: String) -> [String: JSONValue] {
 
     @Test func theSchemasOfferTheHostPlanParameters() {
         let act = Self.act.inputSchema["properties"]?.object ?? [:]
-        #expect(Set(act.keys) == ["program", "program_file", "app", "inputs", "allow", "foreground", "time_budget_ms", "max_steps", "image", "image_roi", "observe", "heal"])
+        #expect(Set(act.keys) == ["program", "program_file", "app", "inputs", "allow", "foreground", "attention", "time_budget_ms", "max_steps", "image", "image_roi", "observe", "heal"])
+        #expect(act["attention"]?["enum"] == ["strict_background", "background_first", "foreground"])
         #expect(act["observe"]?["enum"] == ["changes", "full", "none"])
         #expect(act["heal"]?["enum"] == ["off", "safe"])
         #expect(act["time_budget_ms"]?["maximum"] == 600_000 && act["time_budget_ms"]?["minimum"] == 1000)
@@ -119,6 +120,15 @@ func args(_ json: String) -> [String: JSONValue] {
         #expect(call.program.resolved(with: call.request.inputs).steps[0].expect == .valueEquals(Target(ref: "e3"), "22"))
         let overridden = try GoalArguments.act(program: "param n = 5\n1 type \"{=n*2}\"", app: nil, inputs: ["n": "21"])
         #expect(overridden.program.resolved(with: overridden.request.inputs).steps[0].text == "42", "the input wins over the program's own value")
+        // R19-01: numeric inputs validate `{=...}` without being injected as synthetic `param` defaults.
+        #expect(call.program.params.isEmpty)
+        #expect(overridden.program.params == ["n": "5"])
+        let withUnusedNum = try GoalArguments.act(
+            program: "template: Save note as {value}\nparam value = default\n1 set @AXTextField\"Out\" \"{value}\"\ndone: value @AXStaticText\"Status\" \"Saved\"",
+            app: "Fake",
+            inputs: ["value": "Alice", "customer_id": "987654"]
+        )
+        #expect(withUnusedNum.program.params == ["value": "default"])
         #expect(throws: GoalArguments.Problem.self) { try GoalArguments.act(program: "1 type \"{=n*2}\"", app: nil, inputs: ["n": "many"]) }
         #expect(throws: GoalArguments.Problem.self) { try GoalArguments.act(program: "1 type \"{=n*2}\"", app: nil) }
     }

@@ -75,15 +75,32 @@ enum VisionPerception {
         let isCropped = normalizedRect != nil
         // Full-window mark/OCR scans need ~1× logical resolution (~1440 px max side), cutting GPU transfer and Vision
         // pixel decode by ~40–60%; zoomed `normalizedRect` regions stay full Retina scale.
+        // Bracket the capture with host-time timestamps and stream identity so an in-flight resize, stream restart,
+        // or mutation during capture can never be falsely stamped as pre-capture unchanged.
+        let captureStartNs = WindowPulse.hostTimeNs()
+        let preIdentity: (instanceId: UInt64, epoch: UInt64)?
+        if let wid = windowId {
+            preIdentity = await WindowStreamPool.shared.streamIdentity(for: wid)
+        } else {
+            preIdentity = nil
+        }
         let native = try await Capture.windowCGImage(pid: pid, windowId: windowId,
                                                      maxSide: isCropped ? nil : 1440,
                                                      normalizedRect: normalizedRect)
-        let capturedHostTime = WindowPulse.hostTimeNs()
-        let epoch: UInt64?
+        let captureEndNs = WindowPulse.hostTimeNs()
+        let postIdentity: (instanceId: UInt64, epoch: UInt64)?
         if let wid = native.windowId {
-            epoch = await WindowStreamPool.shared.epoch(for: wid)
+            postIdentity = await WindowStreamPool.shared.streamIdentity(for: wid)
         } else {
-            epoch = nil
+            postIdentity = nil
+        }
+        let matchedIdentity: (instanceId: UInt64, epoch: UInt64)?
+        if let pre = preIdentity, let post = postIdentity,
+           pre.instanceId == post.instanceId, pre.epoch == post.epoch,
+           windowId == native.windowId {
+            matchedIdentity = pre
+        } else {
+            matchedIdentity = nil
         }
         let winRect = ScreenRect(
             x: Double(native.windowFrame.minX), y: Double(native.windowFrame.minY),
@@ -98,8 +115,10 @@ enum VisionPerception {
             isCropped: isCropped,
             axFrames: axFrames,
             limit: limit,
-            capturedHostTime: capturedHostTime,
-            epoch: epoch
+            capturedHostTime: captureStartNs,
+            capturedEndHostTime: captureEndNs,
+            epoch: matchedIdentity?.epoch,
+            streamInstanceId: matchedIdentity?.instanceId
         )
     }
 
@@ -107,7 +126,8 @@ enum VisionPerception {
     static func perceive(cgImage cg: CGImage, origin: ScreenPoint, scale: Double,
                          windowId: UInt32? = nil, windowFrame winRect: ScreenRect,
                          isCropped: Bool = false, axFrames: [ScreenRect] = [], limit: Int = 60,
-                         capturedHostTime: UInt64 = 0, epoch: UInt64? = nil) async throws -> VisualScene {
+                         capturedHostTime: UInt64 = 0, capturedEndHostTime: UInt64? = nil,
+                         epoch: UInt64? = nil, streamInstanceId: UInt64? = nil) async throws -> VisualScene {
         let safeScale = max(1e-6, scale)
         let captureFrame = ScreenRect(
             x: origin.x, y: origin.y,
@@ -299,7 +319,7 @@ enum VisionPerception {
             let normH = max(0.001, min(1.0 - normY, r.height / safeH))
             let normRect = ScreenRect(x: normX, y: normY, width: normW, height: normH)
 
-            let patch = VisualMark.patch16x16(from: rgbaImage, rect: r, borderPt: 4)
+            let signature = VisualSignature.sample(from: rgbaImage, rect: r, borderPt: 4)
             let ocrLabel = bestOCRText(for: r, in: textBoxes)
             let panelContext = panelTexts
                 .filter { $0.rect.contains(r.center) }
@@ -310,9 +330,12 @@ enum VisionPerception {
                 windowId: windowId,
                 windowFrame: winRect,
                 normalizedRect: normRect,
-                patchHash: patch,
+                patchHash: signature.lumaPatch,
                 observedHostTime: capturedHostTime,
+                observedEndHostTime: capturedEndHostTime,
                 observedEpoch: epoch,
+                streamInstanceId: streamInstanceId,
+                signature: signature,
                 ocrText: ocrLabel,
                 enclosingPanelText: panelContext
             ))
@@ -324,7 +347,9 @@ enum VisionPerception {
             textBoxes: textBoxes,
             marks: marks,
             epoch: epoch,
-            capturedHostTime: capturedHostTime
+            streamInstanceId: streamInstanceId,
+            capturedHostTime: capturedHostTime,
+            capturedEndHostTime: capturedEndHostTime
         )
     }
 

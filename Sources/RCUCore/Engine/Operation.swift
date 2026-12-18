@@ -102,7 +102,11 @@ public final class OperationSignal: @unchecked Sendable {
 /// The identity and mutation permission of one tool call or goal, visible to native code through a task local.
 public final class OperationContext: Sendable {
     public let id: String
+    /// Strictly monotonic generation used by `Stage` to discard late events after this operation finishes.
+    public let generation: UInt64
     public let signal: OperationSignal
+    /// Enforces `AttentionPolicy` and `AttentionBudget` across native side effects of this operation.
+    public let attention: AttentionGate
     /// File states when the operation started watching them: a file check is satisfied only by a write after that.
     public let files = FileBaselines()
     /// Every model request the operation started, each with one terminal outcome.
@@ -110,9 +114,14 @@ public final class OperationContext: Sendable {
 
     @TaskLocal public static var current: OperationContext?
 
-    public init(id: String = "op-" + UUID().uuidString.prefix(8).lowercased(), signal: OperationSignal = OperationSignal()) {
+    public init(id: String = "op-" + UUID().uuidString.prefix(8).lowercased(),
+                signal: OperationSignal = OperationSignal(),
+                attention: AttentionGate = AttentionGate(),
+                generation: UInt64 = StageHub.shared.allocateGeneration()) {
         self.id = id
+        self.generation = generation
         self.signal = signal
+        self.attention = attention
     }
 
     /// Throws `cancelled` when the current operation may no longer act (also when its Swift task was cancelled).
@@ -125,18 +134,28 @@ public final class OperationContext: Sendable {
     }
 }
 
+/// Optional cross-process exclusion hook layered under `DesktopLease`.
+/// Released strictly *after* the current operation's in-flight mutations have quiesced.
+public protocol SystemDesktopLock: Sendable {
+    func acquire(operationId: String, signal: OperationSignal) async throws
+    func release(operationId: String) async
+}
+
 /// Exclusive permission to drive the desktop. A cancelled waiter leaves the queue and never acquires it; a holder hands
 /// it on only after its native work has stopped, so a caller that already got a timeout cannot overlap the next one.
 public actor DesktopLease {
     private var holder: String?
     private var draining: (id: String, since: Date)?
     private var queue: [(id: String, c: CheckedContinuation<Bool, Never>)] = []
+    private let systemLock: (any SystemDesktopLock)?
     public let quiesceMs: Int
     public let unavailableAfterMs: Int
 
-    public init(quiesceMs: Int = 10_000, unavailableAfterMs: Int = 15_000) {
+    public init(quiesceMs: Int = 10_000, unavailableAfterMs: Int = 15_000,
+                systemLock: (any SystemDesktopLock)? = nil) {
         self.quiesceMs = quiesceMs
         self.unavailableAfterMs = unavailableAfterMs
+        self.systemLock = systemLock
     }
 
     public var currentHolder: String? { holder }
@@ -168,6 +187,7 @@ public actor DesktopLease {
         if holder == nil && draining == nil {
             try Task.checkCancellation()
             holder = ctx.id
+            try await acquireSystemLockOrRollback(ctx)
             return
         }
         let granted = await withTaskCancellationHandler {
@@ -186,6 +206,20 @@ public actor DesktopLease {
             await release(ctx)
             throw CancellationError()
         }
+        try await acquireSystemLockOrRollback(ctx)
+    }
+
+    private func acquireSystemLockOrRollback(_ ctx: OperationContext) async throws {
+        guard let systemLock else { return }
+        do {
+            try await systemLock.acquire(operationId: ctx.id, signal: ctx.signal)
+        } catch {
+            if holder == ctx.id {
+                holder = nil
+                handOn()
+            }
+            throw error
+        }
     }
 
     private func withdraw(_ id: String) {
@@ -201,6 +235,9 @@ public actor DesktopLease {
         // A finished operation never acts again, even if a stalled part of it resumes later.
         ctx.signal.revoke("finished")
         while !(await ctx.signal.quiesced(timeoutMs: quiesceMs)) {}
+        if let systemLock {
+            await systemLock.release(operationId: ctx.id)
+        }
         draining = nil
         handOn()
     }

@@ -6,6 +6,7 @@
 
 # Build products
 .build/
+build/
 .swiftpm/
 plugin/ras-computer-use/libexec/
 DerivedData/

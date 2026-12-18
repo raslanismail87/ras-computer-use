@@ -1,7 +1,7 @@
 import Foundation
 
 extension TaskEngine {
-    static let needsTarget: Set<StepAction> = [.press, .click, .dclick, .rclick, .focus, .hover, .drag, .set, .draw, .scrollTo, .read]
+    static let needsTarget: Set<StepAction> = [.press, .click, .dclick, .rclick, .focus, .hover, .drag, .set, .draw, .scrollTo, .read, .scan, .adjust]
 
     static func guessedLabel(_ step: Step, reason: String) -> Bool {
         guard let t = step.target, t.ref == nil, t.mark == nil, t.label != nil else { return false }
@@ -60,7 +60,8 @@ extension TaskEngine {
         return commands
     }
 
-    func perform(_ rawStep: Step, run: Run, preference: DeliveryPreference, key: Int, hasFollowingBarrier: Bool = false) async -> StepOutcome {
+    func perform(_ rawStep: Step, run: Run, preference: DeliveryPreference, key: Int,
+                 hasFollowingBarrier: Bool = false, sourceStep: Step? = nil) async -> StepOutcome {
         if waits.activeCanvas == nil {
             waits.activeCanvas = { [shown] a in shown.canvas(for: a) }
         }
@@ -107,32 +108,15 @@ extension TaskEngine {
                 rec("refused: \(d.reason)", nil)
                 return .gated(d)
             }
-            run.app = nextApp
-            if !run.touchedApps.contains(where: { $0.pid == nextApp.pid }) { run.touchedApps.append(nextApp) }
-            run.target?.noteTouched(nextApp)
-            run.target?.app = nextApp
-            await waits.listen(nextApp)
-            let recShown = shown.last(nextApp)
-            run.target?.recordShownBefore(recShown, for: nextApp)
-            run.activeCanvas = recShown?.canvas
-            run.planningSnapshot = recShown?.snapshot
-            run.snapshot = nil
-            run.stale = true
-            run.snapshotIsFullWalk = false
-            run.targetHandleCache.removeAll(keepingCapacity: true)
-            run.pendingInput = false
-            run.pendingInputWasBurst = false
-            run.lastActionMode = nil
-            run.lastActionVerified = false
-            run.lastActionEffectApplied = false
-            run.lastStepMayOpenSheet = false
-            run.typingTarget = nil
-            run.replacing = nil
-            run.replacingHandle = nil
-            clearExplicitCoordClick(for: run)
-            run.lastActionEventMark = waits.events(nextApp)
-            run.target?.noteLastAction(mark: run.lastActionEventMark, inputPending: false, mode: nil, verified: false, app: nextApp)
-            if let e = rawStep.expect {
+            await applyAppSwitch(to: nextApp, run: run)
+            if let rawExpect = rawStep.expect {
+                let e: Condition
+                switch validateAndAnchorPostSwitch(rawExpect, run: run) {
+                case .success(let c): e = c
+                case .failure(let refErr):
+                    rec("refused: \(refErr)", nil)
+                    return .failure(refErr, retryForeground: false)
+                }
                 let o = await run.measureWait {
                     await waits.wait(e, app: nextApp, timeoutMs: min(rawStep.timeoutMs ?? 3000, max(200, run.remainingMs)),
                                      allowSessionWrittenFiles: run.explicit)
@@ -159,27 +143,22 @@ extension TaskEngine {
         }
         let app = run.app
 
-        // For multi-app explicit runs with `refsNeedObservation`, verify any refs used after an `.app` switch belong to this app.
-        if run.explicit, run.request.refsNeedObservation, run.touchedApps.count > 1 {
-            let stepRefs = Self.bareRefs(Program(steps: [rawStep]))
-            if !stepRefs.isEmpty {
-                guard let appShown = shown.last(app) else {
-                    run.target?.showWhole = true
-                    run.records.append(StepRecord(id: rawStep.id, description: PlanDSL_describe(rawStep), outcome: "refused: app not observed", mode: nil, resolvedVia: nil, ms: ms(t0)))
-                    return .failure("the step names \(stepRefs[0]), but \(app.name) has not been looked at in this session; look first or name the target by role and label", retryForeground: false)
-                }
-                if let unseen = stepRefs.first(where: { !appShown.refs.contains($0) }) {
-                    run.target?.showWhole = true
-                    run.records.append(StepRecord(id: rawStep.id, description: PlanDSL_describe(rawStep), outcome: "refused: unseen ref \(unseen)", mode: nil, resolvedVia: nil, ms: ms(t0)))
-                    return .failure("the step names \(unseen), which no observation of \(app.name) in this session has shown you", retryForeground: false)
-                }
+        // For explicit runs with `refsNeedObservation`, verify any refs used after ANY `.app`/`.launch` switch
+        // (including same-PID switches) belong to what was shown for this app (R2-19).
+        if run.explicit, run.request.refsNeedObservation, run.hasSwitchedApp {
+            let checkStep = rawStep.action == .launch ? Step(id: rawStep.id, action: rawStep.action, text: rawStep.text) : rawStep
+            let stepRefs = Self.bareRefs(Program(steps: [checkStep]))
+            if let refErr = validatePostSwitchRefs(stepRefs, run: run) {
+                run.records.append(StepRecord(id: rawStep.id, description: PlanDSL_describe(rawStep), outcome: "refused: \(refErr)", mode: nil, resolvedVia: nil, ms: ms(t0)))
+                return .failure(refErr, retryForeground: false)
             }
         }
 
         // Single-pass literal substitution of tainted variables captured via `read` (safe sinks only).
         var step: Step
         do {
-            step = try Self.applyingTainted(rawStep, tainted: run.taintedVars, inPanel: Self.panelInFront(snap))
+            step = try Self.applyingTainted(rawStep, tainted: run.taintedVars, inPanel: Self.panelInFront(snap),
+                                            sourceStep: sourceStep, inputs: run.activeParams)
             if !run.taintedVars.isEmpty, let expect = step.expect {
                 func subColor(_ c: Condition) -> Condition {
                     switch c {
@@ -199,10 +178,10 @@ extension TaskEngine {
         }
 
         var healAuditNote: String?
-        func record(_ outcome: String, _ mode: DeliveryMode?) {
+        func record(_ outcome: String, _ mode: DeliveryMode?, effectState: EffectState? = nil) {
             let finalOutcome = healAuditNote.map { "\(outcome) (\($0))" } ?? outcome
             run.records.append(StepRecord(id: step.id, description: PlanDSL_describe(step), outcome: finalOutcome, mode: mode,
-                                          resolvedVia: resolved?.via, ms: ms(t0)))
+                                          resolvedVia: resolved?.via, ms: ms(t0), effectState: effectState))
             run.comparables[run.records.count - 1] = Self.comparable(step, target: actedOn(step.target, resolved), destination: actedOn(step.to, destination))
         }
         /// What a step's target resolved to on the screen it acted on.
@@ -218,7 +197,8 @@ extension TaskEngine {
            let text = step.text, let el = WaitHub.styleSubject(target, text: text, snap),
            Resolver.fold(el.value ?? "").contains(Resolver.fold(text)) {
             resolved = Resolver.resolved(el, snap, via: "text")
-        } else if [.press, .click].contains(step.action), let target = step.target, target.ref == nil, target.mark == nil, target.scope == nil,
+        } else if [.press, .click].contains(step.action), let target = step.target,
+                  target.ref == nil, target.mark == nil, target.scope == nil, !target.isLiteralIdentity,
                   let label = target.label, UIWords.confirms(label), let ok = SystemDialogs.panelConfirmButton(in: snap) {
             // "Save" in a file panel is its default button, whatever the app labels it ("Exportieren", "Sichern").
             resolved = Resolver.resolved(ok, snap, via: "panel button")
@@ -328,7 +308,7 @@ extension TaskEngine {
                     }
                 }
                 // A full path for a native open or save panel needs no particular field: it is entered through the panel.
-                let panelPath = [.type, .set].contains(step.action) && SystemDialogs.isPath(step.text ?? "")
+                let panelPath = !target.isLiteralIdentity && [.type, .set].contains(step.action) && SystemDialogs.isPath(step.text ?? "")
                     && (SystemDialogs.openPanelWindow(in: snap) != nil || snap.elements.contains { $0.identifier == "saveAsNameTextField" })
                 // Opt-in bounded 1-shot safe selector healing (`act(heal: "safe")`) strictly on `.notFound`
                 // after all Wave 1 deterministic retries have been exhausted.
@@ -432,7 +412,7 @@ extension TaskEngine {
 
         // Safety gate: what the action will operate, whichever transport reaches it.
         var intent = Self.intent(of: step, resolved: resolved, destination: destination, in: snap, app: app, held: run.target?.held ?? [],
-                                 planning: run.planningSnapshot)
+                                 planning: run.planningSnapshot, strokes: strokes)
         // A planned step is judged against what the person asked for (a document they did not name is not the plan's
         // to choose); the steps of a program the caller wrote are the caller's own.
         if !run.request.explicit {
@@ -662,7 +642,14 @@ extension TaskEngine {
         run.confirmedRow = nil
         var unobservedNote: String?
         var expectationMet = false
-        if let e = step.expect, !(launchNoOp && Self.onlyFrontmost(e)), !rowExpectation {
+        if let rawE = step.expect, !(launchNoOp && Self.onlyFrontmost(rawE)), !rowExpectation {
+            let e: Condition
+            switch validateAndAnchorPostSwitch(rawE, run: run) {
+            case .success(let c): e = c
+            case .failure(let refErr):
+                run.records.append(StepRecord(id: rawStep.id, description: PlanDSL_describe(rawStep), outcome: "refused: \(refErr)", mode: mode, resolvedVia: nil, ms: ms(t0)))
+                return .failure(refErr, retryForeground: false)
+            }
             let deferrable = step.action == .type && run.nextStep.map(Self.isCommitKey) == true
             let timeout = deferrable ? min(400, max(200, run.remainingMs))
                 : min(step.timeoutMs ?? (step.action == .launch && !wasRunning ? 20_000 : 3000), max(200, run.remainingMs))
@@ -796,7 +783,18 @@ extension TaskEngine {
         }
         let readSuffix = run.lastReadPreview.map { " (= \"\($0)\")" } ?? ""
         run.lastReadPreview = nil
-        record(unobservedNote.map { "ok (not observable: \($0))" } ?? (receipt == .uncertain && !expectationMet ? "ok (no effect seen yet)" : "ok" + readSuffix), mode)
+        let explicitEffect: EffectState = {
+            // Read-only, handoff, and app-switching actions issue no UI mutation and must never count as mutation
+            // proof even when an expectation (e.g. `wait -> exists ...`) holds (R4-03, R5-05).
+            if !IRCompiler.baseEffectKind(for: step.action).isMutating || [.app, .launch, .activate].contains(step.action) {
+                return .notIssued
+            }
+            if let note = unobservedNote { return .observed("not observable: \(note)") }
+            if expectationMet { return .verified("expect:\(step.action.rawValue)") }
+            if receipt == .uncertain { return .uncertain }
+            return .observed(step.action.rawValue)
+        }()
+        record(unobservedNote.map { "ok (not observable: \($0))" } ?? (receipt == .uncertain && !expectationMet ? "ok (no effect seen yet)" : "ok" + readSuffix), mode, effectState: explicitEffect)
         return .success
     }
 
@@ -1274,17 +1272,24 @@ extension TaskEngine {
             }
             // A new window (another document) took focus after the plan was made: a target in a window that lost focus is
             // the old document, which the plan did not mean once it opened a new one. Replan from what is in front.
+            let literalTarget = step.target?.isLiteralIdentity == true
             if let el = resolved?.element, let w = el.windowRef, let snap = run.snapshot, let focusedNow = snap.windows.first(where: \.isFocused),
                focusedNow.ref != w, snap.window(w)?.isFocused == false, let planned = run.planningSnapshot?.windows.first(where: \.isFocused),
-               Self.windowIdentity(planned) != Self.windowIdentity(focusedNow), !SystemDialogs.isPath(step.text ?? "") {
+               Self.windowIdentity(planned) != Self.windowIdentity(focusedNow), literalTarget || !SystemDialogs.isPath(step.text ?? "") {
                 throw DesktopError.refused("\(step.target?.description ?? "the target") is in a window that lost focus to \"\(focusedNow.title)\" since the plan was made, so nothing was typed")
             }
             // A path a step aims at the Go-to-folder field itself is that field's text, entered as written.
             // So is one typed while that field has the keyboard (the caller opened the sheet itself).
-            let pathSnap = SystemDialogs.isPath(step.text ?? "") && !SystemDialogs.isGoToField(resolved?.element) ? try await currentSnapshot(run) : nil
+            // Literal-identity targets are never routed through `SystemDialogs.openPath` or `SystemDialogs.enterPath`
+            // (they are produced for exact element identity, so skipping automatic panel routing prevents redirecting
+            // accessory fields or rebinding to another field across navigation/format-change refreshes — R20-02, R21-01).
+            let pathSnap = !literalTarget && SystemDialogs.isPath(step.text ?? "") && !SystemDialogs.isGoToField(resolved?.element) ? try await currentSnapshot(run) : nil
             let pathField = pathSnap.flatMap { snap in resolved ?? snap.elements.first(where: \.focused).map { Resolver.resolved($0, snap, via: "focused") } }
             if let snap = pathSnap, !SystemDialogs.isGoToField(pathField?.element) {
                 let field = pathField
+                if step.taintedText == true, TextEntryController.containsTaintedNavigation(step.text ?? "") {
+                    throw DesktopError.refused("tainted value read from the UI contains newline or tab characters and cannot be entered into a file panel")
+                }
                 if SystemDialogs.openPanelWindow(in: snap) != nil {
                     let mode = try await SystemDialogs.openPath(step.text ?? "", engine: self, run: run)
                     run.openedThroughPanel = true
@@ -1295,6 +1300,10 @@ extension TaskEngine {
                 if let nameField {
                     return try await SystemDialogs.enterPath(step.text ?? "", field: nameField, engine: self, run: run)
                 }
+            }
+            if step.taintedText == true, TextEntryController.containsTaintedNavigation(step.text ?? ""),
+               step.action == .type {
+                throw DesktopError.refused("tainted value read from the UI contains newline or tab characters and cannot be typed; use `set` on a field that supports data-only accessibility writes")
             }
             var value = step.text ?? ""
             // Typing a word the goal names into text that already holds it inserts a second copy; a goal that acts on the
@@ -1391,6 +1400,9 @@ extension TaskEngine {
                     }
                 }
                 if el.role == "AXPopUpButton", web {
+                    if step.taintedText == true, TextEntryController.containsTaintedNavigation(value) {
+                        throw DesktopError.refused("tainted value read from the UI contains newline or tab characters and cannot be typed into a web popup")
+                    }
                     // Web `<select>` popups whose native menu renders outside the app's AX tree: focus/click the
                     // popup button, type the target value prefix + Return, and verify via `valueTook`.
                     let typePrefix = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
@@ -1472,10 +1484,22 @@ extension TaskEngine {
                 }
             }
             if step.action == .set, !typedOnly, let h = resolved?.handle {
+                let beforeVal = resolved?.element?.value
                 let mark = waits.events(app)
                 let o = try await perform(.setValue(h, value))
                 if o.honored == true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark, probeFirst: true) != false { return o.mode }
                 if o.honored != true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark, probeFirst: true) == true { return o.mode }
+                // Never issue a second fallback transport (slider click or Cmd+A typing) after an accepted-but-unconfirmed
+                // AX write (`o.receipt == .uncertain`); preserve uncertainty instead of duplicating input (R6-02).
+                if o.receipt == .uncertain {
+                    return o.mode
+                }
+                // When called from `adjust` (`single_step=1`) and the AX write was honored OR visibly moved/quantized
+                // the control value, stop after one attempt so the outer controller inspects the measured readback (R3-22).
+                if step.options?["single_step"] == "1",
+                   o.honored == true || (run.lastShownValue != nil && run.lastShownValue != beforeVal) {
+                    return o.mode
+                }
             }
             if step.action == .set, let r = resolved, let el = r.element, el.role == "AXSlider" {
                 guard let target = Self.parseSliderNumber(value) else {
@@ -1492,7 +1516,7 @@ extension TaskEngine {
                 var mode = try await perform(.click(clickPt)).mode
                 run.stale = true
                 let initialTook = try await valueTook(fingerprint, value, handle: r.handle, run: run, since: clickMark, readbackMs: 150)
-                if initialTook != false { return mode }
+                if initialTook != false || step.options?["single_step"] == "1" { return mode }
                 var shownStr = run.lastShownValue
                 if shownStr == nil, let h = r.handle, let live = await desktop.refresh(h, app: app) {
                     shownStr = TextEntryController.effectiveControlValue(live)
@@ -1603,17 +1627,32 @@ extension TaskEngine {
                    let mode = try await choosePopupItem(r, value: value, fingerprint: fingerprint) {
                     return mode
                 }
+                // Make the post-focus `.setValue` fallbacks mutually exclusive and preserve `.uncertain` receipts
+                // so a web field that is also `typedOnly` never receives two overlapping AX writes (R7-02).
                 if !focused, let el = r.element, let h = r.handle, let snap = run.snapshot, Self.inWebArea(el, snap) {
                     let mark = waits.events(app)
                     let text = step.action == .type ? (el.value ?? "") + value : value
-                    if try await perform(.setValue(h, text)).honored == true, try await valueTook(fingerprint, text, handle: h, run: run, since: mark) != false {
+                    let o = try await perform(.setValue(h, text))
+                    if o.honored == true, try await valueTook(fingerprint, text, handle: h, run: run, since: mark) != false {
                         return .accessibility
                     }
-                }
-                if !focused, typedOnly, let h = r.handle {
-                    let mark = waits.events(app)
-                    if try await perform(.setValue(h, value)).honored == true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark) != false {
+                    if o.honored != true, try await valueTook(fingerprint, text, handle: h, run: run, since: mark) == true {
                         return .accessibility
+                    }
+                    if o.receipt == .uncertain {
+                        return o.mode
+                    }
+                } else if !focused, typedOnly, let h = r.handle {
+                    let mark = waits.events(app)
+                    let o = try await perform(.setValue(h, value))
+                    if o.honored == true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark) != false {
+                        return .accessibility
+                    }
+                    if o.honored != true, try await valueTook(fingerprint, value, handle: h, run: run, since: mark) == true {
+                        return .accessibility
+                    }
+                    if o.receipt == .uncertain {
+                        return o.mode
                     }
                 }
                 guard focused else {
@@ -1621,18 +1660,66 @@ extension TaskEngine {
                     throw DesktopError.failed("\(step.target?.description ?? "the field") did not take keyboard focus, so nothing was typed\(hint)")
                 }
             }
-            if step.action == .set, !selectedCell, resolved?.element != nil {
-                var now = await desktop.focusedElement(app)
-                if now == nil, let look = try? await freshSnapshot(run) { now = Self.focusedElement(look) }
-                guard let now, Self.isTextInput(now) else {
-                    let hint = run.snapshot.flatMap { TargetHints.focusHint(in: $0) } ?? ""
-                    throw DesktopError.failed("\(step.target?.description ?? "the field") did not take the keyboard for typing, so nothing was typed\(hint)")
+            func verifyLiteralFocus(wanted: UIElement) async throws {
+                // Reject geometry-only `sameField` matches: verify the original live handle directly, or require the
+                // live focused element's exact non-empty ref (or a directly owned nested text editor — R23-01, R24-02).
+                if let h = resolved?.handle, let refreshed = await desktop.refresh(h, app: app),
+                   refreshed.focused, Self.isTextInput(refreshed),
+                   refreshed.role == wanted.role, refreshed.identifier == wanted.identifier {
+                    return
                 }
-                if let wanted = resolved?.element, !Self.sameField(now, wanted) {
+                func matches(_ el: UIElement, in snapshot: Snapshot?) -> Bool {
+                    guard Self.isTextInput(el), !wanted.ref.isEmpty else { return false }
+                    if el.ref == wanted.ref && el.role == wanted.role && el.identifier == wanted.identifier { return true }
+                    if el.parentRef == wanted.ref && Self.isTextInput(wanted) {
+                        guard let snapshot else { return true }
+                        return snapshot.element(wanted.ref).map {
+                            $0.role == wanted.role && $0.identifier == wanted.identifier
+                        } ?? false
+                    }
+                    return false
+                }
+                var now = await desktop.focusedElement(app)
+                if let current = now, matches(current, in: nil) { return }
+                let missingOwnership = now.map { Self.isTextInput($0) && $0.parentRef == nil } ?? false
+                if (now == nil || missingOwnership),
+                   let look = try? await freshSnapshot(run), let live = Self.focusedElement(look) {
+                    now = live
+                    if matches(live, in: look) { return }
+                }
+                if let now, Self.isTextInput(now) {
                     throw DesktopError.failed("the keyboard is in \(now.role) \"\((now.label ?? now.value ?? "").prefix(40))\", not in \(step.target?.description ?? "the field"), so nothing was typed")
                 }
+                let hint = run.snapshot.flatMap { TargetHints.focusHint(in: $0) } ?? ""
+                throw DesktopError.failed("\(step.target?.description ?? "the field") did not take the keyboard for typing, so nothing was typed\(hint)")
             }
-            if step.action == .set, !selectedCell { _ = try await perform(.key(KeyCombo(key: "a", modifiers: [.command]))) }
+            // Also reverify live field identity immediately before targeted `.type` on literal-identity targets (which
+            // skip panel routing and may skip `takeKeyboard` when focused in the snapshot — R22-01, R23-01).
+            if (step.action == .set || (step.action == .type && literalTarget)), !selectedCell, let wanted = resolved?.element {
+                if literalTarget {
+                    try await verifyLiteralFocus(wanted: wanted)
+                } else {
+                    var now = await desktop.focusedElement(app)
+                    if now == nil, let look = try? await freshSnapshot(run) { now = Self.focusedElement(look) }
+                    guard let now, Self.isTextInput(now) else {
+                        let hint = run.snapshot.flatMap { TargetHints.focusHint(in: $0) } ?? ""
+                        throw DesktopError.failed("\(step.target?.description ?? "the field") did not take the keyboard for typing, so nothing was typed\(hint)")
+                    }
+                    if !Self.sameField(now, wanted) {
+                        throw DesktopError.failed("the keyboard is in \(now.role) \"\((now.label ?? now.value ?? "").prefix(40))\", not in \(step.target?.description ?? "the field"), so nothing was typed")
+                    }
+                }
+            }
+            if step.taintedText == true, TextEntryController.containsTaintedNavigation(value) {
+                throw DesktopError.refused("tainted value read from the UI contains newline or tab characters and cannot be typed via native keyboard fallback")
+            }
+            if step.action == .set, !selectedCell {
+                _ = try await perform(.key(KeyCombo(key: "a", modifiers: [.command])))
+                // Recheck literal target identity after awaited Command+A, immediately before `.type` (R24-01).
+                if literalTarget, let wanted = resolved?.element {
+                    try await verifyLiteralFocus(wanted: wanted)
+                }
+            }
             let replacing = step.action == .type && resolved == nil ? run.replacing : nil
             let editorHandle = replacing == nil ? nil : run.replacingHandle
             run.replacing = nil
@@ -1781,11 +1868,7 @@ extension TaskEngine {
             try OperationContext.checkLive()
             let launched = try await desktop.launch(step.text ?? app.name)
             if safety.isDenied(launched) { throw DesktopError.refused("\(launched.name) is on the deny list") }
-            run.app = launched
-            if !run.touchedApps.contains(where: { $0.pid == launched.pid }) { run.touchedApps.append(launched) }
-            run.target?.noteTouched(launched)
-            run.target?.app = launched
-            await waits.listen(launched)
+            await applyAppSwitch(to: launched, run: run)
             return nil
         case .activate:
             try OperationContext.checkLive()
@@ -1807,7 +1890,7 @@ extension TaskEngine {
             run.stale = true
             return .accessibility
         case .draw:
-            let (clamped, options) = try Self.drawing(step, resolved: resolved, in: run.snapshot, planning: run.planningSnapshot)
+            let (clamped, options) = try Self.drawing(step, resolved: resolved, in: run.snapshot, planning: run.planningSnapshot, strokes: strokes)
             // When caller leaves `speed` at default, pass `pacingMicros: nil` so the display's native refresh pacing
             // (`EventPoster.strokePacingMicros`, ~8.9 ms @ 120 Hz ProMotion) governs instead of a 12 ms clamp.
             let pacingMicros: Int? = step.options?["speed"] != nil ? Int((options.eventInterval * 1_000_000).rounded()) : nil
@@ -1895,9 +1978,40 @@ extension TaskEngine {
                 shown.set(snap, refs: Set(snap.windows.map(\.ref)), options: SnapshotOptions(), canvas: newFrame)
             }
             return .accessibility
-        case .escalate, .call, .app, .conditional:
+        case .escalate, .call, .app, .conditional, .ensure, .fill, .scan, .adjust:
             return nil
         }
+    }
+
+    /// Resets per-app run state when `.app` or `.launch` transitions to `nextApp`, sharing the complete reset so
+    /// `.launch` never leaves the previous app's planning snapshot, active canvas, or handle cache behind (R3-07).
+    func applyAppSwitch(to nextApp: AppRef, run: Run) async {
+        run.app = nextApp
+        run.hasSwitchedApp = true
+        if !run.touchedApps.contains(where: { $0.pid == nextApp.pid }) { run.touchedApps.append(nextApp) }
+        run.target?.noteTouched(nextApp)
+        run.target?.app = nextApp
+        await waits.listen(nextApp)
+        let recShown = shown.last(nextApp)
+        run.target?.recordShownBefore(recShown, for: nextApp)
+        run.activeCanvas = recShown?.canvas
+        run.planningSnapshot = recShown?.snapshot
+        run.snapshot = nil
+        run.stale = true
+        run.snapshotIsFullWalk = false
+        run.targetHandleCache.removeAll(keepingCapacity: true)
+        run.pendingInput = false
+        run.pendingInputWasBurst = false
+        run.lastActionMode = nil
+        run.lastActionVerified = false
+        run.lastActionEffectApplied = false
+        run.lastStepMayOpenSheet = false
+        run.typingTarget = nil
+        run.replacing = nil
+        run.replacingHandle = nil
+        clearExplicitCoordClick(for: run)
+        run.lastActionEventMark = waits.events(nextApp)
+        run.target?.noteLastAction(mark: run.lastActionEventMark, inputPending: false, mode: nil, verified: false, app: nextApp)
     }
 
 }

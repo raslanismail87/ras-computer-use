@@ -6,8 +6,10 @@ import Testing
     @Test func deterministicReplayNeedsNoModel() async {
         let dir = tempDir()
         defer { try? FileManager.default.removeItem(atPath: dir) }
-        _ = await TaskEngine(desktop: dialogDesktop(), planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
-            .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
+        for _ in 0..<2 {
+            _ = await TaskEngine(desktop: dialogDesktop(), planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
+                .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
+        }
         let planner = FakePlanner([])
         let result = await TaskEngine(desktop: dialogDesktop(), planner: planner, memory: SkillMemory(directory: dir))
             .run(GoalRequest(app: "Fake", goal: "Create document named Sample"))

@@ -432,14 +432,38 @@ public final class WaitHub: @unchecked Sendable {
         return partial
     }
 
+    /// Three-state verdict for deterministic condition evaluation so unreadable UI never collapses into `false`.
+    public enum ConditionVerdict: Equatable, Sendable {
+        case `true`
+        case `false`
+        case unknown(String)
+    }
+
+    /// Evaluates a deterministic condition against the current UI, preserving `.unknown` when the UI was unreadable.
+    public func evaluateVerdict(_ c: Condition, app: AppRef, canvas: CanvasFrame? = nil,
+                                allowSessionWrittenFiles: Bool = false) async -> ConditionVerdict {
+        guard c.isDeterministic else { return .unknown("condition is not deterministic") }
+        var bound: [Int: ElementHandle] = [:]
+        let verdict = await look(c.parts, app: app, bound: &bound, quick: true, everyWindow: false, canvas: canvas,
+                                 allowSessionWrittenFiles: allowSessionWrittenFiles)
+        if verdict.met { return .true }
+        if let why = verdict.unreadable { return .unknown(why) }
+        if !verdict.firm { return .unknown(Self.partialRead) }
+        if let snap = verdict.snapshot {
+            if snap.unanswered { return .unknown(Self.partialRead) }
+            if snap.truncated, let unmet = verdict.unmet,
+               let target = Self.elementTarget(unmet), Self.firstElement(target, snap) == nil {
+                return .unknown(Self.partialRead)
+            }
+        }
+        return .false
+    }
+
     /// One evaluation of a deterministic condition against the current UI. A window missing from a window list that
     /// was cut short counts as absent only after a full snapshot confirmed it, when that absence would make the
     /// condition hold.
     public func evaluate(_ c: Condition, app: AppRef, canvas: CanvasFrame? = nil, allowSessionWrittenFiles: Bool = false) async -> Bool {
-        guard c.isDeterministic else { return false }
-        var bound: [Int: ElementHandle] = [:]
-        return await look(c.parts, app: app, bound: &bound, quick: true, everyWindow: false, canvas: canvas,
-                          allowSessionWrittenFiles: allowSessionWrittenFiles).met
+        await evaluateVerdict(c, app: app, canvas: canvas, allowSessionWrittenFiles: allowSessionWrittenFiles) == .true
     }
 
     /// Evaluates all parts at one instant on at most one snapshot. File and frontmost parts need no UI and go first.
@@ -459,13 +483,20 @@ public final class WaitHub: @unchecked Sendable {
                 let file = await holdsWithoutUI(part, allowSessionWrittenFiles: allowSessionWrittenFiles)
                 if !file.holds { return Verdict(met: false, unmet: part, note: file.note) }
             case .styled(.none, let text, let traits):
-                let style = try? await desktop.textStyle(app, element: nil, text: text)
-                if let style, style.matches(traits) { break }
-                // A trait that cannot be read is told only once every other part has been read: a part that fails wins.
-                if let why = style?.unreadable(traits) { unreadablePart = unreadablePart ?? (part, why); break }
+                do {
+                    let style = try await desktop.textStyle(app, element: nil, text: text)
+                    if style.matches(traits) { break }
+                    // A trait that cannot be read is told only once every other part has been read: a part that fails wins.
+                    if let why = style.unreadable(traits) { unreadablePart = unreadablePart ?? (part, why); break }
+                    return Verdict(met: false, unmet: part)
+                } catch {
+                    unreadablePart = unreadablePart ?? (part, "could not read text style: \(error)")
+                    break
+                }
+            case .check, .all:
                 return Verdict(met: false, unmet: part)
-            case .check, .regionChanged, .all:
-                return Verdict(met: false, unmet: part)
+            case .regionChanged:
+                return Verdict(met: false, unmet: part, unreadable: "region_changed requires a pre-action baseline")
             case .valueEquals, .focused:
                 guard quick, let handle = bound[i], let el = await desktop.refresh(handle, app: app) else {
                     open.append(i)
@@ -521,7 +552,9 @@ public final class WaitHub: @unchecked Sendable {
             }
         }
 
-        guard var snap = try? await desktop.snapshot(app, options: SnapshotOptions(walkAllWindows: everyWindow)) else { return Verdict(met: false, unmet: parts[open[0]]) }
+        guard var snap = try? await desktop.snapshot(app, options: SnapshotOptions(walkAllWindows: everyWindow)) else {
+            return Verdict(met: false, firm: false, unmet: parts[open[0]], unreadable: "could not read the app snapshot")
+        }
         // A default snapshot lists the app's other documents without reading them. An element named by its ref may
         // lie in one of them: absent from this read is then not gone, and not found is not missing, so every window
         // is read before either is concluded. An element named by role or label is looked for where the work is (the
@@ -601,9 +634,11 @@ public final class WaitHub: @unchecked Sendable {
         case .windowAppears, .windowGone:
             return PartOutcome(holds: Self.windowHolds(part, snap))
         case .colorIs(let target, let spec):
-            return PartOutcome(holds: await showsColour(target, spec, in: snap, app: app, canvas: canvas))
+            let res = await showsColour(target, spec, in: snap, app: app, canvas: canvas)
+            return PartOutcome(holds: res.matched, unreadable: res.unreadable)
         case .regionColor(let target, let spec):
-            return PartOutcome(holds: await showsRegionColour(target, spec, in: snap, app: app, canvas: canvas))
+            let res = await showsRegionColour(target, spec, in: snap, app: app, canvas: canvas)
+            return PartOutcome(holds: res.matched, unreadable: res.unreadable)
         case .ocrContains(let target, let text):
             let ocr = await checkOCRContains(target, text, in: snap, app: app, canvas: canvas)
             return PartOutcome(holds: ocr.matched, unreadable: ocr.unreadable)
@@ -612,17 +647,26 @@ public final class WaitHub: @unchecked Sendable {
             return PartOutcome(holds: vm.matched, unreadable: vm.unreadable, note: vm.note)
         case .styled(let target, let text, let traits):
             if let target {
-                if let el = Self.styleSubject(target, text: text, snap),
-                   let style = try? await desktop.textStyle(app, element: ElementHandle(snapshotId: snap.id, ref: el.ref), text: text) {
+                guard let el = Self.styleSubject(target, text: text, snap) else {
+                    return PartOutcome(holds: false, unreadable: "could not resolve target \(target.description) for style check", deferUnreadable: true)
+                }
+                do {
+                    let style = try await desktop.textStyle(app, element: ElementHandle(snapshotId: snap.id, ref: el.ref), text: text)
                     if style.matches(traits) { return PartOutcome(holds: true) }
                     if let why = style.unreadable(traits) { return PartOutcome(holds: false, unreadable: why, deferUnreadable: true) }
+                    return PartOutcome(holds: false)
+                } catch {
+                    return PartOutcome(holds: false, unreadable: "could not read text style: \(error)", deferUnreadable: true)
                 }
-                return PartOutcome(holds: false)
             } else {
-                let style = try? await desktop.textStyle(app, element: nil, text: text)
-                if let style, style.matches(traits) { return PartOutcome(holds: true) }
-                if let why = style?.unreadable(traits) { return PartOutcome(holds: false, unreadable: why, deferUnreadable: true) }
-                return PartOutcome(holds: false)
+                do {
+                    let style = try await desktop.textStyle(app, element: nil, text: text)
+                    if style.matches(traits) { return PartOutcome(holds: true) }
+                    if let why = style.unreadable(traits) { return PartOutcome(holds: false, unreadable: why, deferUnreadable: true) }
+                    return PartOutcome(holds: false)
+                } catch {
+                    return PartOutcome(holds: false, unreadable: "could not read text style: \(error)", deferUnreadable: true)
+                }
             }
         case .all(let cs):
             for sub in cs {
@@ -906,43 +950,56 @@ public final class WaitHub: @unchecked Sendable {
         }
     }
 
-    private func showsColour(_ target: Target, _ spec: String, in snap: Snapshot, app: AppRef, canvas: CanvasFrame? = nil) async -> Bool {
-        guard let parsed = ColourSample.parseSpec(spec), let want = ColourSample.parse(parsed.hex) else { return false }
+    private func showsColour(_ target: Target, _ spec: String, in snap: Snapshot, app: AppRef, canvas: CanvasFrame? = nil) async -> (matched: Bool, unreadable: String?) {
+        guard let parsed = ColourSample.parseSpec(spec), let want = ColourSample.parse(parsed.hex) else { return (false, nil) }
         // A colour well states its colour exactly ("rgb 1 0 0 1"); its few pixels are drawn in the display's space.
         if target.relative == nil, target.canvasTarget == nil, let well = Self.firstElement(target, snap),
            well.role == "AXColorWell", let comp = ColourPanel.components(well.value) {
             if let tol = parsed.deltaE {
-                return ColourSample.matches((comp.r, comp.g, comp.b), want, deltaETolerance: tol) && comp.a > 0.99
+                return (ColourSample.matches((comp.r, comp.g, comp.b), want, deltaETolerance: tol) && comp.a > 0.99, nil)
             }
-            return Self.shows(well.value, parsed.hex)
+            return (Self.shows(well.value, parsed.hex), nil)
         }
         let resolvedCanvas = canvas ?? activeCanvas?(app)
-        guard let region = Self.colourRegionInfo(target, snap, canvas: resolvedCanvas) else { return false }
+        guard let region = Self.colourRegionInfo(target, snap, canvas: resolvedCanvas) else {
+            return (false, "could not resolve target geometry for colour check")
+        }
         // Fast path: GPU-cropped sampleColor when supported by the desktop.
         if let wid = region.windowId, let norm = region.normalizedRect,
            let probe = try? await desktop.sampleColor(windowId: wid, normalizedRect: norm) {
-            return matchesColour(probe.rgb, want, deltaE: parsed.deltaE)
+            return (matchesColour(probe.rgb, want, deltaE: parsed.deltaE), nil)
         }
-        guard let c = await colour(region.rect, window: region.windowId, app: app) else { return false }
-        return matchesColour(c, want, deltaE: parsed.deltaE)
+        guard let c = await colour(region.rect, window: region.windowId, app: app) else {
+            return (false, "could not capture pixels for colour check")
+        }
+        return (matchesColour(c, want, deltaE: parsed.deltaE), nil)
     }
 
-    private func showsRegionColour(_ target: Target, _ spec: String, in snap: Snapshot, app: AppRef, canvas: CanvasFrame? = nil) async -> Bool {
-        guard let parsed = ColourSample.parseSpec(spec), let want = ColourSample.parse(parsed.hex) else { return false }
+    private func showsRegionColour(_ target: Target, _ spec: String, in snap: Snapshot, app: AppRef, canvas: CanvasFrame? = nil) async -> (matched: Bool, unreadable: String?) {
+        guard let parsed = ColourSample.parseSpec(spec), let want = ColourSample.parse(parsed.hex) else { return (false, nil) }
         let resolvedCanvas = canvas ?? activeCanvas?(app)
-        guard let region = Self.colourRegionInfo(target, snap, canvas: resolvedCanvas) else { return false }
+        guard let region = Self.colourRegionInfo(target, snap, canvas: resolvedCanvas) else {
+            return (false, "could not resolve target geometry for colour check")
+        }
         // Fast path: GPU-cropped sampleColor when supported by the desktop.
         if let wid = region.windowId, let norm = region.normalizedRect,
            let probe = try? await desktop.sampleColor(windowId: wid, normalizedRect: norm) {
-            return matchesColour(probe.rgb, want, deltaE: parsed.deltaE)
+            return (matchesColour(probe.rgb, want, deltaE: parsed.deltaE), nil)
         }
-        guard let image = try? await desktop.capture(.window(app, windowId: region.windowId)) else { return false }
-        if let m = RowHighlight.mean(region.rect, image) {
+        guard let image = try? await desktop.capture(.window(app, windowId: region.windowId)) else {
+            return (false, "could not capture window pixels for region colour check")
+        }
+        let m = RowHighlight.mean(region.rect, image)
+        if let m {
             let avg = (r: Int(m[0].rounded()), g: Int(m[1].rounded()), b: Int(m[2].rounded()))
-            if matchesColour(avg, want, deltaE: parsed.deltaE) { return true }
+            if matchesColour(avg, want, deltaE: parsed.deltaE) { return (true, nil) }
         }
-        if let med = ColourSample.median(in: image, rect: region.rect), matchesColour(med, want, deltaE: parsed.deltaE) { return true }
-        return false
+        let med = ColourSample.median(in: image, rect: region.rect)
+        if let med, matchesColour(med, want, deltaE: parsed.deltaE) { return (true, nil) }
+        if m == nil && med == nil {
+            return (false, "captured region contained no sampleable pixels")
+        }
+        return (false, nil)
     }
 
     private func checkOCRContains(_ target: Target?, _ text: String, in snap: Snapshot, app: AppRef, canvas: CanvasFrame? = nil) async -> (matched: Bool, unreadable: String?) {

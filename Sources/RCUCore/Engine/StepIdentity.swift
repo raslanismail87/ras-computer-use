@@ -44,6 +44,12 @@ extension TaskEngine {
         p.steps = steps(p.steps)
         p.handlers = p.handlers.map { Handler(when: $0.when.mapTargets(anchor), steps: steps($0.steps)) }
         p.doneWhen = p.doneWhen?.mapTargets(anchor)
+        if var origin = p.sealedOrigin {
+            origin.steps = steps(origin.steps)
+            origin.handlers = origin.handlers.map { Handler(when: $0.when.mapTargets(anchor), steps: steps($0.steps)) }
+            origin.doneWhen = origin.doneWhen?.mapTargets(anchor)
+            p.sealedOrigin = origin
+        }
         return p
     }
 
@@ -52,6 +58,7 @@ extension TaskEngine {
     /// on. A check keeps the anchor `anchored` gave it.
     static func described(_ p: Program, in s: Snapshot?, now: Snapshot? = nil) -> Program {
         var p = p
+        p.sealedOrigin = nil
         p.steps = p.steps.map { described($0, in: s, now: now) }
         p.handlers = p.handlers.map { Handler(when: $0.when.mapTargets { named($0, in: s, now: now) }, steps: $0.steps.map { described($0, in: s, now: now) }) }
         p.doneWhen = p.doneWhen?.mapTargets { named($0, in: s, now: now) }
@@ -122,6 +129,7 @@ extension TaskEngine {
                 note(s.expect)
                 note(s.guardCondition)
                 if let branch = s.branchSteps { note(branch) }
+                if let entries = s.fillEntries { for e in entries { note(e.target) } }
             }
         }
         note(p.steps)
@@ -154,14 +162,22 @@ extension TaskEngine {
     /// Steps whose action took effect, including those whose expectation was unmet although the app reacted.
     static func performed(_ records: [StepRecord]) -> [StepRecord] { records.filter(tookEffect) }
 
-    static func tookEffect(_ r: StepRecord) -> Bool { r.outcome == "ok" || r.outcome.hasPrefix("ok (") || r.outcome.hasPrefix("unverified") }
+    static func tookEffect(_ r: StepRecord) -> Bool { r.resolvedEffectState.tookEffect }
 
     /// What earlier steps did, in words a plan made from a later screen can follow: a ref names an element of an old
     /// snapshot, so it is replaced by the role and name of the element it acted on.
     static func readable(_ performed: [(step: Step, key: Int, unverified: Bool)], fingerprints: [Int: Fingerprint], params: [String: String],
-                         now: Snapshot? = nil) -> [String] {
-        performed.map { p in
-            var step = p.step.substituting(params)
+                         data: [String: String] = [:], now: Snapshot? = nil) -> [String] {
+        let shouldSub = !(params.isEmpty && data.isEmpty)
+        let baseBytes = shouldSub
+            ? params.values.reduce(0) { $0 + $1.utf8.count }
+                + data.values.reduce(0) { $0 + $1.utf8.count }
+                + performed.reduce(0) { $0 + $1.step.rawTextBytes }
+            : 0
+        var budget = Program.SubstitutionBudget(remaining: Program.maxProgramExpansionBytes + baseBytes)
+        return performed.map { p in
+            // Skip substitution when both maps are empty so already-resolved sealed `{=...}` literals stay untouched (R15-04).
+            var step = shouldSub ? p.step.substituting(params, data: data, budget: &budget) : p.step
             if step.target?.ref != nil, let fp = fingerprints[p.key] { step.target = named(fp, now: now) }
             return PlanDSL_describe(step)
         }

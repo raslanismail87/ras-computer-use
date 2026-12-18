@@ -12,8 +12,10 @@ make plugin
 claude plugin validate plugin/ras-computer-use
 ```
 
-`make plugin` builds the universal binary in `plugin/ras-computer-use/libexec/rcu`. It is a build product and must not be
-committed. Hosts that cache plugin files need their installed copy refreshed after rebuilding.
+`make plugin` builds the Apple silicon (`arm64`) binary in `plugin/ras-computer-use/libexec/rcu`. `make app` builds the
+Apple silicon `.accessory` bundle in `build/RCU.app` (pass `APP_SIGN_ID=...` from the shell for Apple Development /
+Developer ID signing; never commit signing identities or hashes). Both are build products and must not be committed.
+Hosts that cache plugin files need their installed copy refreshed after rebuilding.
 
 `scripts/host-bench` measures the engine across apps of different toolkits with a model as the host
 ([docs/benchmark.md](docs/benchmark.md), "Across toolkits"). Its tasks must stay general: each picks a kind of

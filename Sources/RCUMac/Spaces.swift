@@ -27,6 +27,7 @@ enum Spaces {
     static func follow(pid: pid_t, window: CGWindowID?, name: String) async throws {
         guard let away = away(window: window, among: WindowServer.windows(pid: pid)) else { return }
         try OperationContext.checkLive()
+        try AttentionGate.require(.spaceSwitch, reason: "switch Space for \(name)")
         guard Dock.press(pid: pid) else {
             throw DesktopError.failed("the window of \(name) is on another Space, and the Dock shows no item for \(name) to switch there")
         }

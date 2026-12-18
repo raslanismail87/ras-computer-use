@@ -16,9 +16,23 @@ extension MacDesktop {
             try await holdFocus(for: el, app: app, preference: preference, window: window)
             if AX.actions(el).contains(kAXPressAction as String) {
                 let result = AX.perform(el, kAXPressAction)
-                if result == .success { return done(.accessibility) }
+                if result == .success {
+                    if StageHub.shared.hasSink, let gen = OperationContext.current?.generation, let f = AX.frame(el) {
+                        let wid = window ?? AX.element(el, kAXWindowAttribute).flatMap { AX.windowId($0) }
+                        StageHub.shared.emit(.axPress(opGen: gen, frame: f, windowId: wid))
+                    }
+                    return done(.accessibility)
+                }
+                if AX.isPermissionDenied(result) {
+                    throw DesktopError.permissionMissing("Accessibility denied for \(app.name) (grant \(Permissions.responsibleHost()) access to \(app.bundleId ?? app.name))")
+                }
                 // A press the app may still have performed (it answered late or not at all) is not repeated as a click.
                 if !Self.surelyNotPerformed(result) {
+                    if StageHub.shared.hasSink, let gen = OperationContext.current?.generation {
+                        let wid = window ?? AX.element(el, kAXWindowAttribute).flatMap { AX.windowId($0) }
+                        StageHub.shared.emit(.receiptUncertain(opGen: gen, frame: AX.frame(el),
+                                                               background: !Apps.isFrontmost(app.pid), windowId: wid))
+                    }
                     var o = done(.accessibility, note: "the app did not confirm the press (\(result.rawValue))")
                     o.receipt = .uncertain
                     return o
@@ -35,18 +49,27 @@ extension MacDesktop {
             if AX.string(el, "AXIdentifier") == "PathTextField" {
                 lock.withLock { activePathField[app.pid] = el }
             }
-            if let honored = try await Self.writeValue(value, into: el, prepare: {
+            let writeResult = try await Self.writeValueDetailed(value, into: el, prepare: {
                 try live()
                 try await holdFocus(for: el, app: app, preference: preference, window: window)
-            }) {
-                if honored { return done(.accessibility, honored: true) }
-                // Non-editable AXComboBox (e.g. Qt QComboBox without inner AXTextField): fall back to popup selection.
-                if AX.string(el, kAXRoleAttribute) == "AXComboBox",
+            })
+            switch writeResult {
+            case .matched:
+                return done(.accessibility, honored: true)
+            case .acceptedUnconfirmed, .rejected:
+                // Non-editable AXComboBox (e.g. Qt QComboBox without inner AXTextField): fall back to popup selection
+                // ONLY when the AX write was explicitly rejected (not after an accepted-but-unconfirmed write — R5-09).
+                if writeResult == .rejected,
+                   AX.string(el, kAXRoleAttribute) == "AXComboBox",
                    !AX.elements(el, kAXChildrenAttribute).contains(where: { AX.string($0, kAXRoleAttribute) == "AXTextField" }) {
                     let picked = try await choosePopupItem(value, in: el, app: app, preference: preference, window: window, start: start)
                     if picked.honored == true { return picked }
                 }
-                return done(.accessibility, honored: false)
+                var out = done(.accessibility, honored: false)
+                if writeResult == .acceptedUnconfirmed { out.receipt = .uncertain }
+                return out
+            case .unsupported:
+                break
             }
             if AX.string(el, kAXRoleAttribute) == "AXComboBox",
                !AX.elements(el, kAXChildrenAttribute).contains(where: { AX.string($0, kAXRoleAttribute) == "AXTextField" }) {
@@ -132,6 +155,9 @@ extension MacDesktop {
             let appLevel = !frontmost && !cmd.alternate && !Background.hasWindow(pid: pid) && enabledNow()
             try live()
             if appLevel, preference == .backgroundFirst, AX.perform(el, kAXPressAction) == .success {
+                if StageHub.shared.hasSink, let gen = OperationContext.current?.generation {
+                    StageHub.shared.emitMenuAction(opGen: gen, path: cmd.path, windowId: window)
+                }
                 return done(.accessibility, note: cmd.displayPath)
             }
             if let combo = cmd.shortcut.flatMap(KeyCombo.init(parsing:)), cmd.alternate || (!frontmost && preference == .backgroundFirst) {
@@ -247,6 +273,9 @@ extension MacDesktop {
             }
             if enabledNow() {
                 try press()
+                if StageHub.shared.hasSink, let gen = OperationContext.current?.generation {
+                    StageHub.shared.emitMenuAction(opGen: gen, path: cmd.path, windowId: window)
+                }
                 return done(frontmost ? .accessibility : .foreground, note: note)
             }
             // A command the previous step makes possible (a document still opening) can lag it: wait briefly for it.
@@ -344,7 +373,7 @@ extension MacDesktop {
             }
             // Narrow auto-paste: transparently use atomic `PasteLoan` paste ONLY for non-ASCII/emoji or >= 120-char
             // payloads (preserving secure-field refusal above, clipboard save/restore, and `RCU_NO_AUTO_PASTE=1`).
-            if Pasteboard.shouldAutoPaste(text, navigates: navigates) {
+            if AttentionGate.allowsActive(.pasteboardChange), Pasteboard.shouldAutoPaste(text, navigates: navigates) {
                 return try await performPaste(text, app: app, preference: preference, window: window, start: start)
             }
             // Text inputs take a burst of characters per key event; custom views (keypads, document views, games) read only
@@ -356,6 +385,10 @@ extension MacDesktop {
             // and typing that left it as it was is reported, not trusted. Its first character goes alone and must arrive
             // before the rest is sent, so text aimed at the wrong window costs one stray key, not a line of shortcuts.
             let before = burst ? focusedEl.flatMap { Self.textReading(of: $0, includeValue: includeValue) } : nil
+            if StageHub.shared.hasSink, let gen = OperationContext.current?.generation,
+               let el = focusedEl, let f = AX.frame(el) {
+                StageHub.shared.emit(.textEdit(opGen: gen, frame: f, windowId: window))
+            }
             let focusPoints = focusedEl.flatMap { AX.frame($0) }.map { [$0.center] } ?? []
             var outcome: ActionOutcome?
             for (index, (part, units)) in Self.typingParts(text, probing: before?.element != nil).enumerated() {
@@ -485,15 +518,21 @@ extension MacDesktop {
                 drawFeedback = nil
             }
             let unaddressedBefore = Background.unaddressedPosts
+            Self.emitStagePointer(action, background: true, windowId: target)
             let seen = try await inBackground(app, window: target, around: Self.sample(points), activate: makeKey, knownBounds: targetBounds) { poster, _ in
                 try Self.deliver(action, poster: poster, target: .process(app.pid), windowId: target, dragFeedback: dragFeedback, drawFeedback: drawFeedback)
             }
             let unaddressed = Self.unaddressedNote(Background.unaddressedPosts - unaddressedBefore)
             if let unaddressed { Diagnostics.write("rcu: \(unaddressed) (\(app.name))\n") }
             guard let seen else { return ActionOutcome(mode: .background, durationMs: elapsed(), note: unaddressed) }
+            if !seen, StageHub.shared.hasSink, let gen = OperationContext.current?.generation {
+                StageHub.shared.emit(.receiptUncertain(opGen: gen, frame: Self.gestureEnvelope(points, pad: 12),
+                                                       background: true, windowId: target))
+            }
             let note = [seen ? nil : "no effect of the background pointer input seen yet", unaddressed].compactMap { $0 }.joined(separator: "; ")
             return ActionOutcome(mode: .background, durationMs: elapsed(), note: note.isEmpty ? nil : note, receipt: seen ? .applied : .uncertain)
         }
+        try AttentionGate.require(.physicalCursorMove, reason: "foreground pointer \(kind) on \(app.name)")
         try await yieldToUser()
         try live()
         let wasInFront = Apps.isFrontmost(app.pid)
@@ -503,10 +542,45 @@ extension MacDesktop {
         await Self.waitOnScreen(shownWindow)
         if !wasInFront { await Self.awaitInFront(pid: app.pid, window: shownWindow, at: Array(points.prefix(1))) }
         let dragFeedback = kind == "drag" ? await makeDragFeedback(pid: app.pid, windowId: shownWindow, background: false) : nil
+        if StageHub.shared.hasSink, let env = Self.gestureEnvelope(points, pad: 24) {
+            await StageHub.shared.prepareForegroundGesture(env)
+        }
+        defer { StageHub.shared.finishForegroundGesture() }
+        Self.emitStagePointer(action, background: false, windowId: shownWindow)
         try await EventPoster.shared.run(validate: { try Self.validatePointer(points, app: app, window: window) }) { poster in
             try Self.deliver(action, poster: poster, target: .hid, windowId: nil, dragFeedback: dragFeedback)
         }
         return ActionOutcome(mode: .foreground, durationMs: elapsed())
+    }
+
+    private static func gestureEnvelope(_ points: [ScreenPoint], pad: Double) -> ScreenRect? {
+        guard let first = points.first else { return nil }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in points {
+            if p.x < minX { minX = p.x }; if p.x > maxX { maxX = p.x }
+            if p.y < minY { minY = p.y }; if p.y > maxY { maxY = p.y }
+        }
+        return ScreenRect(x: minX - pad, y: minY - pad, width: max(2, maxX - minX + pad * 2), height: max(2, maxY - minY + pad * 2))
+    }
+
+    private static func emitStagePointer(_ action: PrimitiveAction, background: Bool, windowId: CGWindowID?) {
+        guard StageHub.shared.hasSink, let gen = OperationContext.current?.generation else { return }
+        switch action {
+        case .click(let pt, let button, let count, _):
+            StageHub.shared.emit(.pointerClick(opGen: gen, point: pt, button: button, count: count, background: background, windowId: windowId))
+        case .drag(let pts, _, _, _):
+            if !pts.isEmpty { StageHub.shared.emit(.pointerDrag(opGen: gen, points: pts, background: background, windowId: windowId)) }
+        case .draw(let strokes, _, _):
+            for s in strokes where !s.points.isEmpty {
+                StageHub.shared.emit(.pointerDraw(opGen: gen, points: s.points, pressures: s.pressures, background: background, windowId: windowId))
+            }
+        case .hover(let pt, _):
+            StageHub.shared.emit(.pointerMove(opGen: gen, point: pt, background: background, windowId: windowId))
+        case .scroll(let pt, let dx, let dy, _):
+            StageHub.shared.emit(.pointerScroll(opGen: gen, point: pt, dx: dx, dy: dy, background: background, windowId: windowId))
+        default:
+            break
+        }
     }
 
     /// The most the windows of an app brought to the front are waited for.

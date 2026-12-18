@@ -8,14 +8,16 @@ import RCUServer
 
 final class RCUBackend: ToolBackend, @unchecked Sendable {
     private let engines = CompletableCache<TaskEngine>()
-    /// The tools that drive the UI hold the desktop one at a time; a cancelled call never starts and a finished one cannot act.
-    private let ui = DesktopLease()
+    /// The tools that drive the UI hold the desktop one at a time (shared with CLI via `CrossProcessDesktopLock`);
+    /// a cancelled call never starts and a finished one cannot act.
+    private let ui = Lifecycle.desktopLease
 
     /// Runs UI-driving work as the one operation that holds the desktop. The operation is registered, so a shutdown
     /// revokes it; the call's time budget counts from the moment it has the desktop.
-    private func exclusive<T: Sendable>(_ context: ToolCallContext, _ work: @Sendable () async throws -> T) async throws -> T {
+    private func exclusive<T: Sendable>(_ context: ToolCallContext, attentionGate: AttentionGate? = nil,
+                                        _ work: @Sendable () async throws -> T) async throws -> T {
         if await ui.currentHolder != nil { context.progress("waiting for another call to finish with the desktop") }
-        let operation = OperationContext()
+        let operation = OperationContext(attention: attentionGate ?? AttentionGate(policy: Models.currentAttentionCeiling))
         return try await OperationRegistry.shared.track(operation) {
             try await ui.run(operation) {
                 context.markStarted()
@@ -27,12 +29,14 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
     /// Created on first use so the server answers the handshake immediately, and once more on the first call after a
     /// model key became available to an engine made without one.
     var engine: TaskEngine {
-        engines.value(isComplete: { $0.planner != nil }, canComplete: { (try? Models.client()) != nil }, make: {
-            let client = Models.warmClient()
-            let judge = JudgeFactory.makeJudge(remoteClient: client)
+        engines.value(isComplete: { $0.planner != nil }, canComplete: { Models.clientOrNil() != nil && Models.currentCeiling.disclosure == .full }, make: {
+            let ceiling = Models.currentCeiling
+            let client = ceiling.allowsRemoteInference ? Models.warmClient() : Models.clientOrNil()
+            let allowFull = ceiling.disclosure == .full
+            let judge = allowFull ? JudgeFactory.makeJudge(remoteClient: client) : nil
             let healer = JudgeFactory.makeHealer()
             let session = client?.sessionId ?? "rcu"
-            return TaskEngine(desktop: desktop, planner: client.map { ModelPlanner(client: $0) },
+            return TaskEngine(desktop: desktop, planner: allowFull ? client.map { ModelPlanner(client: $0) } : nil,
                               grounder: judge.map { MarkGrounder(desktop: desktop, judge: $0, sessionId: session) },
                               checker: judge.map { DecisionScreenChecker(desktop: desktop, judge: $0, sessionId: session) },
                               memory: SkillMemory(directory: SkillMemory.defaultDirectory),
@@ -71,26 +75,70 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
             default: throw DesktopError.unsupported("unknown tool \(tool)")
             }
         } catch let DesktopError.permissionMissing(detail) {
-            return permissionMissingResult(detail: detail)
+            return await permissionMissingResult(detail: detail, appQuery: a["app"]?.string, context: context,
+                                                 attention: a["attention"]?.string.flatMap(AttentionPolicy.parse))
         }
     }
 
-    func permissionMissingResult(detail: String) -> ToolResult {
-        let report = Permissions.report()
+    func permissionMissingResult(detail: String, appQuery: String? = nil,
+                                 context: ToolCallContext? = nil,
+                                 attention: AttentionPolicy? = nil,
+                                 attentionBudget: AttentionBudget? = nil,
+                                 attentionGate: AttentionGate? = nil) async -> ToolResult {
+        let targetBundleId = appQuery.flatMap { q in q.contains(".") ? q : nil }
+        let resolvedBundle: String?
+        if let targetBundleId {
+            resolvedBundle = targetBundleId
+        } else if let appQuery {
+            resolvedBundle = (try? await desktop.resolveApp(appQuery))?.bundleId
+        } else {
+            resolvedBundle = nil
+        }
+        let report = Permissions.report(forBundleId: resolvedBundle)
         let lower = detail.lowercased()
         let missingAX = !report.accessibility || lower.contains("accessibility")
         let missingSR = !report.screenRecording || lower.contains("screen recording")
-        let outcome = Permissions.promptAndOpenSettings(
-            missingAccessibility: missingAX,
-            missingScreenRecording: missingSR
-        )
+        let effectiveAttention = Models.currentAttentionCeiling.mostRestrictive(with: attention ?? .backgroundFirst)
+        let gate = attentionGate ?? AttentionGate.scoped(policy: effectiveAttention, budget: attentionBudget)
+        // Suppress automatic permission prompts / System Settings activation under `strict_background`, exhausted
+        // foreground attention ledger, cancellation, or when called without a `ToolCallContext` (R3-13, R5-11).
+        var outcome: Permissions.PromptOutcome?
+        if effectiveAttention != .strictBackground, gate.allows(.foregroundActivation), !Task.isCancelled {
+            let promptBlock: @Sendable () -> Permissions.PromptOutcome = {
+                if missingAX, !missingSR, let resolvedBundle {
+                    return Permissions.promptAccessibility(forBundleId: resolvedBundle)
+                }
+                return Permissions.promptAndOpenSettings(
+                    missingAccessibility: missingAX,
+                    missingScreenRecording: missingSR
+                )
+            }
+            if OperationContext.current != nil {
+                outcome = AttentionGate.$current.withValue(gate) {
+                    promptBlock()
+                }
+            } else if let context {
+                outcome = try? await exclusive(context, attentionGate: gate) {
+                    guard !Task.isCancelled, OperationContext.current?.signal.isRevoked != true else {
+                        return Permissions.PromptOutcome(host: Permissions.hostInfo(),
+                                                         missingAccessibility: missingAX,
+                                                         missingScreenRecording: missingSR,
+                                                         suppressed: true)
+                    }
+                    return AttentionGate.$current.withValue(gate) {
+                        promptBlock()
+                    }
+                }
+            }
+        }
+        let host = outcome?.host ?? Permissions.hostInfo()
         return GoalPresentation.permissionMissing(
             detail: detail,
-            hostName: outcome.host.name,
-            hostBundlePath: outcome.host.bundlePath,
+            hostName: host.name,
+            hostBundlePath: host.bundlePath,
             missingAccessibility: missingAX,
             missingScreenRecording: missingSR,
-            openedPane: outcome.openedPane
+            openedPane: outcome?.openedPane
         )
     }
 
@@ -108,19 +156,34 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
     }
 
     private func doGoal(_ a: [String: JSONValue], _ context: ToolCallContext) async -> ToolResult {
-        let request: GoalRequest
-        do { request = try GoalArguments.goal(a) } catch { return .text("error: invalid arguments: \(error)", isError: true) }
+        var parsedRequest: GoalRequest
+        do { parsedRequest = try GoalArguments.goal(a) } catch { return .text("error: invalid arguments: \(error)", isError: true) }
+        parsedRequest.privacy = Models.currentCeiling
+        if parsedRequest.privacy.disclosure == .structural {
+            return .text("error: `do` planning is disabled under structural disclosure policy", isError: true)
+        }
+        let request = parsedRequest
         let engine = self.engine
+        let gate = AttentionGate.scoped(
+            policy: Models.currentAttentionCeiling.mostRestrictive(with: request.attention ?? .backgroundFirst),
+            budget: request.attentionBudget
+        )
         Models.keepWarm()
         let result: GoalResult
         do {
-            result = try await exclusive(context) { await engine.run(request) { context.progress($0) } }
+            result = try await exclusive(context, attentionGate: gate) { await engine.run(request) { context.progress($0) } }
         } catch let DesktopError.permissionMissing(detail) {
-            return permissionMissingResult(detail: detail)
+            return await permissionMissingResult(detail: detail, appQuery: request.app, context: context,
+                                                 attention: request.attention, attentionBudget: request.attentionBudget,
+                                                 attentionGate: gate)
         } catch {
             return GoalPresentation.notStarted(error)
         }
-        if let detail = permissionMissingDetail(in: result) { return permissionMissingResult(detail: detail) }
+        if let detail = permissionMissingDetail(in: result) {
+            return await permissionMissingResult(detail: detail, appQuery: request.app, context: context,
+                                                 attention: request.attention, attentionBudget: request.attentionBudget,
+                                                 attentionGate: gate)
+        }
         return await present(result, app: request.app, image: false, context)
     }
 
@@ -141,12 +204,19 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
             programText: a["program"]?.string,
             fromFile: a["program"] == nil && a["program_file"]?.string != nil
         )
-        let call: GoalArguments.Act
-        do { call = try GoalArguments.act(a, read: Models.readFile, atlasMacros: atlasMacros) } catch { return .text("error: invalid arguments: \(error)", isError: true) }
+        let targetBundleId = atlasMacros.isEmpty ? nil : (try? await desktop.resolveApp(a["app"]?.string))?.bundleId
+        var parsedCall: GoalArguments.Act
+        do { parsedCall = try GoalArguments.act(a, read: Models.readFile, atlasMacros: atlasMacros, targetBundleId: targetBundleId) } catch { return .text("error: invalid arguments: \(error)", isError: true) }
+        parsedCall.request.privacy = Models.currentCeiling
+        let call = parsedCall
         let engine = self.engine
+        let gate = AttentionGate.scoped(
+            policy: Models.currentAttentionCeiling.mostRestrictive(with: call.request.attention ?? .backgroundFirst),
+            budget: call.request.attentionBudget
+        )
         let outcome: ActOutcome
         do {
-            outcome = try await exclusive(context) {
+            outcome = try await exclusive(context, attentionGate: gate) {
                 var baseline: VisualDiffBaseline?
                 if call.imageMode == .diff,
                    let preTarget = try? await desktop.resolveApp(call.request.app),
@@ -178,11 +248,17 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                 return ActOutcome(result: result, image: pic.image, visualDiff: pic.visualDiff)
             }
         } catch let DesktopError.permissionMissing(detail) {
-            return permissionMissingResult(detail: detail)
+            return await permissionMissingResult(detail: detail, appQuery: call.request.app, context: context,
+                                                 attention: call.request.attention, attentionBudget: call.request.attentionBudget,
+                                                 attentionGate: gate)
         } catch {
             return GoalPresentation.notStarted(error)
         }
-        if let detail = permissionMissingDetail(in: outcome.result) { return permissionMissingResult(detail: detail) }
+        if let detail = permissionMissingDetail(in: outcome.result) {
+            return await permissionMissingResult(detail: detail, appQuery: call.request.app, context: context,
+                                                 attention: call.request.attention, attentionBudget: call.request.attentionBudget,
+                                                 attentionGate: gate)
+        }
         return GoalPresentation.toolResult(outcome.result, image: outcome.image, visualDiff: outcome.visualDiff)
     }
 

@@ -1,6 +1,15 @@
 import Foundation
 
 public enum TextEntryController {
+    /// True when `text` contains any tab or newline character/scalar (including CRLF grapheme clusters `\r\n`,
+    /// CR, LF, VT, FF, NEL, LS, PS), matching native keyboard delivery's `c == "\t" || c.isNewline`.
+    public static func containsTaintedNavigation(_ text: String) -> Bool {
+        text.contains { $0 == "\t" || $0.isNewline } || text.unicodeScalars.contains { s in
+            s == "\t" || s == "\n" || s == "\r" || s == "\u{000B}" || s == "\u{000C}"
+                || s == "\u{0085}" || s == "\u{2028}" || s == "\u{2029}"
+        }
+    }
+
     /// Effective displayed value of a control: Qt `AXComboBox` and some `AXPopUpButton` controls report their active
     /// selection in `title` while leaving `value` empty/nil.
     public static func effectiveControlValue(_ el: UIElement) -> String? {
@@ -147,8 +156,8 @@ extension TaskEngine {
     static func trailingKeys(_ text: String) -> [KeyCombo] {
         var keys: [KeyCombo] = []
         for c in text.reversed() {
-            guard c == "\n" || c == "\t" else { break }
-            keys.insert(KeyCombo(key: c == "\n" ? "return" : "tab"), at: 0)
+            guard c.isNewline || c == "\t" else { break }
+            keys.insert(KeyCombo(key: c == "\t" ? "tab" : "return"), at: 0)
         }
         return keys
     }
@@ -325,30 +334,28 @@ extension TaskEngine {
         var current = text
         // 1. Evaluate `{=...}` expressions whose tainted variable references all carry `:number`.
         if current.contains("{="), current.contains(":number}") {
-            var out = current
-            var searchFrom = out.startIndex
-            while searchFrom < out.endIndex, let open = out.range(of: "{=", range: searchFrom..<out.endIndex) {
-                // Find matching closing brace for this `{=...}` (accounting for nested `{var:number}`).
-                var depth = 0
-                var idx = open.lowerBound
-                var closeEnd: String.Index?
-                while idx < out.endIndex {
-                    let ch = out[idx]
-                    if ch == "{" { depth += 1 }
-                    else if ch == "}" {
-                        depth -= 1
-                        if depth == 0 {
-                            closeEnd = out.index(after: idx)
-                            break
-                        }
-                    }
-                    idx = out.index(after: idx)
+            let braceMap = Program.matchingBraceMap(in: current)
+            try Task.checkCancellation()
+            var out = ""
+            out.reserveCapacity(current.utf8.count)
+            var searchFrom = current.startIndex
+            var iter = 0
+            while searchFrom < current.endIndex, let open = current.range(of: "{=", range: searchFrom..<current.endIndex) {
+                iter &+= 1
+                if (iter & 0x3FF) == 0 { try Task.checkCancellation() }
+                guard let end = braceMap[open.lowerBound] else {
+                    out.append(contentsOf: current[searchFrom..<open.upperBound])
+                    searchFrom = open.upperBound
+                    continue
                 }
-                guard let end = closeEnd else { break }
-                let exprBody = String(out[open.upperBound..<out.index(before: end)])
+                let exprBody = String(current[open.upperBound..<current.index(before: end)])
                 guard exprBody.contains(":number}") else {
+                    out.append(contentsOf: current[searchFrom..<end])
                     searchFrom = end
                     continue
+                }
+                if exprBody.utf8.count > Program.maxArithmeticExpressionBytes {
+                    throw DesktopError.failed("numeric expression exceeded maximum expansion size")
                 }
                 let nsBody = exprBody as NSString
                 var numericExpr = exprBody
@@ -362,15 +369,19 @@ extension TaskEngine {
                         throw DesktopError.failed("tainted variable {\(name)} (\"\(Self.quoted(rawVal))\") does not contain a valid number for {=\(exprBody)}")
                     }
                     numericExpr = (numericExpr as NSString).replacingCharacters(in: m.range, with: Arithmetic.format(decimal))
+                    if numericExpr.utf8.count > Program.maxArithmeticExpressionBytes {
+                        throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+                    }
                     matchedAny = true
                 }
                 guard matchedAny, let result = Arithmetic.evaluate(numericExpr) else {
                     throw DesktopError.failed("could not evaluate numeric expression {=\(exprBody)}")
                 }
-                let formatted = Arithmetic.format(result)
-                out.replaceSubrange(open.lowerBound..<end, with: formatted)
-                searchFrom = out.index(open.lowerBound, offsetBy: formatted.count)
+                out.append(contentsOf: current[searchFrom..<open.lowerBound])
+                out.append(Arithmetic.format(result))
+                searchFrom = end
             }
+            out.append(contentsOf: current[searchFrom...])
             current = out
         }
         // 2. Standalone `{var:number}` extractions.
@@ -391,39 +402,316 @@ extension TaskEngine {
         return Program.substituteTainted(current, tainted)
     }
 
+    /// Single-pass provenance-preserving substitution: when caller `data` (inputs/params) contain `{`, scans the
+    /// original `template` so literal braces inside caller data are NEVER re-scanned as tainted `{read}` placeholders.
+    private static func resolveTaintedText(_ resolvedText: String, template: String?, data: [String: String],
+                                           tainted: [String: String]) throws -> (text: String, didTaint: Bool) {
+        let hasDataBraces = !data.isEmpty && data.values.contains { $0.contains("{") }
+        guard hasDataBraces, let template, template.contains("{") else {
+            if let template, template.contains("{=") {
+                try verifyTrustedExpressions(in: template, data: data)
+            }
+            let sub = try substituteTaintedData(resolvedText, tainted: tainted)
+            return (sub, sub != resolvedText)
+        }
+        let braceMap = Program.matchingBraceMap(in: template)
+        try Task.checkCancellation()
+        if template.contains("{=") {
+            try verifyTrustedExpressions(in: template, data: data, braceMap: braceMap)
+        }
+        return try reconstructTrustedSegment(template, range: template.startIndex..<template.endIndex,
+                                             braceMap: braceMap, data: data, tainted: tainted, depth: 0)
+    }
+
+    /// Linear-time, nested-expression-aware reconstruction for trusted templates when caller `data` carries literal
+    /// braces: uses a precomputed `braceMap` so unmatched `{` never causes quadratic scans, seals `data` values
+    /// verbatim (never recursing into caller data), and descends into literal surrounding brace groups (such as
+    /// `{"total":{=n+1}}`) so mixed tainted templates keep evaluated expressions (R12-03, R13-04).
+    private static func reconstructTrustedSegment(
+        _ template: String,
+        range: Range<String.Index>,
+        braceMap: [String.Index: String.Index],
+        data: [String: String],
+        tainted: [String: String],
+        depth: Int
+    ) throws -> (text: String, didTaint: Bool) {
+        guard depth <= 32 else {
+            throw DesktopError.failed("nested brace depth exceeded while resolving text")
+        }
+        var out = ""
+        var didTaint = false
+        var cursor = range.lowerBound
+        var iter = 0
+        while cursor < range.upperBound {
+            iter &+= 1
+            if (iter & 0x3FF) == 0 { try Task.checkCancellation() }
+            guard let open = template[cursor..<range.upperBound].firstIndex(of: "{") else {
+                out.append(contentsOf: template[cursor..<range.upperBound])
+                break
+            }
+            out.append(contentsOf: template[cursor..<open])
+            guard let end = braceMap[open], end <= range.upperBound else {
+                // Unmatched literal `{`: emit it and continue scanning so subsequent expressions/placeholders resolve.
+                out.append("{")
+                cursor = template.index(after: open)
+                continue
+            }
+            let innerRange = template.index(after: open)..<template.index(before: end)
+            let innerSlice = template[innerRange]
+            if innerSlice.first != "=", innerSlice.contains("{") {
+                let nested = try reconstructTrustedSegment(template, range: innerRange, braceMap: braceMap,
+                                                           data: data, tainted: tainted, depth: depth + 1)
+                out.append("{")
+                out.append(nested.text)
+                out.append("}")
+                if nested.didTaint { didTaint = true }
+                cursor = end
+                continue
+            }
+            if innerSlice.first == "=", template[open..<end].utf8.count > Program.maxArithmeticExpressionBytes {
+                throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+            }
+            let token = String(template[open..<end])
+            let inner = String(innerSlice)
+            if let literal = data[inner] {
+                out.append(literal)
+            } else if inner.hasSuffix(":name"), let literal = data[String(inner.dropLast(5))] {
+                out.append((literal as NSString).lastPathComponent)
+            } else if inner.hasPrefix("="), inner.contains(":number}") {
+                // Bind strictly identifier-named, strictly numeric trusted `data` placeholders and reduce nested
+                // trusted arithmetic subexpressions using the shared helper and strict pass/size bounds (checked
+                // before expansion even when `numericOnly` is empty — R6-13, R7-09, R8-04, R9-04).
+                var boundToken = token
+                let maxPasses = 8
+                let maxBytes = Program.maxArithmeticExpressionBytes
+                if boundToken.utf8.count > maxBytes {
+                    throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+                }
+                let numericOnly = Program.numericIdentifierBindings(data)
+                if !numericOnly.isEmpty {
+                    for (k, v) in numericOnly {
+                        boundToken = try replaceBounded(boundToken, target: "{\(k)}", with: v, maxBytes: maxBytes)
+                    }
+                    // Repeat innermost bare-identifier substitution + reduction with hard bounds on passes and size.
+                    for _ in 0..<maxPasses {
+                        try Task.checkCancellation()
+                        let before = boundToken
+                        let exprCountBefore = boundToken.components(separatedBy: "{=").count
+                        let sub = Program.substituteNumericIdentifiers(in: boundToken, numbers: numericOnly)
+                        if sub.exceededLimit || sub.text.utf8.count > maxBytes {
+                            throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+                        }
+                        boundToken = sub.text
+                        boundToken = Arithmetic.substitute(boundToken, maxExpressionBytes: maxBytes)
+                        if boundToken.utf8.count > maxBytes {
+                            throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+                        }
+                        let exprCountAfter = boundToken.components(separatedBy: "{=").count
+                        if boundToken == before || exprCountAfter >= exprCountBefore { break }
+                    }
+                } else {
+                    boundToken = Arithmetic.substitute(boundToken, maxExpressionBytes: maxBytes)
+                }
+                let eval = try substituteTaintedData(boundToken, tainted: tainted)
+                out.append(eval)
+                if eval != token { didTaint = true }
+            } else if inner.hasPrefix("=") {
+                // Evaluate ordinary arithmetic over trusted caller parameters with per-expression size and
+                // resolution checks so oversized or unresolved expressions never reach text delivery (R5-15, R10-03).
+                out.append(try evaluateTrustedExpression(token, data: data))
+            } else if inner.hasSuffix(":number") {
+                let name = String(inner.dropLast(7))
+                if let rawVal = tainted[name] {
+                    guard let decimal = extractTaintedNumber(rawVal) else {
+                        throw DesktopError.failed("tainted variable {\(name)} (\"\(Self.quoted(rawVal))\") does not contain a valid number")
+                    }
+                    out.append(Arithmetic.format(decimal))
+                    didTaint = true
+                } else {
+                    out.append(token)
+                }
+            } else if let rawVal = tainted[inner] {
+                out.append(rawVal)
+                didTaint = true
+            } else {
+                out.append(token)
+            }
+            cursor = end
+        }
+        return (out, didTaint)
+    }
+
+    private static func replaceBounded(_ s: String, target: String, with replacement: String, maxBytes: Int) throws -> String {
+        guard s.contains(target) else { return s }
+        var out = ""
+        out.reserveCapacity(min(maxBytes, s.utf8.count))
+        var cursor = s.startIndex
+        while cursor < s.endIndex, let r = s.range(of: target, range: cursor..<s.endIndex) {
+            let prefix = s[cursor..<r.lowerBound]
+            if out.utf8.count + prefix.utf8.count + replacement.utf8.count > maxBytes {
+                throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+            }
+            out.append(contentsOf: prefix)
+            out.append(replacement)
+            cursor = r.upperBound
+        }
+        let tail = s[cursor...]
+        if out.utf8.count + tail.utf8.count > maxBytes {
+            throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+        }
+        out.append(contentsOf: tail)
+        return out
+    }
+
+    private static func evaluateTrustedExpression(_ token: String, data: [String: String]) throws -> String {
+        let maxBytes = Program.maxArithmeticExpressionBytes
+        if token.utf8.count > maxBytes {
+            throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+        }
+        // Incrementally expand `{k}` / `{k:name}` placeholders with a running byte limit so braced numeric
+        // operands (e.g. 500× `{n}`) cannot bypass `maxBytes` or allocate an oversized string (R11-02).
+        let ns = token as NSString
+        var expanded = ""
+        expanded.reserveCapacity(token.utf8.count)
+        var at = 0
+        for m in Program.placeholder.matches(in: token, range: NSRange(location: 0, length: ns.length)) {
+            let name = ns.substring(with: m.range(at: 1))
+            let key = data[name] != nil ? name : (name.hasSuffix(":name") ? String(name.dropLast(5)) : name)
+            guard var val = data[key] else { continue }
+            if key != name { val = (val as NSString).lastPathComponent }
+            if val.contains("{") || val.contains("}") {
+                throw DesktopError.failed("could not evaluate numeric expression \(String(token.prefix(64)))")
+            }
+            let prefix = ns.substring(with: NSRange(location: at, length: m.range.location - at))
+            if expanded.utf8.count + prefix.utf8.count + val.utf8.count > maxBytes {
+                throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+            }
+            expanded += prefix + val
+            at = m.range.location + m.range.length
+        }
+        let tail = ns.substring(from: at)
+        if expanded.utf8.count + tail.utf8.count > maxBytes {
+            throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+        }
+        expanded += tail
+
+        if !data.isEmpty {
+            let sub = Program.substituteNumericIdentifiers(in: expanded) { data[$0] }
+            if sub.exceededLimit || sub.text.utf8.count > maxBytes {
+                throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+            }
+            expanded = sub.text
+        }
+        let eval = Arithmetic.substitute(expanded, maxExpressionBytes: maxBytes)
+        if eval.contains("{=") {
+            throw DesktopError.failed("could not evaluate numeric expression \(String(token.prefix(64)))")
+        }
+        return eval
+    }
+
+    /// Scans trusted `template` for `{=...}` openings at ANY nesting depth (including inside literal JSON braces),
+    /// validating per-expression expanded size and resolution in linear O(n) time without touching caller `data`
+    /// literals (R10-03, R11-03, R13-04).
+    private static func verifyTrustedExpressions(
+        in template: String,
+        data: [String: String],
+        braceMap precomputed: [String.Index: String.Index]? = nil
+    ) throws {
+        let braceMap = precomputed ?? Program.matchingBraceMap(in: template)
+        try Task.checkCancellation()
+        var searchFrom = template.startIndex
+        var iter = 0
+        while searchFrom < template.endIndex, let open = template.range(of: "{=", range: searchFrom..<template.endIndex) {
+            iter &+= 1
+            if (iter & 0x3FF) == 0 { try Task.checkCancellation() }
+            guard let end = braceMap[open.lowerBound] else {
+                searchFrom = open.upperBound
+                continue
+            }
+            let tokenSlice = template[open.lowerBound..<end]
+            if tokenSlice.utf8.count > Program.maxArithmeticExpressionBytes {
+                throw DesktopError.failed("numeric expression exceeded maximum expansion size")
+            }
+            let token = String(tokenSlice)
+            if !token.contains(":number}") {
+                _ = try evaluateTrustedExpression(token, data: data)
+            }
+            searchFrom = end
+        }
+    }
+
     /// Applies safe substitution of tainted UI values captured via `read T -> {var}` ONLY to allowed data sinks
     /// (`type`/`paste`/`set` text and `value`/`contains`/`ocr_contains` expectations). Supports literal `{var}`,
     /// strict numeric extraction `{var:number}`, and numeric-only `{={a:number} + {b:number}}` expressions.
-    /// Never substitutes into `key`/`menu`/`launch`/`app`/`call`/file paths, and rejects `/` or `..` inside file panels.
-    static func applyingTainted(_ step: Step, tainted: [String: String], inPanel: Bool) throws -> Step {
-        guard !tainted.isEmpty else { return step }
-        var out = step
-        if [.type, .paste, .set].contains(step.action), let text = step.text, text.contains("{") {
-            let substituted = try substituteTaintedData(text, tainted: tainted)
-            if substituted != text {
-                if inPanel {
-                    // Reject any tainted value containing path separators or traversal inside a save/open panel.
-                    for (name, val) in tainted where text.contains("{\(name)}") {
-                        if val.contains("/") || val.contains("..") {
-                            throw DesktopError.refused("tainted value {\(name)} read from the UI contains '/' or '..' and cannot be entered into a file panel")
-                        }
-                    }
+    /// Never substitutes into `key`/`menu`/`launch`/`app`/`call`/file paths, validates the final assembled string for
+    /// `/` or `..` inside file panels, and preserves placeholder provenance against braces inside caller `inputs`.
+    static func applyingTainted(_ step: Step, tainted: [String: String], inPanel: Bool,
+                                sourceStep: Step? = nil, inputs: [String: String] = [:]) throws -> Step {
+        if tainted.isEmpty {
+            // Even without tainted `read` variables, reject oversized or unresolved trusted `{=...}` expressions
+            // before text delivery (R10-03).
+            if [.type, .paste, .set].contains(step.action), let tmpl = sourceStep?.text, tmpl.contains("{=") {
+                try verifyTrustedExpressions(in: tmpl, data: inputs)
+            }
+            if step.action == .fill, let srcEntries = sourceStep?.fillEntries {
+                for e in srcEntries where e.value.contains("{=") {
+                    try verifyTrustedExpressions(in: e.value, data: inputs)
                 }
-                out.text = substituted
+            }
+            return step
+        }
+        var out = step
+        if [.type, .paste, .set].contains(step.action), let text = step.text,
+           text.contains("{") || (sourceStep?.text?.contains("{") == true) {
+            let res = try resolveTaintedText(text, template: sourceStep?.text, data: inputs, tainted: tainted)
+            if res.didTaint {
+                if inPanel && (res.text.contains("/") || res.text.contains("..")) {
+                    throw DesktopError.refused("assembled tainted value contains '/' or '..' and cannot be entered into a file panel")
+                }
+                out.text = res.text
+                out.taintedText = true
             }
         }
-        func subCondition(_ c: Condition) throws -> Condition {
+        if step.action == .fill, var entries = step.fillEntries {
+            for i in entries.indices {
+                let raw = entries[i].value
+                let tmpl = sourceStep?.fillEntries.flatMap { i < $0.count ? $0[i].value : nil }
+                guard raw.contains("{") || (tmpl?.contains("{") == true) else { continue }
+                let res = try resolveTaintedText(raw, template: tmpl, data: inputs, tainted: tainted)
+                if res.didTaint {
+                    if inPanel && (res.text.contains("/") || res.text.contains("..")) {
+                        throw DesktopError.refused("assembled tainted fill value contains '/' or '..' and cannot be entered into a file panel")
+                    }
+                    entries[i].value = res.text
+                    out.taintedText = true
+                }
+            }
+            out.fillEntries = entries
+        }
+        func subCondition(_ c: Condition, _ src: Condition?) throws -> Condition {
             switch c {
-            case .valueEquals(let t, let v): return .valueEquals(t, try substituteTaintedData(v, tainted: tainted))
-            case .contains(let t, let v): return .contains(t, try substituteTaintedData(v, tainted: tainted))
-            case .ocrContains(let t, let v): return .ocrContains(t, try substituteTaintedData(v, tainted: tainted))
-            case .all(let cs): return .all(try cs.map(subCondition))
-            case .any(let cs): return .any(try cs.map(subCondition))
-            case .not(let inner): return .not(try subCondition(inner))
+            case .valueEquals(let t, let v):
+                let tmpl: String? = if case .valueEquals(_, let sv) = src { sv } else { nil }
+                return .valueEquals(t, try resolveTaintedText(v, template: tmpl, data: inputs, tainted: tainted).text)
+            case .contains(let t, let v):
+                let tmpl: String? = if case .contains(_, let sv) = src { sv } else { nil }
+                return .contains(t, try resolveTaintedText(v, template: tmpl, data: inputs, tainted: tainted).text)
+            case .ocrContains(let t, let v):
+                let tmpl: String? = if case .ocrContains(_, let sv) = src { sv } else { nil }
+                return .ocrContains(t, try resolveTaintedText(v, template: tmpl, data: inputs, tainted: tainted).text)
+            case .all(let cs):
+                let srcs: [Condition]? = if case .all(let scs) = src, scs.count == cs.count { scs } else { nil }
+                return .all(try cs.enumerated().map { try subCondition($1, srcs?[$0]) })
+            case .any(let cs):
+                let srcs: [Condition]? = if case .any(let scs) = src, scs.count == cs.count { scs } else { nil }
+                return .any(try cs.enumerated().map { try subCondition($1, srcs?[$0]) })
+            case .not(let inner):
+                let sInner: Condition? = if case .not(let si) = src { si } else { nil }
+                return .not(try subCondition(inner, sInner))
             default: return c
             }
         }
-        out.expect = try out.expect.map(subCondition)
+        out.expect = try out.expect.map { try subCondition($0, sourceStep?.expect) }
         return out
     }
 }

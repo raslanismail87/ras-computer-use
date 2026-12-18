@@ -113,7 +113,7 @@ import Testing
         var skill = Skill(id: "export", app: "com.example.fake", appVersion: "1.0", language: TaskEngine.language, template: "Export the report to {path}",
                           program: program, fingerprints: [1: Resolver.fingerprint(of: button, in: recorded), 2: Resolver.fingerprint(of: field, in: recorded),
                                                            3: Resolver.fingerprint(of: save, in: recorded)],
-                          uses: 1, successes: 1, created: Date(), lastUsed: Date())
+                          uses: 2, successes: 2, created: Date(), lastUsed: Date())
         skill.version = SkillMemory.currentVersion
         let dir = tempDir()
         SkillMemory(directory: dir).save(skill)
@@ -152,7 +152,7 @@ import Testing
                               Step(id: 2, action: .press, target: Target(ref: "e9"), expect: .fileExists("{path}")),
                           ], doneWhen: .fileExists("{path}")),
                           fingerprints: [1: Resolver.fingerprint(of: button, in: recorded), 2: Resolver.fingerprint(of: gone, in: recorded)],
-                          uses: 1, successes: 1, created: Date(), lastUsed: Date())
+                          uses: 2, successes: 2, created: Date(), lastUsed: Date())
         skill.version = SkillMemory.currentVersion
         let dir = tempDir()
         SkillMemory(directory: dir).save(skill)

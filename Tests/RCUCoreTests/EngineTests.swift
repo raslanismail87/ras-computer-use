@@ -88,21 +88,27 @@ func dialogProgram() -> Program {
         let first = await TaskEngine(desktop: d, planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
             .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
         #expect(first.status == .succeeded)
-        let d2 = dialogDesktop()
-        let planner2 = FakePlanner([])
-        let second = await TaskEngine(desktop: d2, planner: planner2, memory: SkillMemory(directory: dir))
+        // A single verified run produces a candidate; a second independent verified run promotes it to verified.
+        let second = await TaskEngine(desktop: dialogDesktop(), planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
+            .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
+        #expect(second.status == .succeeded && second.skill?.replayed != true)
+        let d3 = dialogDesktop()
+        let planner3 = FakePlanner([])
+        let third = await TaskEngine(desktop: d3, planner: planner3, memory: SkillMemory(directory: dir))
             .run(GoalRequest(app: "Fake", goal: "Create document named Peter"))
-        #expect(second.status == .succeeded, "\(second.compactText)")
-        #expect(planner2.calls == 0 && second.timing.planningCalls == 0)
-        #expect(second.skill?.replayed == true)
-        let typed = d2.performed.compactMap { a -> String? in if case .setValue(_, let v) = a { return v }; return nil }
+        #expect(third.status == .succeeded, "\(third.compactText)")
+        #expect(planner3.calls == 0 && third.timing.planningCalls == 0)
+        #expect(third.skill?.replayed == true)
+        let typed = d3.performed.compactMap { a -> String? in if case .setValue(_, let v) = a { return v }; return nil }
         #expect(typed == ["Peter"])
     }
 
     @Test func replayOverheadIsSmallAgainstResponsiveApp() async {
         let dir = tempDir()
-        _ = await TaskEngine(desktop: dialogDesktop(), planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
-            .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
+        for _ in 0..<2 {
+            _ = await TaskEngine(desktop: dialogDesktop(), planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
+                .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
+        }
         let d = dialogDesktop()
         d.reactionDelayMs = 0
         let r = await TaskEngine(desktop: d, planner: FakePlanner([]), memory: SkillMemory(directory: dir))
@@ -113,8 +119,10 @@ func dialogProgram() -> Program {
 
     @Test func guardFailureInvalidatesSkillAndRelearns() async {
         let dir = tempDir()
-        _ = await TaskEngine(desktop: dialogDesktop(), planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
-            .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
+        for _ in 0..<2 {
+            _ = await TaskEngine(desktop: dialogDesktop(), planner: FakePlanner([.success(dialogProgram())]), memory: SkillMemory(directory: dir))
+                .run(GoalRequest(app: "Fake", goal: "Create document named Example"))
+        }
         // The app's button was renamed: the stored skill cannot bind its first step.
         let d = dialogDesktop()
         d.mutate { $0.elements = [el("e1", "AXButton", "Importieren", id: "import")] }

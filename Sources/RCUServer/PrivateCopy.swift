@@ -287,7 +287,7 @@ public enum PrivateCopy {
             if index == excludedIndex { continue }
             let base = slotName(for: index)
             let lockPath = dir.appendingPathComponent(base + ".lock").path
-            let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+            let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
             guard fd >= 0 else { continue }
             guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
                 close(fd)

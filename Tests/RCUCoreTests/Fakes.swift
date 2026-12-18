@@ -53,6 +53,10 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
     enum Cut { case truncated, unanswered }
     /// Once any input was sent, snapshots are cut like this (the same elements, but no longer proof of what is absent).
     var cutAfterInput: Cut?
+    /// Forces every snapshot (even before any input) to be marked truncated or unanswered.
+    var alwaysCut: Cut?
+    /// Element refs whose `setValue` is accepted as honored without mutating `value` (simulates stuck controls).
+    var frozenValueRefs: Set<String> = []
     private var inputSeen = false
     private(set) var preferences: [DeliveryPreference] = []
     var busy = false
@@ -113,7 +117,7 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
                 for i in windows.indices where lazyWindows.contains(windows[i].ref) { windows[i].walked = false }
                 elements.removeAll { $0.windowRef.map(lazyWindows.contains) == true }
             }
-            let cut = inputSeen ? cutAfterInput : nil
+            let cut = alwaysCut ?? (inputSeen ? cutAfterInput : nil)
             return Snapshot(id: counter, app: app, windows: windows, elements: elements,
                             focusedRef: elements.first(where: \.focused)?.ref, truncated: cut != nil && options.maxElements != 0,
                             unanswered: cut == .unanswered, durationMs: 0.1)
@@ -159,7 +163,19 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
     }
     func watchStopped() { lock.withLock { watchesStopped += 1 } }
 
-    func focusedElement(_ app: AppRef) async -> UIElement? { lock.withLock { _state.elements.first(where: \.focused) } }
+    /// Optional hook run synchronously inside `focusedElement` before reading live focus.
+    var onFocusedElement: (@Sendable (inout State) -> Void)?
+    /// Mirrors `MacDesktop.focusedElement`, whose single-element read leaves `parentRef` as `nil`.
+    var stripFocusedParentRef = false
+
+    func focusedElement(_ app: AppRef) async -> UIElement? {
+        lock.withLock {
+            onFocusedElement?(&_state)
+            guard var el = _state.elements.first(where: \.focused) else { return nil }
+            if stripFocusedParentRef { el.parentRef = nil }
+            return el
+        }
+    }
 
     /// Runs synchronously inside `perform`, before the simulated app reacts.
     var onPerform: (@Sendable (PrimitiveAction) -> Void)?
@@ -190,6 +206,7 @@ final class FakeDesktop: DesktopIO, @unchecked Sendable {
             honored = lock.withLock {
                 guard let i = _state.elements.firstIndex(where: { $0.ref == h.ref }) else { return false }
                 if ["AXIncrementor", "AXCell"].contains(_state.elements[i].role) { return false }
+                if frozenValueRefs.contains(h.ref) { return true }
                 _state.elements[i].value = v
                 return true
             }

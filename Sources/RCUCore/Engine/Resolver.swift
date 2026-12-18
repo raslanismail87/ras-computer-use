@@ -565,7 +565,7 @@ public struct Resolver: Sendable {
                 throw ResolveError.ambiguous(target.description + ": " + options.map { Self.summary($0, in: snapshot) }.joined(separator: ", ")
                                              + "; name one by its ref" + unavailable)
             }
-            if target.mark == nil && target.text == nil && target.scope == nil, let label = target.label {
+            if !target.isLiteralIdentity && target.mark == nil && target.text == nil && target.scope == nil, let label = target.label {
                 // If an element matching this selector exists behind a blocking dialog or sheet, report `.blocked`
                 // rather than falling back to OCR or a `|` fallback alternative.
                 if let blockedEl = Self.baseCandidates(for: target, in: snapshot, includeBlocked: true).first?.element,
@@ -994,7 +994,8 @@ public struct Resolver: Sendable {
     /// The window kind a target names by role (`@AXWindow"Resize"`, `@AXDialog`, `@AXWindow/Dialog`), if any.
     public static func windowKind(_ t: Target) -> String? {
         guard t.ref == nil, t.mark == nil, t.text == nil, t.point == nil, t.identifier == nil, let role = t.role else { return nil }
-        let kind = String(role.split(separator: "/", maxSplits: 1)[0])
+        guard let first = role.split(separator: "/", maxSplits: 1).first else { return nil }
+        let kind = String(first)
         return windowKinds.contains(kind) ? kind : nil
     }
 
@@ -1008,7 +1009,7 @@ public struct Resolver: Sendable {
         let parts = role.split(separator: "/", maxSplits: 1).map(String.init)
         let bare = { (x: String) in x.hasPrefix("AX") ? String(x.dropFirst(2)) : x }
         let blocking = blockingDialog(s)
-        let titled = t.label.map(matchers.matcher)
+        let titled = t.isLiteralIdentity ? nil : t.label.map(matchers.matcher)
         let hits = s.windows.filter { w in
             switch kind {
             case "AXSheet": guard w.role == "AXSheet" || w.subrole == "AXSheet" else { return false }
@@ -1016,6 +1017,10 @@ public struct Resolver: Sendable {
             default: break
             }
             if parts.count == 2, w.subrole.map({ bare($0).caseInsensitiveCompare(bare(parts[1])) == .orderedSame }) != true { return false }
+            if t.literalItem { return false }
+            if t.isLiteralIdentity, let label = t.label {
+                return !label.isEmpty && w.title.compare(label, options: [.caseInsensitive]) == .orderedSame
+            }
             if let titled, let label = t.label {
                 return titled.score([w.title]) != nil || w.title.isEmpty && matchesNoText(label)
             }
@@ -1290,7 +1295,7 @@ public struct Resolver: Sendable {
 
     private static func baseCandidates(for target: Target, in snapshot: Snapshot, includeBlocked: Bool = false) -> [Candidate] {
         // One compiled pattern per target, whatever the number of elements.
-        let labelled = target.label.map(matchers.matcher)
+        let labelled = target.isLiteralIdentity ? nil : target.label.map(matchers.matcher)
         let windowRefs: Set<String>? = target.window.map(matchers.matcher).map { title in
             let matched = snapshot.windows.filter { title.score([$0.title]) != nil || $0.title.isEmpty && Self.matchesNoText(target.window ?? "") }
             // A window showing the title as written stands for it; one matching only the regex reading does not.
@@ -1300,6 +1305,9 @@ public struct Resolver: Sendable {
         let focusedWindow = snapshot.windows.first(where: \.isFocused)?.ref
         // A text field inside a list row or cell shows the item's name as its value (Finder's list view).
         let roleOf = Dictionary(snapshot.elements.map { ($0.ref, $0.role) }, uniquingKeysWith: { a, _ in a })
+        func isListItemFast(_ el: UIElement) -> Bool {
+            Self.isListItemRole(el.role, parentRole: el.parentRef.flatMap { roleOf[$0] })
+        }
         func itemName(_ el: UIElement) -> Bool {
             el.role == "AXStaticText" || el.role == "AXRow" || el.role == "AXCell"
                 || (el.role == "AXTextField" && !el.focused && ["AXCell", "AXRow"].contains(el.parentRef.flatMap { roleOf[$0] } ?? ""))
@@ -1321,14 +1329,33 @@ public struct Resolver: Sendable {
                 // Without a label the identifier is the identity, also beside a role: another control is never it.
                 if el.identifier == id { score += 5 } else if target.label == nil { continue }
             }
-            if let labelled {
+            if target.isLiteralIdentity, let wantedLabel = target.label {
+                guard !wantedLabel.isEmpty else { continue }
+                if target.literalItem {
+                    // For list-item / filename-derived targets, only the live non-grid, non-editing list item's own
+                    // `value` matches — never auxiliary names such as `identifier`, `nearbyLabel`, `rowLabel`, or `help` (R19-05).
+                    guard !Self.isGridCell(el), isListItemFast(el),
+                          !(el.role.caseInsensitiveCompare("AXTextField") == .orderedSame && el.focused),
+                          let val = el.value, !val.isEmpty,
+                          val.compare(wantedLabel, options: [.caseInsensitive]) == .orderedSame else {
+                        continue
+                    }
+                } else {
+                    let names = el.names + (el.value.map { [$0] } ?? []).filter { _ in itemName(el) }
+                    guard names.contains(where: { $0.compare(wantedLabel, options: [.caseInsensitive]) == .orderedSame }) else {
+                        continue
+                    }
+                }
+                score += 4 + LabelMatcher.literalBonus
+                fullName = true
+            } else if let labelled {
                 let names = el.names + (el.value.map { [$0] } ?? []).filter { _ in itemName(el) }
                 if let s = labelled.score(names) {
                     score += s
                     // A shortcut hint ("Bold (⌘B)") is not part of the name.
                     fullName = s >= 4 || (labelled.score(names.map(withoutHints)) ?? 0) >= 4
                 } else if let words = el.identifier.flatMap(identifierWords), labelled.score([words]) != nil,
-                          target.role.map({ roleScore(wanted: String($0.split(separator: "/")[0]), actual: el.role) > 0 }) ?? true {
+                          target.role.map({ ($0.split(separator: "/").first.map { roleScore(wanted: String($0), actual: el.role) > 0 }) ?? false }) ?? true {
                     // AppKit identifiers name controls in English ("saveAsNameTextField"): a label written in English
                     // still finds the control in another UI language, below any match by a shown name, and only in the
                     // role asked for (a Save button is no "save as" text field).
@@ -1340,11 +1367,13 @@ public struct Resolver: Sendable {
             if let wanted = target.role {
                 // "AXButton/CloseButton": the subrole (as observations render it) refines the role.
                 let parts = wanted.split(separator: "/", maxSplits: 1).map(String.init)
-                let r = roleScore(wanted: parts[0], actual: el.role)
+                guard let baseRole = parts.first else { continue }
+                let r = roleScore(wanted: baseRole, actual: el.role)
                 if target.label == nil && target.identifier == nil && r < 2 { continue }
+                if target.isLiteralIdentity, r < 2 { continue }
                 // A window is matched among the windows: no other control is one (a button "Open" is no open panel), and
                 // an element that is its window itself would count it twice.
-                if windowKinds.contains(parts[0]) {
+                if windowKinds.contains(baseRole) {
                     if r < 0 { continue }
                     if let w = el.windowRef.flatMap({ snapshot.window($0) }), ObservationRenderer.isWindowItself(el, w) { continue }
                 }
@@ -1400,11 +1429,13 @@ public struct Resolver: Sendable {
 
     // MARK: Fingerprints
 
-    private static func ancestorTags(of el: UIElement, in s: Snapshot, limit: Int = 4) -> [AncestorTag] {
+    private static func ancestorTags(of el: UIElement, in s: Snapshot, limit: Int = 4,
+                                     byRef: [String: UIElement]? = nil) -> [AncestorTag] {
         var out: [AncestorTag] = []
         var seen: Set<String> = [el.ref]
         var ref = el.parentRef
-        while let r = ref, out.count < limit, seen.insert(r).inserted, let p = s.element(r) {
+        while let r = ref, out.count < limit, seen.insert(r).inserted,
+              let p = byRef?[r] ?? (byRef == nil ? s.element(r) : nil) {
             let stableId = p.identifier.flatMap { isStableIdentifier($0) ? $0 : nil }
             out.append(AncestorTag(role: p.role, label: p.label, identifier: stableId))
             ref = p.parentRef
@@ -1412,10 +1443,12 @@ public struct Resolver: Sendable {
         return out
     }
 
-    private static func enclosingTableAnchor(of el: UIElement, in s: Snapshot) -> String? {
+    private static func enclosingTableAnchor(of el: UIElement, in s: Snapshot,
+                                             byRef: [String: UIElement]? = nil) -> String? {
         var seen: Set<String> = [el.ref]
         var ref = el.parentRef
-        while let r = ref, seen.insert(r).inserted, let p = s.element(r) {
+        while let r = ref, seen.insert(r).inserted,
+              let p = byRef?[r] ?? (byRef == nil ? s.element(r) : nil) {
             if ["AXTable", "AXOutline", "AXGrid"].contains(p.role) {
                 return p.identifier.flatMap { isStableIdentifier($0) ? $0 : nil } ?? p.label
             }
@@ -1448,14 +1481,28 @@ public struct Resolver: Sendable {
     /// one child, if any, is the editor open on it. A cell whose text lies in elements inside it (a file in a list) is
     /// named by that text.
     public static func isGridCell(_ el: UIElement) -> Bool {
-        el.role == "AXCell" && el.row != nil && el.column != nil
+        el.role.caseInsensitiveCompare("AXCell") == .orderedSame && el.row != nil && el.column != nil
             && (el.childCount == 0 || el.childCount == 1 && [el.value, el.title].contains { !($0 ?? "").isEmpty })
     }
 
     /// A row, a cell, or a text field inside one: what it shows is an item's name (Finder and file panels).
+    private static let listItemContainerRolesLower: Set<String> = ["axrow", "axcell", "axoutlinerow"]
+    private static let listItemCapableRolesLower: Set<String> = ["axrow", "axcell", "axoutlinerow", "axtextfield"]
+
+    /// Shared case-insensitive classifier for roles that can represent list items (consistent with `roleScore` — R21-02).
+    static func isListItemCapableRole(_ role: String) -> Bool {
+        listItemCapableRolesLower.contains(role.lowercased())
+    }
+
+    static func isListItemRole(_ role: String, parentRole: @autoclosure () -> String?) -> Bool {
+        let lower = role.lowercased()
+        if listItemContainerRolesLower.contains(lower) { return true }
+        guard lower == "axtextfield", let parent = parentRole()?.lowercased() else { return false }
+        return parent == "axcell" || parent == "axrow"
+    }
+
     static func isListItem(_ el: UIElement, in s: Snapshot) -> Bool {
-        if ["AXRow", "AXCell", "AXOutlineRow"].contains(el.role) { return true }
-        return el.role == "AXTextField" && ["AXCell", "AXRow"].contains(el.parentRef.flatMap { s.element($0)?.role } ?? "")
+        isListItemRole(el.role, parentRole: el.parentRef.flatMap { s.element($0)?.role })
     }
 
     /// A window title without its numbering and edit marks, so successive untitled documents compare equal.
@@ -1572,12 +1619,18 @@ public struct Resolver: Sendable {
         // Identical windows (several documents) carry identical elements: the focused one is the one being worked on.
         let focused = s.windows.first(where: \.isFocused)?.ref
         let hasStableFpId = fp.identifier.map { isStableIdentifier($0) } ?? false
+        let needsIndex = fp.role.caseInsensitiveCompare("AXTextField") == .orderedSame
+            || (fp.ancestorPath?.isEmpty == false)
+            || (fp.row != nil && fp.column != nil && fp.tableAnchor != nil)
+        let byRef: [String: UIElement]? = needsIndex
+            ? Dictionary(s.elements.map { ($0.ref, $0) }, uniquingKeysWith: { a, _ in a })
+            : nil
         for el in s.elements where el.role == fp.role {
             let cell = fp.row != nil && fp.column != nil
             if cell {
                 // What a cell shows changes as it is edited; the cell at the recorded place is the recorded one.
                 guard isGridCell(el), el.row == fp.row, el.column == fp.column else { continue }
-            } else if isListItem(el, in: s) {
+            } else if isListItemRole(el.role, parentRole: el.parentRef.flatMap { byRef?[$0]?.role }) {
                 // A list item is the one showing the recorded name; one recorded without it (older skills) is no identity.
                 guard let item = fp.item, fold(el.value ?? "") == fold(item) else { continue }
             }
@@ -1610,7 +1663,7 @@ public struct Resolver: Sendable {
                 }
             }
             if let wantAnc = fp.ancestorPath, !wantAnc.isEmpty {
-                let gotAnc = ancestorTags(of: el, in: s, limit: wantAnc.count)
+                let gotAnc = ancestorTags(of: el, in: s, limit: wantAnc.count, byRef: byRef)
                 var ancBonus = 0.0
                 for (a, b) in zip(wantAnc, gotAnc) where a.role == b.role {
                     ancBonus += 0.25
@@ -1619,7 +1672,7 @@ public struct Resolver: Sendable {
                 }
                 score += min(1.5, ancBonus)
             }
-            if cell, let wantTable = fp.tableAnchor, let gotTable = enclosingTableAnchor(of: el, in: s) {
+            if cell, let wantTable = fp.tableAnchor, let gotTable = enclosingTableAnchor(of: el, in: s, byRef: byRef) {
                 score += fold(wantTable) == fold(gotTable) ? 1.0 : -1.0
             }
             if let rel = fp.relativeFrame, let f = el.frame, let wf = el.windowRef.flatMap({ s.window($0) })?.frame {

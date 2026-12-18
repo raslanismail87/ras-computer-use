@@ -101,8 +101,9 @@ import Testing
             ]
         ), for: bundleId)
 
+        // A macro containing a forbidden internal delivery-mode note is rejected ENTIRELY (never partially dropped).
         atlas.recordMacro(AtlasMacro(
-            name: "save_doc",
+            name: "save_doc_tainted",
             params: ["path"],
             paramTypes: ["path": "path"],
             bodyLines: [
@@ -110,6 +111,22 @@ import Testing
                 "type \"My secret diary entry for alice@example.com\"",
                 "press @AXButton\"Save\" in \"TaxReturn2026.pdf\"",
                 "note backgroundDrawDrop deliveryMode=foreground"
+            ],
+            anchors: [
+                AtlasAnchor(identifier: "saveBtn", role: "AXButton", label: "Save", container: "Save Sheet"),
+                AtlasAnchor(identifier: nil, role: "AXWindow", label: "Report_2026.docx", container: nil),
+            ]
+        ), for: bundleId)
+
+        // A clean macro without forbidden lines is preserved with sensitive path/email/doc-title literals scrubbed.
+        atlas.recordMacro(AtlasMacro(
+            name: "save_doc",
+            params: ["path"],
+            paramTypes: ["path": "path"],
+            bodyLines: [
+                "open \"/Users/alice/Desktop/private_notes.txt\"",
+                "type \"My secret diary entry for alice@example.com\"",
+                "press @AXButton\"Save\" in \"TaxReturn2026.pdf\""
             ],
             anchors: [
                 AtlasAnchor(identifier: "saveBtn", role: "AXButton", label: "Save", container: "Save Sheet"),
@@ -138,10 +155,11 @@ import Testing
             #expect(!rawJSON.contains(secret), "Forbidden string leaked into atlas JSON: \(secret)")
         }
 
-        // Structural metadata that IS safe remains intact.
+        // Structural metadata that IS safe remains intact; tainted macro was dropped as a whole.
+        #expect(!rawJSON.contains("save_doc_tainted"))
         #expect(rawJSON.contains("Inspector"))
         #expect(rawJSON.contains("fontSizeField"))
-        #expect(rawJSON.contains("save_doc"))
+        #expect(rawJSON.contains("\"save_doc\""))
         #expect(rawJSON.contains("{path}"))
     }
 

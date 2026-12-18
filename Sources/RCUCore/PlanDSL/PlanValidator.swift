@@ -19,6 +19,44 @@ extension PlanDSL {
             case .draw: if let issue = drawIssue(step) { issues.append("step \(step.id): draw: \(issue)") }
             case .key, .keydown, .keyup: if let issue = keyIssue(step) { issues.append("step \(step.id): \(issue)") }
             case .openFile: if let issue = openFileIssue(step) { issues.append("step \(step.id): open: \(issue)") }
+            case .ensure:
+                if step.guardCondition == nil {
+                    issues.append("step \(step.id): ensure requires a condition")
+                } else if step.guardCondition?.isDeterministic == false {
+                    issues.append("step \(step.id): ensure condition must be deterministic")
+                }
+                let body = step.branchSteps ?? []
+                if !(1...maxBranchSteps).contains(body.count) {
+                    issues.append("step \(step.id): ensure takes 1 to \(maxBranchSteps) steps")
+                }
+                if body.contains(where: { $0.action == .conditional || $0.action == .ensure }) {
+                    issues.append("step \(step.id): nested conditional is not allowed inside 'ensure'")
+                }
+            case .fill:
+                let count = step.fillEntries?.count ?? 0
+                if !(1...IRCompiler.maxFillEntries).contains(count) {
+                    issues.append("step \(step.id): fill requires 1 to \(IRCompiler.maxFillEntries) field assignments")
+                }
+            case .scan:
+                if step.target == nil { issues.append("step \(step.id): scan requires a target") }
+                if let raw = step.options?["limit"], let n = Int(raw), !(1...IRCompiler.maxScanLimit).contains(n) {
+                    issues.append("step \(step.id): scan limit must be between 1 and \(IRCompiler.maxScanLimit)")
+                } else if let raw = step.options?["limit"], Int(raw) == nil {
+                    issues.append("step \(step.id): scan limit must be a whole number")
+                }
+                let name = (step.text ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "{} \t\n"))
+                if name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) == nil {
+                    issues.append("step \(step.id): scan variable name '\(name)' must be letters, digits and _")
+                }
+            case .adjust:
+                if step.target == nil { issues.append("step \(step.id): adjust requires a target") }
+                if step.amount?.isFinite != true { issues.append("step \(step.id): adjust target value must be a finite number") }
+                if let raw = step.options?["tolerance"], !(Double(raw).map({ $0.isFinite && $0 > 0 }) ?? false) {
+                    issues.append("step \(step.id): adjust tolerance must be greater than 0")
+                }
+                if let raw = step.options?["max"], !(Int(raw).map({ (1...AdjustBounds.maxAllowedSteps).contains($0) }) ?? false) {
+                    issues.append("step \(step.id): adjust max steps must be between 1 and \(AdjustBounds.maxAllowedSteps)")
+                }
             default: break
             }
             if let issue = boundIssue(step) { issues.append("step \(step.id): \(issue)") }
@@ -31,7 +69,7 @@ extension PlanDSL {
     /// `menu`, `launch`, `app`, `call`), file paths (`file "..."`), or `{=...}` arithmetic expressions.
     public static func taintIssues(_ p: Program) -> [String] {
         let steps = allSteps(p)
-        let readVars = Set(steps.compactMap { $0.action == .read ? $0.text : nil }.filter { !$0.isEmpty })
+        let readVars = Set(steps.compactMap { ($0.action == .read || $0.action == .scan) ? $0.text : nil }.filter { !$0.isEmpty })
         guard !readVars.isEmpty else { return [] }
 
         func placeholderVar(in s: String?) -> String? {
@@ -160,8 +198,14 @@ extension PlanDSL {
             default:
                 break
             }
-            let safeDataSink = [.type, .paste, .set].contains(step.action)
+            let safeDataSink = [.type, .paste, .set, .fill].contains(step.action)
             if let v = exprVar(in: step.text, allowNumericSanitized: safeDataSink) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
+            for entry in step.fillEntries ?? [] {
+                checkTargetExprs(entry.target, label: label)
+                if let v = exprVar(in: entry.value, allowNumericSanitized: true) {
+                    issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}")
+                }
+            }
             for path in (step.menu.map { [$0] } ?? []) + (step.menuFallbacks ?? []) {
                 for item in path {
                     if let v = exprVar(in: item) { issues.append("\(label): tainted variable '{\(v)}' from read cannot be used in {=expr}") }
@@ -211,17 +255,17 @@ extension PlanDSL {
     /// `keydown` has its `keyup`.
     static func holdIssues(_ p: Program) -> [String] {
         // A set may type its value and commit it with a key, and a menu command in a background app is sent as its shortcut.
-        func keyboard(_ step: Step) -> Bool { [.key, .type, .paste, .set, .menu, .call].contains(step.action) }
+        func keyboard(_ step: Step) -> Bool { [.key, .type, .paste, .set, .menu, .call, .fill, .adjust].contains(step.action) }
         func isModifier(_ key: String) -> Bool { modifierNames[key] != nil || Program.hasPlaceholder(key) }
         var issues: [String] = []
         var held: [(key: String, step: Int)] = []
         var holdsModifier = false
-        func checkStep(_ step: Step, parentId: Int? = nil) {
+        func checkStep(_ step: Step, parentId: Int? = nil, parentKind: String = "if") {
             let sid = parentId ?? step.id
             switch step.action {
             case .keydown, .keyup:
                 if parentId != nil {
-                    issues.append("step \(sid): \(step.action.rawValue) is not allowed inside 'if'")
+                    issues.append("step \(sid): \(step.action.rawValue) is not allowed inside '\(parentKind)'")
                     return
                 }
                 guard let text = step.text else { return }
@@ -234,8 +278,8 @@ extension PlanDSL {
             case .app, .launch, .openFile:
                 guard let hold = held.first else { return }
                 issues.append("step \(sid): \(step.action.rawValue) runs while \(hold.key) is held (keydown in step \(hold.step)): release it first (keyup \(hold.key))")
-            case .conditional:
-                for sub in step.branchSteps ?? [] { checkStep(sub, parentId: sid) }
+            case .conditional, .ensure:
+                for sub in step.branchSteps ?? [] { checkStep(sub, parentId: sid, parentKind: step.action.rawValue) }
             case _ where keyboard(step):
                 guard let hold = held.first(where: { isModifier($0.key) }) else { return }
                 var advice = "release it first (keyup \(hold.key))"
@@ -299,34 +343,33 @@ extension PlanDSL {
     }
 
     /// The `{=…}` expressions left over once parameters are filled in and arithmetic is worked out.
-    static func invalidExpressions(_ p: Program) -> [String] {
-        let readVars = Set(allSteps(p).compactMap { $0.action == .read ? $0.text : nil }.filter { !$0.isEmpty })
-        var executed = p.resolved
+    /// Accepts a pre-resolved `Program` to avoid resolving twice during parsing (R15-06).
+    static func invalidExpressions(_ p: Program, resolved: Program? = nil) -> [String] {
+        let readVars = Set(allSteps(p).compactMap { ($0.action == .read || $0.action == .scan) ? $0.text : nil }.filter { !$0.isEmpty })
+        var executed = resolved ?? p.resolved
         executed.params = [:]
         executed.template = nil
         let text = serialize(executed)
         guard text.contains("{=") else { return [] }
+        let braceMap = Program.matchingBraceMap(in: text)
         var out: [String] = []
-        var rest = Substring(text)
-        while let open = rest.range(of: "{=") {
-            var depth = 1
-            var idx = open.upperBound
-            while idx < rest.endIndex, depth > 0 {
-                if rest[idx] == "{" { depth += 1 } else if rest[idx] == "}" { depth -= 1 }
-                if depth > 0 { idx = rest.index(after: idx) }
+        var searchFrom = text.startIndex
+        while searchFrom < text.endIndex, let open = text.range(of: "{=", range: searchFrom..<text.endIndex) {
+            guard let end = braceMap[open.lowerBound] else {
+                searchFrom = open.upperBound
+                continue
             }
-            guard depth == 0 else { break }
-            let expr = String(rest[open.upperBound..<idx])
+            let expr = String(text[open.upperBound..<text.index(before: end)])
             if !readVars.isEmpty, expr.contains(":number}") {
                 var probe = expr
                 for v in readVars { probe = probe.replacingOccurrences(of: "{\(v):number}", with: "1") }
                 if Arithmetic.evaluate(probe) != nil {
-                    rest = rest[rest.index(after: idx)...]
+                    searchFrom = end
                     continue
                 }
             }
             out.append(expr)
-            rest = rest[rest.index(after: idx)...]
+            searchFrom = end
         }
         return out
     }
@@ -375,7 +418,8 @@ extension PlanDSL {
             for fb in t.fallbacks { out += points(fb) }
             return out
         }
-        return (points(step.target) + points(step.to)).lazy.compactMap(pointIssue).first.map { "\(step.action.rawValue): \($0)" }
+        let fillPoints = (step.fillEntries ?? []).flatMap { points($0.target) }
+        return (points(step.target) + points(step.to) + fillPoints).lazy.compactMap(pointIssue).first.map { "\(step.action.rawValue): \($0)" }
     }
 
 }

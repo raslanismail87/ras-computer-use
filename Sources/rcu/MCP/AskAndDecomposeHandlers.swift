@@ -38,6 +38,9 @@ extension RCUBackend {
         }
         let target = try await desktop.resolveApp(a["app"]?.string)
         if let refusal = AppAccess.refusal(target, safety: engine.safety) { return refusal }
+        if Models.currentCeiling.disclosure == .structural {
+            return .text("error: `ask` is disabled under structural disclosure policy (screenshots cannot be disclosed); use `look` with structural output", isError: true)
+        }
         let client: OpenRouterClient?
         do {
             client = try Models.client()

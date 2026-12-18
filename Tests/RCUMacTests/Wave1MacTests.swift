@@ -296,6 +296,64 @@ import Testing
         #expect(field.writtenTypes == ["CFString", "CFNumber"])
     }
 
+    @Test func writeValueStopsAfterSingleQuantizedSliderWrite() async throws {
+        let slider = AXUIElementCreateApplication(991_211)
+        final class QuantizedSlider: @unchecked Sendable {
+            private let lock = NSLock()
+            private var currentValue: String = "0"
+            private var writes = 0
+
+            var writeCount: Int { lock.withLock { writes } }
+
+            var access: MacDesktop.ElementAccess {
+                MacDesktop.ElementAccess(
+                    isSecure: { _ in false },
+                    role: { _ in "AXSlider" },
+                    isSettable: { _, _ in true },
+                    string: { _, _ in self.lock.withLock { self.currentValue } },
+                    selection: { _ in nil },
+                    set: { _, _, _ in
+                        self.lock.withLock {
+                            self.writes += 1
+                            self.currentValue = "5" // quantized from "5.3"
+                        }
+                        return .success
+                    }
+                )
+            }
+        }
+        let s = QuantizedSlider()
+        let honored = try await MacDesktop.writeValue("5.3", into: slider, access: s.access) {}
+        #expect(honored == false)
+        #expect(s.writeCount == 1)
+    }
+
+    @Test func writeValueDetailedDoesNotDoubleWriteDelayedSlider() async throws {
+        let slider = AXUIElementCreateApplication(991_212)
+        final class DelayedSlider: @unchecked Sendable {
+            private let lock = NSLock()
+            private var writes = 0
+            var writeCount: Int { lock.withLock { writes } }
+            var access: MacDesktop.ElementAccess {
+                MacDesktop.ElementAccess(
+                    isSecure: { _ in false },
+                    role: { _ in "AXSlider" },
+                    isSettable: { _, _ in true },
+                    string: { _, _ in "0" }, // unchanged immediate readback (async update)
+                    selection: { _ in nil },
+                    set: { _, _, _ in
+                        self.lock.withLock { self.writes += 1 }
+                        return .success
+                    }
+                )
+            }
+        }
+        let s = DelayedSlider()
+        let result = try await MacDesktop.writeValueDetailed("50", into: slider, access: s.access) {}
+        #expect(result == .acceptedUnconfirmed)
+        #expect(s.writeCount == 1)
+    }
+
     // MARK: - T1.3: WindowServer.windowExists, dead-window BackgroundFocus.settle & MenuIndexer.resolveFirst
 
     @Test func windowServerWindowExistsReturnsFalseForInvalidIDs() {

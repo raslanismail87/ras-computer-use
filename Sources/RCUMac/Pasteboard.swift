@@ -33,6 +33,7 @@ enum Pasteboard {
     /// Puts the text on the board, which still holds what `saved` read. Throws, leaving the board as it was, when someone
     /// wrote to it since (what was read is no longer what would be given back) or when it does not take the text.
     static func lend(_ text: String, over saved: Saved, board: NSPasteboard = .general) throws -> Loan {
+        try AttentionGate.require(.pasteboardChange, reason: "lend pasteboard")
         guard board.changeCount == saved.changeCount else {
             throw DesktopError.failed("the clipboard changed while the paste waited, so nothing was pasted")
         }

@@ -37,7 +37,7 @@ public enum PlanDSL {
 
     // MARK: Parsing
 
-    public static func parse(_ text: String, inputs: [String: String] = [:]) throws -> Program {
+    public static func parse(_ text: String, inputs: [String: String] = [:], validationInputs: [String: String] = [:]) throws -> Program {
         var program = Program(steps: [])
         var issues: [String] = []
         var cleaned = text
@@ -45,15 +45,24 @@ public enum PlanDSL {
             cleaned = cleaned.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }.joined(separator: "\n")
         }
         let joined = joinQuotedLineBreaks(cleaned.components(separatedBy: .newlines))
+        let extraValidationBytes = validationInputs.reduce(0) { $0 + (inputs[$1.key] == nil ? $1.value.utf8.count : 0) }
+        let rawSourceBytes = text.utf8.count + inputs.values.reduce(0) { $0 + $1.utf8.count } + extraValidationBytes
+        // Single shared expansion budget derived strictly from original source + caller inputs (never inflated by
+        // repeated sealed tokens), covering macro expansion, validation resolution, and sealed restoration (R15-02).
+        var expansionBudget = Program.SubstitutionBudget(remaining: Program.maxProgramExpansionBytes + rawSourceBytes * 3)
         let rawLines: [String]
-        let sealedData: [String: String]
+        let syntaxSealed: [String: String]
+        let dataSealed: [String: String]
         let exportedMacros: [ExportedMacro]
+        let expandedFromExternalData: Bool
         if containsExpansionDirective(joined) {
-            (rawLines, sealedData, exportedMacros) = try expandStatements(joined, inputs: inputs)
+            (rawLines, syntaxSealed, dataSealed, exportedMacros, expandedFromExternalData) = try expandStatements(joined, inputs: inputs, budget: &expansionBudget)
         } else {
             rawLines = joined
-            sealedData = [:]
+            syntaxSealed = [:]
+            dataSealed = [:]
             exportedMacros = []
+            expandedFromExternalData = false
         }
         program.exportedMacros = exportedMacros
         for rawLine in rawLines {
@@ -66,6 +75,10 @@ public enum PlanDSL {
                 let body = line.dropFirst(6)
                 guard let eq = body.firstIndex(of: "=") else { issues.append("bad param line: \(line)"); continue }
                 let name = body[..<eq].trimmingCharacters(in: .whitespaces)
+                guard Program.isValidParamName(name) else {
+                    issues.append("bad param name '\(name)': use an identifier starting with a letter or underscore")
+                    continue
+                }
                 var value = body[body.index(after: eq)...].trimmingCharacters(in: .whitespaces)
                 if value.hasPrefix("\"") {
                     var t = Tokenizer(value)
@@ -114,21 +127,64 @@ public enum PlanDSL {
             }
             if step.id > maxStepNumber { issues.append("step \(step.id) is numbered too high: number the steps 1, 2, 3 … up to \(maxStepNumber)") }
         }
-        // Path data, draw settings, keys, held modifiers and tainted `read` variables are checked at admission.
+        // Resolve parameters and program ONCE under the shared expansion budget, short-circuiting expansion/cancellation
+        // failures immediately while still evaluating independent valid `{=...}` expressions even when an unrelated
+        // cyclic default awaits a caller override at execution time (R14-02, R15-02, R15-06, R16-08).
+        let (resolvedParams, paramIssues) = program.resolvedParametersValidated(with: validationInputs, budget: &expansionBudget)
+        let paramExpansionIssues = paramIssues.filter { $0.contains("exceeded maximum") || $0.contains("cancelled") }
+        if !paramExpansionIssues.isEmpty {
+            throw ParseError(issues: issues + paramExpansionIssues)
+        }
+        let resolved = program.resolved(using: resolvedParams, budget: &expansionBudget)
+        if expansionBudget.exceeded {
+            throw ParseError(issues: issues + ["program expansion exceeded maximum size limit"])
+        }
         var taint = taintIssues(program)
-        for issue in taintIssues(program.resolved) where !taint.contains(issue) { taint.append(issue) }
+        for issue in taintIssues(resolved) where !taint.contains(issue) { taint.append(issue) }
         // `{=…}` is worked out by the executor and allows only arithmetic: anything else (a method call, splitting a path)
         // could never be checked, so the plan is rejected instead of running with a check that cannot hold.
-        for expr in invalidExpressions(program) where !taint.contains(where: { $0.contains("{=expr}") }) {
+        for expr in invalidExpressions(program, resolved: resolved) where !taint.contains(where: { $0.contains("{=expr}") }) {
             issues.append("{=\(expr)} is not arithmetic: use only numbers (no thousands separators), + - * / and parentheses")
         }
         issues += taint
-        issues += stepIssues(program.resolved)
+        issues += stepIssues(resolved)
         if !issues.isEmpty { throw ParseError(issues: issues) }
-        if !sealedData.isEmpty {
-            program.steps = program.steps.map { $0.substituting([:], data: sealedData) }
-            program.handlers = program.handlers.map { Handler(when: $0.when.substituting([:], data: sealedData), steps: $0.steps.map { $0.substituting([:], data: sealedData) }) }
-            program.doneWhen = program.doneWhen?.substituting([:], data: sealedData)
+        if !syntaxSealed.isEmpty {
+            // Unseal trusted macro-syntax arguments (e.g. `use set_color("{c}")`) first so they still participate in
+            // runtime parameter resolution (and sit inside `sealedOrigin` alongside any `dataSealed` tokens).
+            program.params = program.params.mapValues { Program.substituteBounded($0, [:], data: syntaxSealed, budget: &expansionBudget) }
+            program.steps = program.steps.map { $0.substituting([:], data: syntaxSealed, budget: &expansionBudget) }
+            program.handlers = program.handlers.map {
+                Handler(when: $0.when.substituting([:], data: syntaxSealed, budget: &expansionBudget),
+                        steps: $0.steps.map { $0.substituting([:], data: syntaxSealed, budget: &expansionBudget) })
+            }
+            program.doneWhen = program.doneWhen?.substituting([:], data: syntaxSealed, budget: &expansionBudget)
+            program.next = program.next.map { Program.substituteBounded($0, [:], data: syntaxSealed, budget: &expansionBudget) }
+            if expansionBudget.exceeded {
+                throw ParseError(issues: ["program expansion exceeded maximum size limit"])
+            }
+        }
+        if !dataSealed.isEmpty || expandedFromExternalData {
+            // Preserve the pre-unsealing template (including `params` and `next` for declarations emitted inside
+            // `foreach`) and record `sealedOrigin` whenever compile-time expansion consumed caller-supplied or
+            // transient external data (even without braces) so literal braces stay sealed and caller-derived expanded
+            // programs are never learned or persisted as reusable skills (R15-03, R16-07, R17-03, R19-02).
+            program.sealedOrigin = Program.SealedOrigin(params: program.params, steps: program.steps,
+                                                        handlers: program.handlers, doneWhen: program.doneWhen,
+                                                        next: program.next, data: dataSealed)
+            if !dataSealed.isEmpty {
+                program.params = program.params.mapValues { Program.substituteBounded($0, [:], data: dataSealed, budget: &expansionBudget) }
+                program.steps = program.steps.map { $0.substituting([:], data: dataSealed, budget: &expansionBudget) }
+                program.handlers = program.handlers.map {
+                    Handler(when: $0.when.substituting([:], data: dataSealed, budget: &expansionBudget),
+                            steps: $0.steps.map { $0.substituting([:], data: dataSealed, budget: &expansionBudget) })
+                }
+                program.doneWhen = program.doneWhen?.substituting([:], data: dataSealed, budget: &expansionBudget)
+                program.next = program.next.map { Program.substituteBounded($0, [:], data: dataSealed, budget: &expansionBudget) }
+                if expansionBudget.exceeded {
+                    throw ParseError(issues: ["program expansion exceeded maximum size limit"])
+                }
+            }
         }
         return program
     }
@@ -177,11 +233,40 @@ public enum PlanDSL {
             var branch: [Step] = []
             for (i, rawSub) in rawSteps.enumerated() {
                 let sub = try parseStep("\(i + 1) " + rawSub)
-                if sub.action == .conditional { throw LineError("nested 'if' is not allowed") }
+                if sub.action == .conditional || sub.action == .ensure { throw LineError("nested '\(sub.action.rawValue)' is not allowed inside 'if'") }
                 if sub.action == .keydown || sub.action == .keyup { throw LineError("\(sub.action.rawValue) is not allowed inside 'if'") }
                 branch.append(sub)
             }
             return Step(id: id, action: .conditional, guardCondition: guardCond, branchSteps: branch)
+        }
+
+        if action == .ensure {
+            guard let (condSection, bodyRaw) = splitOutsideQuotes(rest, separator: " : ") else {
+                throw LineError("ensure needs '<condition> [within <ms>] : <step>' (spaces around ':')")
+            }
+            var condRaw = condSection
+            var timeout: Int?
+            let withinParts = splitAllOutsideQuotes(condSection, separator: " within ")
+            var limitTok = Tokenizer(withinParts[withinParts.count - 1])
+            if withinParts.count >= 2, var time = try? limitTok.tokens(),
+               let ms = try milliseconds(&time, of: "within"), time.isEmpty {
+                condRaw = withinParts.dropLast().joined(separator: " within ")
+                timeout = Int(ms.rounded())
+            }
+            guard let guardCond = try parseCondition(condRaw) else { throw LineError("ensure needs a condition before ':'") }
+            guard guardCond.isDeterministic else { throw LineError("ensure condition must be deterministic (no check or mark\"...\")") }
+            let rawSteps = splitAllOutsideQuotes(bodyRaw, separator: " ; ").filter { !$0.isEmpty }
+            guard (1...maxBranchSteps).contains(rawSteps.count) else {
+                throw LineError("ensure takes 1 to \(maxBranchSteps) steps separated by ' ; '")
+            }
+            var branch: [Step] = []
+            for (i, rawSub) in rawSteps.enumerated() {
+                let sub = try parseStep("\(i + 1) " + rawSub)
+                if sub.action == .conditional || sub.action == .ensure { throw LineError("nested '\(sub.action.rawValue)' is not allowed inside 'ensure'") }
+                if sub.action == .keydown || sub.action == .keyup { throw LineError("\(sub.action.rawValue) is not allowed inside 'ensure'") }
+                branch.append(sub)
+            }
+            return Step(id: id, action: .ensure, timeoutMs: timeout, guardCondition: guardCond, branchSteps: branch)
         }
 
         if action == .read {
@@ -206,6 +291,33 @@ public enum PlanDSL {
                 throw LineError("read variable name '\(name)' must be letters, digits and _")
             }
             return Step(id: id, action: .read, target: t, text: name, options: readColor ? ["kind": "color"] : nil)
+        }
+
+        if action == .scan {
+            guard let (lhs, rhs) = splitOutsideQuotes(rest, separator: "->") else {
+                throw LineError("scan needs '-> {var}', e.g. scan @AXTable limit 50 -> {rows}")
+            }
+            var tokenizer = Tokenizer(lhs)
+            var tokens = try tokenizer.tokens()
+            let t = try target(&tokens, required: true)
+            var options: [String: String]?
+            if case .word(let kw)? = tokens.first, kw.lowercased() == "limit" {
+                tokens.removeFirst()
+                guard let countWord = word(&tokens), let n = Int(countWord), (1...IRCompiler.maxScanLimit).contains(n) else {
+                    throw LineError("scan limit must be a whole number from 1 to \(IRCompiler.maxScanLimit)")
+                }
+                options = ["limit": "\(n)"]
+            }
+            if let extra = tokens.first { throw LineError("unexpected \(extra) after the arguments of scan") }
+            let dest = rhs.trimmingCharacters(in: .whitespaces)
+            guard dest.hasPrefix("{"), dest.hasSuffix("}") else {
+                throw LineError("scan destination must be {var}, got '\(dest)'")
+            }
+            let name = String(dest.dropFirst().dropLast())
+            guard name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil else {
+                throw LineError("scan variable name '\(name)' must be letters, digits and _")
+            }
+            return Step(id: id, action: .scan, target: t, text: name, options: options)
         }
 
         if action == .frame {
@@ -283,6 +395,46 @@ public enum PlanDSL {
             }
             expect = try parseCondition(cond)
         }
+        if action == .fill {
+            let trimmedBody = body.trimmingCharacters(in: .whitespaces)
+            guard !trimmedBody.isEmpty else {
+                throw LineError("fill needs at least one '<target> = \"value\"' assignment")
+            }
+            let segments = try splitAllOutsideQuotesAndParens(trimmedBody, separator: ",")
+            guard !segments.isEmpty, segments.allSatisfy({ !$0.isEmpty }) else {
+                throw LineError("fill has an empty assignment between commas")
+            }
+            guard segments.count <= IRCompiler.maxFillEntries else {
+                throw LineError("fill takes at most \(IRCompiler.maxFillEntries) assignments")
+            }
+            var entries: [FillEntry] = []
+            entries.reserveCapacity(segments.count)
+            for seg in segments {
+                let halves = try splitAllOutsideQuotesAndParens(seg, separator: "=")
+                guard halves.count == 2 else {
+                    throw LineError("fill assignment '\(seg)' must have the form '<target> = \"value\"'")
+                }
+                var lhsTok = Tokenizer(halves[0])
+                var lhsTokens = try lhsTok.tokens()
+                guard let t = try target(&lhsTokens, required: true) else {
+                    throw LineError("fill assignment '\(seg)' is missing a target")
+                }
+                if let extra = lhsTokens.first {
+                    throw LineError("unexpected \(extra) in fill target '\(halves[0])'")
+                }
+                var rhsTok = Tokenizer(halves[1])
+                var rhsTokens = try rhsTok.tokens()
+                guard let val = string(&rhsTokens) else {
+                    throw LineError("fill assignment for \(t.description) needs a quoted value")
+                }
+                if let extra = rhsTokens.first {
+                    throw LineError("unexpected \(extra) after fill value for \(t.description)")
+                }
+                entries.append(FillEntry(target: t, value: val))
+            }
+            return Step(id: id, action: .fill, expect: expect, timeoutMs: timeout, fillEntries: entries)
+        }
+
         var tokenizer = Tokenizer(body)
         var tokens = try tokenizer.tokens()
         var step = Step(id: id, action: action, expect: expect, timeoutMs: timeout)
@@ -427,7 +579,40 @@ public enum PlanDSL {
             step.target = try target(&tokens, required: false)
             guard let s = string(&tokens) else { throw LineError("paste needs a quoted text") }
             step.text = s
-        case .read, .conditional, .frame:
+        case .adjust:
+            step.target = try target(&tokens, required: true)
+            guard case .word(let toKw)? = tokens.first, toKw.lowercased() == "to" else {
+                throw LineError("adjust needs 'to <number>', e.g. adjust @AXSlider to 50 tolerance 1 max 12")
+            }
+            tokens.removeFirst()
+            guard let goal = number(&tokens) else {
+                throw LineError("adjust needs a finite numeric target after 'to'")
+            }
+            step.amount = goal
+            var options: [String: String] = [:]
+            while case .word(let kw)? = tokens.first {
+                switch kw.lowercased() {
+                case "tolerance", "tol":
+                    tokens.removeFirst()
+                    guard options["tolerance"] == nil else { throw LineError("adjust tolerance is written twice") }
+                    guard let eps = number(&tokens), eps > 0 else {
+                        throw LineError("adjust tolerance must be a finite number greater than 0")
+                    }
+                    options["tolerance"] = number(eps)
+                case "max":
+                    tokens.removeFirst()
+                    guard options["max"] == nil else { throw LineError("adjust max is written twice") }
+                    guard let nWord = word(&tokens), let n = Int(nWord), (1...AdjustBounds.maxAllowedSteps).contains(n) else {
+                        throw LineError("adjust max must be a whole number from 1 to \(AdjustBounds.maxAllowedSteps)")
+                    }
+                    options["max"] = "\(n)"
+                default:
+                    break
+                }
+                if !["tolerance", "tol", "max"].contains(kw.lowercased()) { break }
+            }
+            if !options.isEmpty { step.options = options }
+        case .read, .conditional, .frame, .ensure, .fill, .scan:
             break
         }
         // Whatever is left is something the step would not do: a third drag point, a modifier without `with`.
@@ -645,6 +830,11 @@ public enum PlanDSL {
         short.expect = nil
         short.timeoutMs = nil
         if let text = s.text, text.count > limit { short.text = text.prefix(limit) + "… (\(text.count) characters)" }
+        if let entries = s.fillEntries {
+            short.fillEntries = entries.map { e in
+                e.value.count > limit ? FillEntry(target: e.target, value: e.value.prefix(limit) + "… (\(e.value.count) characters)") : e
+            }
+        }
         return String(serialize(short).drop(while: { $0 != " " }).dropFirst())
     }
 
@@ -721,13 +911,33 @@ public enum PlanDSL {
             if let body = s.branchSteps, !body.isEmpty {
                 parts.append(body.map { String(serialize($0).drop(while: { $0 != " " }).dropFirst()) }.joined(separator: " ; "))
             }
+        case .ensure:
+            if let g = s.guardCondition {
+                let within = s.timeoutMs.map { " within \($0)ms" } ?? ""
+                parts.append("\(serialize(g))\(within) :")
+            }
+            if let body = s.branchSteps, !body.isEmpty {
+                parts.append(body.map { String(serialize($0).drop(while: { $0 != " " }).dropFirst()) }.joined(separator: " ; "))
+            }
+        case .fill:
+            let pairs = (s.fillEntries ?? []).map { "\($0.target.description) = \(quote($0.value))" }
+            parts.append(pairs.joined(separator: ", "))
+        case .scan:
+            if let t = s.target { parts.append(t.description) }
+            if let lim = s.options?["limit"] { parts.append("limit \(lim)") }
+            parts.append("-> {\(s.text ?? "")}")
+        case .adjust:
+            if let t = s.target { parts.append(t.description) }
+            parts.append("to \(number(s.amount ?? 0))")
+            if let tol = s.options?["tolerance"] { parts.append("tolerance \(tol)") }
+            if let m = s.options?["max"] { parts.append("max \(m)") }
         }
         if takesModifiers, let held = s.modifiers, !held.isEmpty {
             parts.append("with " + held.compactMap { modifierSpelling[$0] }.joined(separator: "+"))
         }
         var line = parts.joined(separator: " ")
         if let e = s.expect { line += " -> \(serialize(e))" }
-        if let t = s.timeoutMs { line += " within \(t)ms" }
+        if s.action != .ensure, let t = s.timeoutMs { line += " within \(t)ms" }
         return line
     }
 

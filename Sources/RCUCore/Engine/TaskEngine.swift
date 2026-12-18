@@ -9,6 +9,7 @@ public final class TaskEngine: @unchecked Sendable {
     public let healer: CandidateHealer?
     public let memory: SkillMemory?
     public let atlas: AppAtlas?
+    public let strokes: StrokeBank
     public let safety: SafetyGate
     public let renderer: ObservationRenderer
     public let sessionId: String
@@ -32,7 +33,7 @@ public final class TaskEngine: @unchecked Sendable {
     public init(desktop: DesktopIO, planner: Planner?, grounder: VisualGrounder? = nil, checker: ScreenChecker? = nil,
                 memory: SkillMemory? = nil, safety: SafetyGate = SafetyGate(), renderer: ObservationRenderer = ObservationRenderer(),
                 sessionId: String = "rcu", maxReplans: Int = 2, shown: ShownStates = ShownStates(),
-                healer: CandidateHealer? = nil, atlas: AppAtlas? = nil) {
+                healer: CandidateHealer? = nil, atlas: AppAtlas? = nil, strokes: StrokeBank = .shared) {
         self.shown = shown
         self.desktop = desktop
         self.planner = planner
@@ -41,6 +42,7 @@ public final class TaskEngine: @unchecked Sendable {
         self.healer = healer
         self.memory = memory
         self.atlas = atlas
+        self.strokes = strokes
         self.safety = safety
         self.renderer = renderer
         self.sessionId = sessionId
@@ -226,10 +228,15 @@ public final class TaskEngine: @unchecked Sendable {
     }
 
     /// Lets go of every key a `keydown` step still holds; a release is allowed after cancellation too.
+    /// Keeps any key recorded when its release throws so subsequent cleanup can retry.
     func releaseHeld(_ box: TargetBox, app: AppRef, delivery: DeliveryPreference) async {
         for combo in box.held.reversed() {
-            _ = try? await desktop.perform(.keyUp(combo), on: app, preference: delivery)
-            box.release(combo)
+            do {
+                _ = try await desktop.perform(.keyUp(combo), on: app, preference: delivery)
+                box.release(combo)
+            } catch {
+                continue
+            }
         }
     }
 
@@ -237,7 +244,39 @@ public final class TaskEngine: @unchecked Sendable {
                                  started: DispatchTime) async -> GoalResult {
         let previousFront = await desktop.frontmostApp()
         let box = TargetBox()
-        var result = await runCore(request, fixedProgram: fixedProgram, progress: progress, target: box, started: started)
+        let opCtx = OperationContext.current
+        let opGen = opCtx?.generation ?? StageHub.shared.allocateGeneration()
+        let opId = opCtx?.id ?? "op-\(opGen)"
+        let appLabel = request.app ?? previousFront?.name ?? "Desktop"
+        let hasStage = StageHub.shared.hasSink
+        if hasStage {
+            StageHub.shared.emit(.operationStarted(opId: opId, opGen: opGen, app: appLabel,
+                                                   foreground: request.delivery == .foreground))
+        }
+        let isStructural = request.privacy.disclosure == .structural || StageHub.shared.disclosure == .structural
+        let wrappedProgress: (@Sendable (String) -> Void)? = (hasStage || isStructural) ? { @Sendable message in
+            let safe = isStructural ? "Running step" : String(message.prefix(80))
+            if hasStage {
+                StageHub.shared.emit(.operationStep(opGen: opGen, step: safe))
+            }
+            progress?(isStructural ? safe : message)
+        } : progress
+
+        let gate = AttentionGate.scoped(policy: request.attention, budget: request.attentionBudget)
+        var result = await AttentionGate.$current.withValue(gate) {
+            await runCore(request, fixedProgram: fixedProgram, progress: wrappedProgress, target: box, started: started)
+        }
+        if hasStage {
+            switch result.status {
+            case .succeeded:
+                StageHub.shared.emit(.verifiedDone(opGen: opGen, frame: nil))
+            case .needsHelp, .needsConfirmation:
+                StageHub.shared.emit(.needsAttention(opGen: opGen, frame: nil))
+            case .completed, .failed:
+                break
+            }
+            StageHub.shared.emit(.operationEnded(opGen: opGen))
+        }
         // A key a `keydown` step pressed is let go however the run ended (a release is allowed after cancellation too),
         // and EVERY app touched during the run (including multi-app `.app` switches) is settled before hand-back.
         if let app = box.app {
@@ -252,7 +291,10 @@ public final class TaskEngine: @unchecked Sendable {
         let wantsFront = result.status == .succeeded && GoalContract.derive(goal: request.goal, criterion: request.successCriterion).activation != nil
         if request.restoreFocus, !wantsFront, Self.cancellationReason() == nil, let prev = previousFront,
            let now = await desktop.frontmostApp(), touched.contains(where: { $0.pid == now.pid }), prev.pid != now.pid {
-            try? await desktop.activate(prev)
+            // Restoring the user's own prior frontmost app is guaranteed hand-back cleanup, not a new attention spend.
+            await AttentionGate.$current.withValue(AttentionGate(policy: .foreground)) {
+                try? await desktop.activate(prev)
+            }
         }
         // What the caller is told of the app(s) is read once every app has been handed back and the person's own app is
         // in front again.
@@ -397,9 +439,20 @@ public final class TaskEngine: @unchecked Sendable {
         }
         run.contract = contract
         // A remembered procedure is found from the goal alone: its replay needs targets, not a planning observation.
-        let remembered: (Skill, [String: String])? = fixedProgram == nil
-            ? memory?.match(goal: request.goal, app: app, language: Self.language).flatMap { Self.trustedForReplay($0.0, contract: contract, goal: request.goal) ? $0 : nil }
-            : nil
+        var remembered: (Skill, [String: String], [Int: String])? = nil
+        if fixedProgram == nil, let match = memory?.match(goal: request.goal, app: app, language: Self.language) {
+            let candidateProg = match.0.program
+            // Keep goal-extracted bindings in sealed caller data rather than `program.params` so braces/expressions
+            // inside them are never interpreted as templates (R13-01).
+            let candidateInputs = match.1.merging(request.inputs) { _, input in input }
+            let (resolvedCandidate, _, candIssues) = candidateProg.resolvedValidated(with: candidateInputs)
+            if candIssues.isEmpty {
+                let (branch, decisions) = await predictBranch(for: resolvedCandidate, skill: match.0, run: run)
+                if Self.trustedForReplay(match.0, contract: contract, goal: request.goal, mode: .automatic, branch: branch) {
+                    remembered = (match.0, match.1, decisions)
+                }
+            }
+        }
 
         // Validate bare refs against what the caller was shown for this app BEFORE taking any entry snapshot
         // (for multi-app programs, validate steps before the first `.app`/`.launch` switch upfront and post-switch
@@ -445,7 +498,14 @@ public final class TaskEngine: @unchecked Sendable {
                     if fixedProgram != nil || remembered != nil {
                         // Match the caller's last observation options so `fastRefresh` hits across `look -> act -> observeAfter`;
                         // for CLI/unobserved non-explicit runs (`!run.explicit`), walk all windows as before.
-                        let entryOptions = record?.options ?? SnapshotOptions(walkAllWindows: !run.explicit && fixedProgram != nil)
+                        let rawEntry = record?.options ?? SnapshotOptions(walkAllWindows: !run.explicit && fixedProgram != nil)
+                        let defaults = SnapshotOptions()
+                        let entryOptions = SnapshotOptions(
+                            allWindows: rawEntry.allWindows,
+                            maxElements: rawEntry.maxElements > 0 ? rawEntry.maxElements : defaults.maxElements,
+                            maxDepth: rawEntry.maxDepth > 0 ? rawEntry.maxDepth : defaults.maxDepth,
+                            walkAllWindows: rawEntry.walkAllWindows
+                        )
                         var snap = try await desktop.snapshot(app, options: entryOptions)
                         visibleText.apply(&snap)
                         run.snapshot = snap
@@ -460,7 +520,7 @@ public final class TaskEngine: @unchecked Sendable {
                     run.snapshotMark = mark
                     run.snapshotStructuralMark = structural
                     run.snapshotFullContentMark = content
-                    run.snapshotIsFullWalk = true
+                    run.snapshotIsFullWalk = !(run.snapshot?.truncated ?? true)
                     run.initialSnapshot = run.snapshot
                     run.stale = false
                 }
@@ -472,10 +532,18 @@ public final class TaskEngine: @unchecked Sendable {
 
         let files = OperationContext.current?.files
         for path in contract.outputs { files?.register(path, desktop.fileStamp(path)) }
+        var replayBindings: [String: String] = [:]
+        var replayBindingConflicted = false
+        func effectiveInputs() -> [String: String] {
+            replayBindings.isEmpty ? request.inputs : replayBindings.merging(request.inputs) { _, input in input }
+        }
         var plannedOn = run.planningSnapshot
         func accept(_ p: Program) -> Program {
             plannedOn = run.planningSnapshot
-            for path in Self.filePaths(p.resolved(with: request.inputs)) { files?.register(path, desktop.fileStamp(path)) }
+            let (resolvedForFiles, _, fileIssues) = p.resolvedValidated(with: effectiveInputs())
+            if fileIssues.isEmpty {
+                for path in Self.filePaths(resolvedForFiles) { files?.register(path, desktop.fileStamp(path)) }
+            }
             return Self.anchored(p, in: run.planningSnapshot, marks: shown.last(run.app)?.marks ?? [:])
         }
 
@@ -486,12 +554,14 @@ public final class TaskEngine: @unchecked Sendable {
         let replanBudget = fixedProgram == nil ? maxReplans : 0
         if let fixedProgram {
             program = accept(fixedProgram)
-        } else if let (s, params) = remembered {
+        } else if let (s, params, expectedDecisions) = remembered {
             skill = s
-            program = s.program
-            program.params.merge(params) { _, new in new }
-            program = accept(program)
+            replayBindings = params
+            program = accept(s.program)
             run.fingerprints = Dictionary(s.fingerprints.map { (Self.stepKey($0.key), $0.value) }, uniquingKeysWith: { a, _ in a })
+            if !expectedDecisions.isEmpty {
+                run.expectedBranchDecisions = (expectedDecisions, s.template)
+            }
             skillUse = SkillUse(template: s.template, replayed: true, learned: false)
             progress?("replaying skill \"\(s.template)\"")
         } else {
@@ -506,10 +576,43 @@ public final class TaskEngine: @unchecked Sendable {
                 let kept = parts.filter { if case .check = $0 { return false }; return true }
                 earlier = kept.isEmpty ? nil : kept.count == 1 ? kept[0] : .all(kept)
             }
-            return accept(Program(template: program.template, params: program.params.merging(next.params) { _, n in n },
-                                  steps: next.steps, handlers: next.handlers + program.handlers,
-                                  doneWhen: Self.mergedDone(earlier, next.doneWhen), next: next.next,
-                                  exportedMacros: program.exportedMacros + next.exportedMacros))
+            var stampedNext = next.exportedMacros
+            for i in stampedNext.indices where stampedNext[i].pass == nil {
+                stampedNext[i].pass = run.pass
+            }
+            for (k, newVal) in next.params {
+                if let prev = replayBindings.removeValue(forKey: k), !run.performed.isEmpty, prev != newVal {
+                    replayBindingConflicted = true
+                }
+            }
+            var merged = Program(template: program.template, params: program.params.merging(next.params) { _, n in n },
+                                 steps: next.steps, handlers: next.handlers + program.handlers,
+                                 doneWhen: Self.mergedDone(earlier, next.doneWhen), next: next.next,
+                                 exportedMacros: program.exportedMacros + stampedNext)
+            if program.sealedOrigin != nil || next.sealedOrigin != nil {
+                var origEarlier = program.sealedOrigin?.doneWhen ?? earlier
+                if run.visualUnavailable, let parts = origEarlier?.parts {
+                    let kept = parts.filter { if case .check = $0 { return false }; return true }
+                    origEarlier = kept.isEmpty ? nil : kept.count == 1 ? kept[0] : .all(kept)
+                }
+                let reserved = Set(request.inputs.keys).union(replayBindings.keys)
+                merged.sealedOrigin = Program.SealedOrigin.merge(
+                    previous: program,
+                    next: next,
+                    earlierDone: origEarlier,
+                    extraReserved: reserved,
+                    combineDone: Self.mergedDone
+                )
+            }
+            return accept(merged)
+        }
+        func dropLeadingSteps(_ count: Int) {
+            guard count > 0 else { return }
+            program.steps.removeFirst(min(count, program.steps.count))
+            if var origin = program.sealedOrigin {
+                origin.steps.removeFirst(min(count, origin.steps.count))
+                program.sealedOrigin = origin
+            }
         }
         func refreshObservation() async {
             if let (snap, text) = try? await run.measure(\.observeMs, { try await observe(run.app) }) {
@@ -520,7 +623,11 @@ public final class TaskEngine: @unchecked Sendable {
             }
         }
         func alreadyDone() -> String {
-            let done = Self.readable(run.performed, fingerprints: run.fingerprints, params: program.params, now: run.planningSnapshot)
+            // Render each completed step from its immutable execution-time resolved snapshot so later replans that
+            // redefine parameters never rewrite earlier history, and sealed literals are never re-expanded (R14-03, R15-04).
+            let executed = run.performed.filter { run.stepBranchOutcomes[$0.key] != "skip" }
+                .map { (step: $0.resolved, key: $0.key, unverified: $0.unverified) }
+            let done = Self.readable(executed, fingerprints: run.fingerprints, params: [:], now: run.planningSnapshot)
                 .enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "; ")
             guard !done.isEmpty else { return "" }
             let circling = Self.circling(run.comparableDone).map { " The last of these was done \($0) times without the goal getting closer: reach it another way." } ?? ""
@@ -562,23 +669,55 @@ public final class TaskEngine: @unchecked Sendable {
                                         continuation: note) else { return false }
             program = continuing(next)
             let completed = run.comparableDone
-            let repeated = max(Self.restartedPrefix(program, completed: completed, inputs: request.inputs, planning: run.planningSnapshot),
-                               step == nil ? 0 : Self.repeatedTail(program, completed: completed, failed: "", inputs: request.inputs, planning: run.planningSnapshot))
+            let repeated = max(Self.restartedPrefix(program, completed: completed, inputs: effectiveInputs(), planning: run.planningSnapshot),
+                               step == nil ? 0 : Self.repeatedTail(program, completed: completed, failed: "", inputs: effectiveInputs(), planning: run.planningSnapshot))
             if repeated > 0 {
                 progress?("skipping \(repeated) planned step(s) that repeat work already done")
-                program.steps.removeFirst(repeated)
+                dropLeadingSteps(repeated)
             }
             return true
         }
         var verified = false
         var finalCriterion: Condition?
+        var lastResolvedDoneWhen: Condition?
+        var lastResolvedHandlers: [Handler] = []
         var unresolved: [String] = []
         var unconfirmed = false
         var screenUnchecked: String?
         while true {
-            let resolvedProgram = program.resolved(with: request.inputs)
-            let unfit = PlanDSL.stepIssues(resolvedProgram)
-            var outcome = unfit.isEmpty ? await execute(resolvedProgram, source: program, run: run)
+            for i in program.exportedMacros.indices where program.exportedMacros[i].pass == nil {
+                program.exportedMacros[i].pass = run.pass
+            }
+            if skill == nil {
+                run.expectedBranchDecisions = nil
+            }
+            let (resolvedProgram, resolvedParams, paramIssues) = program.resolvedValidated(with: effectiveInputs())
+            run.activeParams = program.sealedOrigin.map { resolvedParams.merging($0.data) { _, sealed in sealed } } ?? resolvedParams
+            let sourceForExec: Program
+            if let origin = program.sealedOrigin {
+                var s = program
+                s.params = origin.params
+                s.steps = origin.steps
+                s.handlers = origin.handlers
+                s.doneWhen = origin.doneWhen
+                s.next = origin.next ?? program.next
+                sourceForExec = s
+            } else {
+                sourceForExec = program
+            }
+            lastResolvedDoneWhen = paramIssues.isEmpty ? resolvedProgram.doneWhen : nil
+            lastResolvedHandlers = paramIssues.isEmpty ? resolvedProgram.handlers : []
+            let activeAttention = AttentionGate.current?.policy ?? request.attention ?? .backgroundFirst
+            let unfit: [String]
+            if !paramIssues.isEmpty {
+                unfit = paramIssues
+            } else {
+                switch IRAdmitter.admit(resolvedProgram, source: sourceForExec, privacy: request.privacy, attention: activeAttention) {
+                case .success: unfit = []
+                case .failure(let err): unfit = err.issues
+                }
+            }
+            var outcome = unfit.isEmpty ? await execute(resolvedProgram, source: sourceForExec, run: run)
                 : ExecOutcome.failed(step: resolvedProgram.steps.first ?? Step(id: 0, action: .wait), reason: "the program cannot run as written: " + unfit.prefix(3).joined(separator: "; "))
             if !target.held.isEmpty { await releaseHeld(target, app: run.app, delivery: request.delivery) }
             if case .checkpoint(let step, let reason) = outcome, skill != nil || replanBudget == 0 { outcome = .failed(step: step, reason: reason) }
@@ -606,6 +745,9 @@ public final class TaskEngine: @unchecked Sendable {
                 return finish(run, .needsHelp, "the budget of \(request.maxSteps) steps is used up before step \(step.id) (\(PlanDSL_describe(step))); call again to continue, or allow more steps",
                               observation: compact(run), skill: skillUse)
             case .checkpoint(let step, let reason):
+                // Mark any macro invocation interrupted by a checkpoint as incomplete on its originating pass (R8-02).
+                run.failedMainStepIds[run.pass, default: []].insert(run.currentMainStepId ?? step.id)
+                run.currentMainStepId = nil
                 guard await mayContinue() else {
                     return finish(run, .needsHelp, "step \(step.id) failed: \(reason)", observation: compact(run), skill: skillUse)
                 }
@@ -617,10 +759,16 @@ public final class TaskEngine: @unchecked Sendable {
                 }
                 continue
             case .failed(let step, let reason):
+                // Record the enclosing main-program step as failed on its originating pass before any replan increments `run.pass` (R7-04).
+                let failedStepId = run.currentMainStepId ?? step.id
+                run.failedMainStepIds[run.pass, default: []].insert(failedStepId)
+                run.currentMainStepId = nil
                 if let s = skill {
-                    memory?.recordGuardFailure(s.id, app: app)
+                    memory?.recordGuardFailure(s.id, app: app, expectedHash: s.computedHash())
                     run.failedProcedures.insert(s.template)
                     skill = nil
+                    run.expectedBranchDecisions = nil
+                    run.branchDecisions.removeAll()
                     skillUse = SkillUse(template: s.template, replayed: false, learned: false)
                     run.pass += 1
                     progress?("skill guard failed (\(reason)); planning afresh")
@@ -630,8 +778,8 @@ public final class TaskEngine: @unchecked Sendable {
                         return finish(run, .needsHelp, "skill replay failed and planning is unavailable", observation: compact(run))
                     }
                     program = continuing(fresh)
-                    let restarted = Self.restartedPrefix(program, completed: run.comparableDone, inputs: request.inputs, planning: run.planningSnapshot)
-                    if restarted > 0 { program.steps.removeFirst(restarted) }
+                    let restarted = Self.restartedPrefix(program, completed: run.comparableDone, inputs: effectiveInputs(), planning: run.planningSnapshot)
+                    dropLeadingSteps(restarted)
                     continue
                 }
                 if Self.visualFailure(reason) { run.visualUnavailable = true }
@@ -645,21 +793,22 @@ public final class TaskEngine: @unchecked Sendable {
                 }
                 program = continuing(next)
                 let completed = run.comparableDone
-                let restarted = max(Self.restartedPrefix(program, completed: completed, inputs: request.inputs, planning: run.planningSnapshot),
-                                    Self.repeatedTail(program, completed: completed, failed: run.comparableAttempt(step), inputs: request.inputs,
+                let restarted = max(Self.restartedPrefix(program, completed: completed, inputs: effectiveInputs(), planning: run.planningSnapshot),
+                                    Self.repeatedTail(program, completed: completed, failed: run.comparableAttempt(step), inputs: effectiveInputs(),
                                                       planning: run.planningSnapshot))
                 if restarted > 0 {
                     progress?("skipping \(restarted) replanned step(s) that repeat work already done")
-                    program.steps.removeFirst(restarted)
+                    dropLeadingSteps(restarted)
                 }
                 continue
             case .completed:
+                run.currentMainStepId = nil
                 let proven: Bool = await {
-                    guard program.resolved(with: request.inputs).next != nil else { return false }
-                    guard let c = Self.completion(program.resolved(with: request.inputs).doneWhen, contract: contract), Self.provesOutcome(c, contract: contract) else { return false }
+                    guard resolvedProgram.next != nil else { return false }
+                    guard let c = Self.completion(resolvedProgram.doneWhen, contract: contract), Self.provesOutcome(c, contract: contract) else { return false }
                     return await waits.evaluate(c, app: run.app)
                 }()
-                if let remaining = program.resolved(with: request.inputs).next, !proven {
+                if let remaining = resolvedProgram.next, !proven {
                     _ = await run.measure(\.waitMs) { await waits.quiet(run.app, quietMs: 250, minMs: 100, maxMs: min(2500, Double(max(0, run.remainingMs)))) }
                     guard await mayContinue() else {
                         return finish(run, .needsHelp, "the steps ran, but the rest of the goal (\(remaining)) could not be planned within the run's budget",
@@ -674,7 +823,14 @@ public final class TaskEngine: @unchecked Sendable {
                 }
             }
             // Verify: the plan's own checks and the goal's obligations, which no plan can drop.
-            let done = program.resolved(with: request.inputs).doneWhen
+            var done = resolvedProgram.doneWhen
+            if let currentDone = done {
+                switch validateAndAnchorPostSwitch(currentDone, run: run) {
+                case .success(let anchoredDone): done = anchoredDone
+                case .failure(let refErr):
+                    return finish(run, .needsHelp, refErr, observation: compact(run), skill: skillUse)
+                }
+            }
             let criterion = Self.completion(done, contract: contract, styledBefore: await styleKept(run, done: done, contract: contract))
             finalCriterion = criterion
             if let criterion {
@@ -732,8 +888,10 @@ public final class TaskEngine: @unchecked Sendable {
                 if !o.satisfied {
                     if o.judgeUnavailable || Self.visualFailure(o.detail ?? "") { run.visualUnavailable = true }
                     if let s = skill {
-                        memory?.recordFailedReplay(s.id, app: app)
+                        memory?.recordFailedReplay(s.id, app: app, expectedHash: s.computedHash())
                         skill = nil
+                        run.expectedBranchDecisions = nil
+                        run.branchDecisions.removeAll()
                         skillUse = SkillUse(template: s.template, replayed: false, learned: false)
                         run.pass += 1
                         progress?("skill replay not verified (\(o.detail ?? "\(criterion) not met")); planning afresh")
@@ -754,7 +912,7 @@ public final class TaskEngine: @unchecked Sendable {
                             continue
                         }
                     }
-                    if let s = skill { memory?.recordUse(s.id, app: app, success: false) }
+                    if let s = skill { memory?.recordUse(s.id, app: app, success: false, expectedHash: s.computedHash()) }
                     if unconfirmed {
                         var r = finish(run, .needsHelp, "all \(run.records.count) step(s) ran and their checks held (\(criterion)), but \(o.detail ?? Self.resultNotShown); check what the app shows",
                                        observation: compact(run), skill: skillUse)
@@ -783,6 +941,8 @@ public final class TaskEngine: @unchecked Sendable {
 
         // Learn (both planned skills and verified-only 4-gate `act` skill promotion).
         let clean: Bool = {
+            // Nested unverified continuations (inside `if`/`ensure`/`call`/`on`) disqualify positive skill/replay credit (R10-02).
+            guard !run.hasNestedUnverified else { return false }
             guard let first = run.performed.firstIndex(where: { $0.unverified }) else { return true }
             let before = run.performed[...first].map { PlanDSL.serialize(Step(id: 0, action: $0.step.action, target: $0.step.target, to: $0.step.to,
                                                                            text: $0.step.text, menu: $0.step.menu)) }
@@ -791,12 +951,34 @@ public final class TaskEngine: @unchecked Sendable {
             }
         }()
         if let learned = learnSkillIfVerified(program: program, run: run, app: app, contract: contract, criterion: finalCriterion,
-                                              verified: verified, clean: clean, fixedProgram: fixedProgram, skill: skill, atlas: atlas) {
+                                              verified: verified, clean: clean, fixedProgram: fixedProgram, skill: skill, atlas: atlas,
+                                              replayBindings: replayBindings, replayBindingConflicted: replayBindingConflicted,
+                                              verifiedDoneWhen: lastResolvedDoneWhen, verifiedHandlers: lastResolvedHandlers) {
             skillUse = learned
         }
-        if let atlas, verified, clean, !program.exportedMacros.isEmpty {
+        // Never promote `exportedMacros` from a replayed `Skill` — only freshly expanded runs may promote (R5-04).
+        if let atlas, verified, clean, skill == nil, !program.exportedMacros.isEmpty {
             let bundleId = app.bundleId ?? app.name
-            promoteExportedDefs(program.exportedMacros, bundleId: bundleId, verified: verified, atlas: atlas)
+            // Restrict macro verification proof strictly to mutating steps verified in each macro's OWN originating
+            // main-program pass (never `on` handlers, called procedures, or unrelated replan passes — R2-20, R4-03).
+            let executedMacros = program.exportedMacros.filter { def in
+                guard def.invoked, !def.expandedStepIds.isEmpty else { return false }
+                let pass = def.pass ?? run.pass
+                let passIds = run.verifiedMainStepIds[pass] ?? []
+                let completedIds = run.completedMainStepIds[pass] ?? []
+                let failedIds = run.failedMainStepIds[pass] ?? []
+                // Exclude any macro whose invocation failed, hit a checkpoint, or did not complete every
+                // expanded step cleanly on its originating pass (R7-04, R8-02).
+                guard !def.expandedStepIds.contains(where: { failedIds.contains($0) }) else { return false }
+                guard def.expandedStepIds.allSatisfy({ completedIds.contains($0) }) else { return false }
+                return def.expandedStepIds.contains(where: { passIds.contains($0) })
+            }
+            let branch = ProcedureEligibility.branchSignature(run.branchDecisions)
+            if !executedMacros.isEmpty {
+                promoteExportedDefs(executedMacros, bundleId: bundleId, verified: verified, atlas: atlas,
+                                    appVersion: app.version, toolkit: app.toolkit, branch: branch,
+                                    invocationEffectObserved: true)
+            }
         }
 
         target.app = run.app
@@ -820,7 +1002,7 @@ public final class TaskEngine: @unchecked Sendable {
             r.unresolved = unresolved
             return r
         }
-        if Self.asksForInformation(request.goal), contract.isEmpty, !Self.checksAnswer(program.resolved(with: request.inputs).doneWhen, goal: request.goal) {
+        if Self.asksForInformation(request.goal), contract.isEmpty, !Self.checksAnswer(lastResolvedDoneWhen, goal: request.goal) {
             var r = finish(run, .succeeded, "the steps ran and their checks held; the answer is what the app shows (read from the screen, not checked)",
                            observation: shownTextAfter, skill: skillUse)
             r.verification = .answerShown
@@ -835,6 +1017,10 @@ public final class TaskEngine: @unchecked Sendable {
 
     func plan(_ run: Run, observation: String, failure: String?, previous: Program?, continuation: String? = nil) async -> Program? {
         guard let planner else { return nil }
+        guard run.request.privacy.disclosure == .full else {
+            run.progress?("planning disabled under structural disclosure")
+            return nil
+        }
         run.progress?(failure != nil ? "replanning" : continuation != nil ? "planning the next steps" : "planning")
         run.timing.planningRounds += 1
         OperationContext.current?.requests.round = run.timing.planningRounds
@@ -866,18 +1052,107 @@ public final class TaskEngine: @unchecked Sendable {
         return "\(name) = \(head)\(more ? "…" : "") (\(size))"
     }
 
+    /// Appends an executed step (with resolved target/value and current output file stamps) to `run.timeline`.
+    func recordTimelineStep(_ step: Step, started: Date, inPanel: Bool, run: Run) {
+        let idx = run.timeline.count
+        run.timeline.append((step, started, inPanel))
+        if let label = run.lastResolvedLabel { run.timelineLabels[idx] = label }
+        if let outputs = run.contract?.outputs, !outputs.isEmpty {
+            var stamps: [String: FileStamp?] = [:]
+            for path in outputs { stamps[path] = desktop.fileStamp(path) }
+            run.outputStampsAfter[idx] = stamps
+        }
+    }
+
+    /// Validates bare refs against the current app's caller-visible shown state after any `.app`/`.launch` switch (R3-07).
+    func validatePostSwitchRefs(_ refs: [String], run: Run) -> String? {
+        guard !refs.isEmpty else { return nil }
+        guard let appShown = shown.last(run.app) else {
+            run.target?.showWhole = true
+            return "the step names \(refs[0]), but \(run.app.name) has not been looked at in this session"
+        }
+        if let unseen = refs.first(where: { !appShown.refs.contains($0) }) {
+            run.target?.showWhole = true
+            return "the step names \(unseen), which no observation of \(run.app.name) in this session has shown you"
+        }
+        return nil
+    }
+
+    /// Validates bare refs in `condition` against the current app's caller-visible shown state after any `.app`/`.launch`
+    /// switch, and re-anchors those refs to the destination's shown snapshot/marks (clearing any anchor carried over from
+    /// an earlier app before the switch — R3-07).
+    enum PostSwitchCondition {
+        case success(Condition)
+        case failure(String)
+    }
+
+    func validateAndAnchorPostSwitch(_ condition: Condition, run: Run) -> PostSwitchCondition {
+        guard run.hasSwitchedApp else { return .success(condition) }
+        let refs = Self.bareRefs(Program(steps: [], doneWhen: condition))
+        if run.explicit, run.request.refsNeedObservation {
+            if let err = validatePostSwitchRefs(refs, run: run) { return .failure(err) }
+        }
+        guard !refs.isEmpty, let appShown = shown.last(run.app) else { return .success(condition) }
+        func strip(_ t: Target) -> Target {
+            var t = t
+            if t.ref != nil, t.role == nil, t.label == nil, t.identifier == nil { t.anchor = nil }
+            if let scope = t.scope {
+                switch scope {
+                case .inside(let inner): t.scope = .inside(strip(inner))
+                case .spatial(let rel, let inner): t.scope = .spatial(rel, strip(inner))
+                case .ordinal, .cell: break
+                }
+            }
+            if !t.fallbacks.isEmpty { t.fallbacks = t.fallbacks.map(strip) }
+            return t
+        }
+        let stripped = condition.mapTargets(strip)
+        let reanchored = Self.anchored(Program(steps: [], doneWhen: stripped),
+                                       in: appShown.snapshot,
+                                       marks: appShown.marks).doneWhen ?? stripped
+        return .success(reanchored)
+    }
+
     /// Executes `program.steps` in sequence, propagating `following` into recursive handler, procedure and `if`-branch
     /// invocations so the input barrier knows accurately whether an accessibility action follows.
-    func execute(_ program: Program, source: Program? = nil, run: Run, keyBase: Int = 0, following: Step? = nil) async -> ExecOutcome {
+    /// `recordPerformed` is `false` for all recursive invocations so nested branch/handler steps are never flattened
+    /// into top-level `run.performed` (R3-01), while `source` still preserves placeholder provenance (R2-28).
+    /// `trackBranches` is `false` inside `on` handlers and nested branches so they do not alter the enclosing branch signature.
+    func execute(_ program: Program, source: Program? = nil, run: Run, keyBase: Int = 0, following: Step? = nil,
+                 inMainProgram: Bool = true, recordPerformed: Bool = true, trackBranches: Bool = true) async -> ExecOutcome {
         let keyBase = keyBase + run.pass * 100_000
         func note(_ index: Int, unverified: Bool) {
-            guard let source, index < source.steps.count else { return }
-            run.performed.append((source.steps[index], keyBase + Self.stepKey(program.steps[index].id), unverified))
+            var effectiveUnverified = unverified
+            if inMainProgram && index < program.steps.count {
+                let sid = program.steps[index].id
+                let alreadyFailed = run.failedMainStepIds[run.pass]?.contains(sid) ?? false
+                if unverified || alreadyFailed {
+                    effectiveUnverified = true
+                    run.failedMainStepIds[run.pass, default: []].insert(sid)
+                    run.completedMainStepIds[run.pass]?.remove(sid)
+                } else {
+                    run.completedMainStepIds[run.pass, default: []].insert(sid)
+                }
+            } else if unverified {
+                // Propagate nested unverified continuations (inside `if`, `ensure`, `call`, or `on` handlers)
+                // to both the enclosing main-program step (macro promotion) and skill/replay eligibility (R9-01, R10-02).
+                run.hasNestedUnverified = true
+                if let enclosingId = run.currentMainStepId {
+                    run.failedMainStepIds[run.pass, default: []].insert(enclosingId)
+                    run.completedMainStepIds[run.pass]?.remove(enclosingId)
+                }
+            }
+            guard recordPerformed, let source, index < source.steps.count else { return }
+            let resolvedStep = program.steps[index]
+            run.performed.append((source.steps[index], resolvedStep, keyBase + Self.stepKey(resolvedStep.id), effectiveUnverified))
         }
+        if inMainProgram { run.currentMainStepId = nil }
         var index = 0
         var handled = Set<Int>()
+        var handlerSnapshotIndex: Int?
         while index < program.steps.count {
             let step = program.steps[index]
+            if inMainProgram { run.currentMainStepId = step.id }
             let nextInSequence = index + 1 < program.steps.count ? program.steps[index + 1] : following
             if let reason = Self.cancellationReason() { return .cancelled(step: step, reason: reason) }
             if run.remainingMs <= 0 { return .outOfTime(step: step) }
@@ -886,22 +1161,26 @@ public final class TaskEngine: @unchecked Sendable {
             // Predicted interruptions that are already on screen run first: window-level handlers AND pre-step
             // `on exists @AXSheet` / `@AXDialog` handlers checked against the current snapshot.
             for (hi, h) in program.handlers.enumerated() where !handled.contains(hi) && h.when.isDeterministic && Self.handlerApplies(h) {
-                let canPreCheck = !WaitHub.needsElements(h.when) || Self.isSheetOrDialogHandler(h.when)
+                guard case .success(let whenCond) = validateAndAnchorPostSwitch(h.when, run: run) else { continue }
+                let canPreCheck = !WaitHub.needsElements(whenCond) || Self.isSheetOrDialogHandler(whenCond)
                 guard canPreCheck else { continue }
                 let triggered: Bool
-                if !WaitHub.needsElements(h.when) {
-                    triggered = await waits.evaluate(h.when, app: run.app, allowSessionWrittenFiles: run.explicit)
+                if !WaitHub.needsElements(whenCond) {
+                    triggered = await waits.evaluate(whenCond, app: run.app, allowSessionWrittenFiles: run.explicit)
                 } else if let snap = run.snapshot, !run.stale {
-                    triggered = WaitHub.evaluateElements(h.when, snap)
+                    triggered = WaitHub.evaluateElements(whenCond, snap)
                 } else if let snap = try? await currentSnapshot(run) {
-                    triggered = WaitHub.evaluateElements(h.when, snap)
+                    triggered = WaitHub.evaluateElements(whenCond, snap)
                 } else {
                     triggered = false
                 }
                 if triggered {
                     handled.insert(hi)
-                    let sub = await execute(Program(steps: h.steps), run: run,
-                                            keyBase: keyBase - run.pass * 100_000 + (hi + 1) * 1000, following: step)
+                    if recordPerformed { run.recordExecutedHandler(hi, in: program.handlers, snapshotIndex: &handlerSnapshotIndex) }
+                    let srcHandler: Program? = source.flatMap { hi < $0.handlers.count ? Program(steps: $0.handlers[hi].steps) : nil }
+                    let sub = await execute(Program(steps: h.steps), source: srcHandler, run: run,
+                                            keyBase: keyBase - run.pass * 100_000 + (hi + 1) * 1000, following: step,
+                                            inMainProgram: false, recordPerformed: false, trackBranches: false)
                     if case .completed = sub { continue }
                     return sub
                 }
@@ -913,6 +1192,7 @@ public final class TaskEngine: @unchecked Sendable {
             if step.action == .call {
                 let sub = await callProcedure(step, run: run, following: nextInSequence)
                 guard case .completed = sub else { return sub }
+                note(index, unverified: false)
                 index += 1
                 continue
             }
@@ -928,20 +1208,134 @@ public final class TaskEngine: @unchecked Sendable {
                 guard guardCond.isDeterministic else {
                     return .failed(step: step, reason: "if guard must be a deterministic condition")
                 }
+                let anchoredGuard: Condition
+                switch validateAndAnchorPostSwitch(guardCond, run: run) {
+                case .success(let c): anchoredGuard = c
+                case .failure(let refErr): return .failed(step: step, reason: refErr)
+                }
                 let tCond = DispatchTime.now()
-                let holds = await waits.evaluate(guardCond, app: run.app, allowSessionWrittenFiles: run.explicit)
+                let verdict = await waits.evaluateVerdict(anchoredGuard, app: run.app, canvas: run.activeCanvas,
+                                                          allowSessionWrittenFiles: run.explicit)
+                let holds: Bool
+                switch verdict {
+                case .true:
+                    holds = true
+                case .false:
+                    holds = false
+                case .unknown(let why):
+                    if trackBranches {
+                        run.branchDecisions.append("\(step.id):unknown")
+                        run.stepBranchOutcomes[keyBase + Self.stepKey(step.id)] = "unknown"
+                    }
+                    // Record an unreadable, unentered guard as `.notIssued` so it is never reported to the replanner
+                    // as completed work (`tookEffect == false`), while keeping its diagnostic outcome (R7-03).
+                    run.records.append(StepRecord(id: step.id, description: PlanDSL_describe(step),
+                                                  outcome: "unverified: guard \(guardCond) unreadable (\(why))",
+                                                  mode: nil, resolvedVia: nil, ms: ms(tCond), effectState: .notIssued))
+                    if let guardInfo = run.expectedBranchDecisions {
+                        return .failed(step: step, reason: "the procedure \"\(guardInfo.label)\" could not read its guard condition (\(why))")
+                    }
+                    return .failed(step: step, reason: "if guard \(guardCond) could not be read reliably (\(why))")
+                }
+                let decision = "\(step.id):\(holds ? "run" : "skip")"
+                if trackBranches, let guardInfo = run.expectedBranchDecisions,
+                   let expected = guardInfo.decisions[step.id], expected != decision {
+                    return .failed(step: step, reason: "the procedure \"\(guardInfo.label)\" diverged from its verified branch (\(expected) vs \(decision))")
+                }
+                if trackBranches {
+                    run.branchDecisions.append(decision)
+                    run.stepBranchOutcomes[keyBase + Self.stepKey(step.id)] = holds ? "run" : "skip"
+                }
+                let sourceStep: Step? = source.flatMap { index < $0.steps.count ? $0.steps[index] : nil }
                 if holds {
-                    let sub = await execute(Program(steps: branch), run: run,
+                    let srcBranch: Program? = sourceStep?.branchSteps.map { Program(steps: $0) }
+                    let recordsBefore = run.records.count
+                    let sub = await execute(Program(steps: branch), source: srcBranch, run: run,
                                             keyBase: keyBase - run.pass * 100_000 + (step.id + 1) * 2000,
-                                            following: nextInSequence)
+                                            following: nextInSequence, inMainProgram: false, recordPerformed: false,
+                                            trackBranches: false)
                     guard case .completed = sub else { return sub }
+                    if inMainProgram,
+                       run.records[recordsBefore...].contains(where: { $0.resolvedEffectState.isObservableExecutionProof }) {
+                        run.verifiedMainStepIds[run.pass, default: []].insert(step.id)
+                    }
                     note(index, unverified: false)
                 } else {
                     run.records.append(StepRecord(id: step.id, description: PlanDSL_describe(step),
                                                   outcome: "skipped: guard \(guardCond) did not hold",
-                                                  mode: nil, resolvedVia: nil, ms: ms(tCond)))
+                                                  mode: nil, resolvedVia: nil, ms: ms(tCond), effectState: .notIssued))
                     run.progress?("step \(step.id): skipped, guard \(guardCond) did not hold")
+                    // Preserve skipped conditional guards in learned programs with their `skip` decision (R5-03).
+                    note(index, unverified: false)
                 }
+                index += 1
+                continue
+            }
+
+            let sourceStep: Step? = source.flatMap { index < $0.steps.count ? $0.steps[index] : nil }
+            // V2.2 declarative compound verbs (`ensure`, `fill`, `scan`, `adjust`).
+            if [.ensure, .fill, .scan, .adjust].contains(step.action) {
+                // Enforce post-switch bare-ref validation before any compound reads, skips, or mutations (P1-18, R2-19, R3-07).
+                if run.explicit, run.request.refsNeedObservation, run.hasSwitchedApp {
+                    let stepRefs = Self.bareRefs(Program(steps: [step]))
+                    if let refErr = validatePostSwitchRefs(stepRefs, run: run) {
+                        return .failed(step: step, reason: refErr)
+                    }
+                }
+                // Drain any deferred expectation before running a compound verb (P1-15).
+                let pendingCompoundCheck = run.deferredCheck
+                run.deferredCheck = nil
+                if let check = pendingCompoundCheck {
+                    let o = await run.measureWait { await waits.wait(check, app: run.app, timeoutMs: min(2500, max(200, run.remainingMs))) }
+                    if !o.satisfied {
+                        return .failed(step: step, reason: "after committing the typed text, \(o.detail ?? "\(check) not met")")
+                    }
+                }
+                let sub: ExecOutcome
+                switch step.action {
+                case .ensure:
+                    sub = await executeEnsure(step, run: run, keyBase: keyBase, following: nextInSequence,
+                                              sourceStep: sourceStep, inMainProgram: inMainProgram,
+                                              trackBranches: trackBranches)
+                case .fill:
+                    sub = await executeFill(step, run: run, keyBase: keyBase, following: nextInSequence, sourceStep: sourceStep)
+                case .scan:
+                    sub = await executeScan(step, run: run)
+                case .adjust:
+                    sub = await executeAdjust(step, run: run, keyBase: keyBase, following: nextInSequence)
+                default:
+                    sub = .completed
+                }
+                guard case .completed = sub else { return sub }
+                if step.expect != nil {
+                    let resolvedStep: Step
+                    do {
+                        resolvedStep = try Self.applyingTainted(step, tainted: run.taintedVars, inPanel: run.lastStepInPanel,
+                                                                sourceStep: sourceStep, inputs: run.activeParams)
+                    } catch {
+                        return .failed(step: step, reason: "\(error)")
+                    }
+                    if let rawExpect = resolvedStep.expect {
+                        let expect: Condition
+                        switch validateAndAnchorPostSwitch(rawExpect, run: run) {
+                        case .success(let c): expect = c
+                        case .failure(let refErr): return .failed(step: step, reason: refErr)
+                        }
+                        let o = await run.measureWait {
+                            await waits.wait(expect, app: run.app, timeoutMs: min(step.timeoutMs ?? 3000, max(200, run.remainingMs)),
+                                             allowSessionWrittenFiles: run.explicit)
+                        }
+                        run.stale = true
+                        if !o.satisfied || o.unobserved {
+                            return .failed(step: step, reason: o.detail ?? "\(expect) not met")
+                        }
+                    }
+                }
+                if inMainProgram, step.action != .scan,
+                   let lastRec = run.records.last, lastRec.id == step.id, lastRec.resolvedEffectState.isObservableExecutionProof {
+                    run.verifiedMainStepIds[run.pass, default: []].insert(step.id)
+                }
+                note(index, unverified: false)
                 index += 1
                 continue
             }
@@ -956,7 +1350,12 @@ public final class TaskEngine: @unchecked Sendable {
                     run.deferredCheck = nil
                     let t0 = DispatchTime.now()
                     var unmet: String?
-                    if let e = step.expect {
+                    if let rawE = step.expect {
+                        let e: Condition
+                        switch validateAndAnchorPostSwitch(rawE, run: run) {
+                        case .success(let c): e = c
+                        case .failure(let refErr): return .failed(step: step, reason: refErr)
+                        }
                         let o = await run.measureWait {
                             await waits.wait(e, app: run.app, timeoutMs: min(step.timeoutMs ?? 3000, max(200, run.remainingMs)),
                                              allowSessionWrittenFiles: run.explicit)
@@ -966,22 +1365,30 @@ public final class TaskEngine: @unchecked Sendable {
                     }
                     run.records.append(StepRecord(id: step.id, description: PlanDSL_describe(step),
                                                   outcome: "skipped: the file was already opened from the panel" + (unmet.map { "; \($0)" } ?? ""),
-                                                  mode: nil, resolvedVia: nil, ms: ms(t0)))
+                                                  mode: nil, resolvedVia: nil, ms: ms(t0), effectState: .notIssued))
                     run.progress?("step \(step.id): skipped, the file was already opened from the panel")
                     if let unmet { return .failed(step: step, reason: "the file was opened from the panel, but \(unmet)") }
+                    if inMainProgram { run.completedMainStepIds[run.pass, default: []].insert(step.id) }
                     index += 1
                     continue
                 }
             }
             // Formatting commands toggle (Bold applied to bold text removes it): one whose own style check already holds
             // is done, and running it again would undo it.
-            if [.menu, .press, .click, .key].contains(step.action), let e = step.expect, Self.isStyleCheck(e), await waits.evaluate(e, app: run.app) {
-                run.records.append(StepRecord(id: step.id, description: PlanDSL_describe(step), outcome: "skipped: already shows \(e)",
-                                              mode: nil, resolvedVia: nil, ms: 0))
-                run.progress?("step \(step.id): skipped, the text already shows \(e)")
-                note(index, unverified: false)
-                index += 1
-                continue
+            if [.menu, .press, .click, .key].contains(step.action), let rawE = step.expect, Self.isStyleCheck(rawE) {
+                let e: Condition
+                switch validateAndAnchorPostSwitch(rawE, run: run) {
+                case .success(let c): e = c
+                case .failure(let refErr): return .failed(step: step, reason: refErr)
+                }
+                if await waits.evaluate(e, app: run.app) {
+                    run.records.append(StepRecord(id: step.id, description: PlanDSL_describe(step), outcome: "skipped: already shows \(e)",
+                                                  mode: nil, resolvedVia: nil, ms: 0, effectState: .notIssued))
+                    run.progress?("step \(step.id): skipped, the text already shows \(e)")
+                    note(index, unverified: false)
+                    index += 1
+                    continue
+                }
             }
             let pendingCheck = run.deferredCheck
             run.deferredCheck = nil
@@ -995,13 +1402,10 @@ public final class TaskEngine: @unchecked Sendable {
                 default: took = false
                 }
                 guard took else { return }
-                let idx = run.timeline.count
-                run.timeline.append((step, started, run.lastStepInPanel))
-                if let label = run.lastResolvedLabel { run.timelineLabels[idx] = label }
-                if let outputs = run.contract?.outputs, !outputs.isEmpty {
-                    var stamps: [String: FileStamp?] = [:]
-                    for path in outputs { stamps[path] = desktop.fileStamp(path) }
-                    run.outputStampsAfter[idx] = stamps
+                recordTimelineStep(step, started: started, inPanel: run.lastStepInPanel, run: run)
+                if inMainProgram,
+                   let lastRec = run.records.last, lastRec.id == step.id, lastRec.resolvedEffectState.isObservableExecutionProof {
+                    run.verifiedMainStepIds[run.pass, default: []].insert(step.id)
                 }
             }
             // Keep the input barrier when no next step exists if completion checks, continuation, or contract
@@ -1011,7 +1415,7 @@ public final class TaskEngine: @unchecked Sendable {
 
             let started = Date()
             var outcome = await perform(step, run: run, preference: run.request.delivery, key: keyBase + Self.stepKey(step.id),
-                                        hasFollowingBarrier: hasFollowingBarrier)
+                                        hasFollowingBarrier: hasFollowingBarrier, sourceStep: sourceStep)
             track(outcome, started: started)
             var committedUnchecked = false
             if case .success = outcome, let check = pendingCheck {
@@ -1038,7 +1442,7 @@ public final class TaskEngine: @unchecked Sendable {
                     let first = run.stepBackgroundKinds
                     let retried = Date()
                     let retry = await perform(step, run: run, preference: .foreground, key: keyBase + Self.stepKey(step.id),
-                                              hasFollowingBarrier: hasFollowingBarrier)
+                                              hasFollowingBarrier: hasFollowingBarrier, sourceStep: sourceStep)
                     track(retry, started: retried)
                     if case .success = retry {
                         if !run.lastStepInPanel, let kind = Self.droppedKind(background: first, effectShown: run.stepEffectShown, action: step.action, receipt: run.lastReceipt),
@@ -1056,10 +1460,14 @@ public final class TaskEngine: @unchecked Sendable {
                 let applied = committedUnchecked || run.records.last?.outcome.hasPrefix("unverified") == true
                 var recovered = false
                 for (hi, h) in program.handlers.enumerated() where !handled.contains(hi) && Self.handlerApplies(h) {
-                    if h.when.isDeterministic, await waits.evaluate(h.when, app: run.app, allowSessionWrittenFiles: run.explicit) {
+                    guard case .success(let whenCond) = validateAndAnchorPostSwitch(h.when, run: run) else { continue }
+                    if whenCond.isDeterministic, await waits.evaluate(whenCond, app: run.app, allowSessionWrittenFiles: run.explicit) {
                         handled.insert(hi)
-                        let sub = await execute(Program(steps: h.steps), run: run,
-                                                keyBase: keyBase - run.pass * 100_000 + (hi + 1) * 1000, following: step)
+                        if recordPerformed { run.recordExecutedHandler(hi, in: program.handlers, snapshotIndex: &handlerSnapshotIndex) }
+                        let srcHandler: Program? = source.flatMap { hi < $0.handlers.count ? Program(steps: $0.handlers[hi].steps) : nil }
+                        let sub = await execute(Program(steps: h.steps), source: srcHandler, run: run,
+                                                keyBase: keyBase - run.pass * 100_000 + (hi + 1) * 1000, following: step,
+                                                inMainProgram: false, recordPerformed: false, trackBranches: false)
                         guard case .completed = sub else { return sub }
                         recovered = true
                         break
@@ -1178,6 +1586,8 @@ public func PlanDSL_describe(_ s: Step) -> String {
     case .conditional:
         if let cond = s.guardCondition { parts.append(cond.description + ":") }
         if let branch = s.branchSteps { parts.append(branch.map(PlanDSL_describe).joined(separator: "; ")) }
+    case .ensure, .fill, .scan, .adjust:
+        return PlanDSL.brief(s)
     default:
         if let t = s.target { parts.append(t.description) }
         if let t = s.to { parts.append("→ \(t.description)") }

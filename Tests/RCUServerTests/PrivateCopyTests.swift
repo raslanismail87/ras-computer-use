@@ -42,6 +42,8 @@ import Testing
         let slot0 = try #require(PrivateCopy.acquireSlot(source: source, in: dir, slotCount: 4))
         let slot1 = try #require(PrivateCopy.acquireSlot(source: source, in: dir, slotCount: 4))
         #expect(slot0.index == 0 && !slot0.reused)
+        let fdFlags = fcntl(slot0.lockFD, F_GETFD)
+        #expect(fdFlags >= 0 && (fdFlags & FD_CLOEXEC) != 0)
         #expect(slot1.index == 1 && !slot1.reused)
         #expect(slot0.binaryPath != slot1.binaryPath)
         #expect(access(slot0.binaryPath, X_OK) == 0)

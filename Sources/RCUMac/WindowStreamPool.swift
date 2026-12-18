@@ -13,10 +13,18 @@ actor WindowStreamPool {
     static let maxPerApp = 6
     static let maxGlobal = 8
 
+    private struct PendingStart {
+        let gen: UInt64
+        let pid: pid_t
+        let task: Task<WindowPulse?, Never>
+    }
+
     private var pulses: [CGWindowID: WindowPulse] = [:]
     /// Window server bounds when each pulse was last configured; ScreenCaptureKit's frame can differ by a point or two.
     private var placed: [CGWindowID: CGRect] = [:]
-    private var starting: [CGWindowID: Task<WindowPulse?, Never>] = [:]
+    private var starting: [CGWindowID: PendingStart] = [:]
+    private var nextStartGen: UInt64 = 0
+    private var poolGeneration: UInt64 = 0
     private var sweeper: Task<Void, Never>?
     private var exitHookInstalled = false
 
@@ -25,7 +33,7 @@ actor WindowStreamPool {
     func pulse(pid: pid_t, window: CGWindowID, knownBounds: CGRect? = nil) async -> WindowPulse? {
         installExitHookIfNeeded()
         if let p = pulses[window] {
-            if !p.isStopped, let now = knownBounds ?? Background.window(window)?.bounds, let then = placed[window] {
+            if p.pid == pid, !p.isStopped, let now = knownBounds ?? Background.window(window)?.bounds, let then = placed[window] {
                 let newScale = NSScreenScale.scale(for: now)
                 let sameSize = abs(now.width - then.width) < 1 && abs(now.height - then.height) < 1
                 let sameScale = abs(newScale - p.displayScale) < 0.01
@@ -53,23 +61,56 @@ actor WindowStreamPool {
             }
             await p.stop()
         }
-        if let running = starting[window] { return await running.value }
+        if let running = starting[window] {
+            if running.pid == pid {
+                return await running.task.value
+            }
+            starting[window] = nil
+            running.task.cancel()
+        }
         let bounds = knownBounds ?? Background.window(window)?.bounds
-        let task = Task<WindowPulse?, Never> {
-            try? await bounded(ms: 1200, "the window's capture stream", orRelease: { await $0.stop() }) {
+        nextStartGen &+= 1
+        let myGen = nextStartGen
+        let startPoolGen = poolGeneration
+        // Waiters await the validated publication task (not raw `WindowPulse.start`) so an evicted/superseded stream
+        // is never returned to a concurrent caller (R2-30).
+        let publishTask = Task<WindowPulse?, Never> { [weak self] in
+            let made: WindowPulse? = try? await bounded(ms: 1200, "the window's capture stream", orRelease: { await $0.stop() }) {
                 let win = try await ShareableContentCache.shared.window(pid: pid, windowId: window)
                 return try await WindowPulse.start(pid: pid, window: win)
             }
+            guard let self else {
+                if let made { await made.stop() }
+                return nil
+            }
+            return await self.commitStart(window: window, pid: pid, gen: myGen, startPoolGen: startPoolGen,
+                                          made: made, bounds: bounds)
         }
-        starting[window] = task
-        let made = await task.value
+        starting[window] = PendingStart(gen: myGen, pid: pid, task: publishTask)
+        return await publishTask.value
+    }
+
+    private func commitStart(window: CGWindowID, pid: pid_t, gen myGen: UInt64, startPoolGen: UInt64,
+                             made: WindowPulse?, bounds: CGRect?) async -> WindowPulse? {
+        guard let made else {
+            if starting[window]?.gen == myGen { starting[window] = nil }
+            return nil
+        }
+        // Keep `starting[window]` reserved across `enforceCapacity` so reentrant callers cannot race publication.
+        await enforceCapacity(addingFor: pid)
+        guard starting[window]?.gen == myGen, starting[window]?.pid == pid, made.pid == pid, poolGeneration == startPoolGen, !Task.isCancelled else {
+            if starting[window]?.gen == myGen { starting[window] = nil }
+            await made.stop()
+            return nil
+        }
         starting[window] = nil
-        if let made {
-            await enforceCapacity(addingFor: pid)
-            pulses[window] = made
-            placed[window] = bounds ?? made.frame
-            sweep()
+        let previous = pulses[window]
+        pulses[window] = made
+        placed[window] = bounds ?? made.frame
+        if let previous, previous !== made {
+            await previous.stop()
         }
+        sweep()
         return made
     }
 
@@ -90,11 +131,25 @@ actor WindowStreamPool {
         existingPulse(windowId: windowId)?.epoch
     }
 
+    /// Monotonic stream instance identity and current epoch of a warm stream, if running.
+    func streamIdentity(for windowId: CGWindowID) -> (instanceId: UInt64, epoch: UInt64)? {
+        existingPulse(windowId: windowId)?.identity
+    }
+
+    /// Three-state freshness check distinguishing unchanged, observed change, and missing/interrupted stream continuity.
+    func regionFreshness(windowId: CGWindowID, normalizedRect: ScreenRect, sinceHostTime: UInt64,
+                         epoch: UInt64?, streamInstanceId: UInt64? = nil) -> RegionFreshness {
+        guard let p = existingPulse(windowId: windowId) else { return .unobserved("no warm stream") }
+        return p.regionFreshness(normalizedRect: normalizedRect, sinceHostTime: sinceHostTime,
+                                 epoch: epoch, streamInstanceId: streamInstanceId)
+    }
+
     /// Fast 0 ms check whether a continuously watched window's normalized region has had zero pixel diffs
     /// since `sinceHostTime` (on `CMClockGetHostTimeClock()`).
-    func isRegionUnchanged(windowId: CGWindowID, normalizedRect: ScreenRect, sinceHostTime: UInt64, epoch: UInt64?) -> Bool {
-        guard let p = existingPulse(windowId: windowId) else { return false }
-        return p.isRegionUnchanged(normalizedRect: normalizedRect, sinceHostTime: sinceHostTime, epoch: epoch)
+    func isRegionUnchanged(windowId: CGWindowID, normalizedRect: ScreenRect, sinceHostTime: UInt64,
+                           epoch: UInt64?, streamInstanceId: UInt64? = nil) -> Bool {
+        regionFreshness(windowId: windowId, normalizedRect: normalizedRect, sinceHostTime: sinceHostTime,
+                        epoch: epoch, streamInstanceId: streamInstanceId) == .observedUnchanged
     }
 
     /// General animated-canvas check: whether a warm stream already saw >= 2 moving frames in `region` in the last 100 ms.
@@ -105,6 +160,11 @@ actor WindowStreamPool {
 
     /// Immediately stops and removes all streams belonging to an exited PID.
     func evict(pid: pid_t) async {
+        let pending = starting.filter { $0.value.pid == pid }
+        for (id, entry) in pending {
+            starting[id] = nil
+            entry.task.cancel()
+        }
         let doomed = pulses.filter { $0.value.pid == pid }
         for (id, p) in doomed {
             if pulses[id] === p {
@@ -117,19 +177,20 @@ actor WindowStreamPool {
 
     /// Immediately stops all warm monitoring streams and cancels the idle sweeper (e.g. before hot-reload `execv` or exit).
     func stopAll() async {
+        poolGeneration &+= 1
         sweeper?.cancel()
         sweeper = nil
         let pending = Array(starting.values)
         starting.removeAll()
-        for task in pending { task.cancel() }
+        for entry in pending { entry.task.cancel() }
         let active = Array(pulses.values)
         pulses.removeAll()
         placed.removeAll()
         for p in active {
             await p.stop()
         }
-        for task in pending {
-            if let p = await task.value {
+        for entry in pending {
+            if let p = await entry.task.value {
                 await p.stop()
             }
         }

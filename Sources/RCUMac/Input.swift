@@ -32,6 +32,13 @@ final class EventPoster: @unchecked Sendable {
     private var lastMousePoint: ScreenPoint?
     /// The device id our pen events carry (an app accepts pen points only from a device that announced itself).
     static let penDevice: Int64 = 0x5243
+    /// Random per-process nonce written to `eventSourceUserData` so a passive `.listenOnly` `CGEventTap` can tell
+    /// our own synthetic events apart from hardware input.
+    public static let sessionNonce: Int64 = {
+        var bytes: Int64 = 0
+        arc4random_buf(&bytes, MemoryLayout<Int64>.size)
+        return bytes == 0 ? 0x5243_5501 : bytes
+    }()
 
     init(sink: Sink? = nil, label: String = "rcu.input") {
         source = CGEventSource(stateID: .privateState)!
@@ -41,8 +48,14 @@ final class EventPoster: @unchecked Sendable {
     }
 
     private static func post(_ e: CGEvent, _ target: Target) {
+        e.setIntegerValueField(.eventSourceUserData, value: sessionNonce)
         switch target {
         case .hid:
+            // Final-delivery guard: `strict_background` forbids posting new HID events (allow only key/button releases for cleanup).
+            let isRelease = e.type == .keyUp || e.type == .leftMouseUp || e.type == .rightMouseUp || e.type == .otherMouseUp
+            if !isRelease, AttentionGate.active?.policy == .strictBackground {
+                return
+            }
             UserPresence.noteOwnInput()
             if e.type == .keyDown { UserPresence.noteOwnKeyDown() }
             e.post(tap: .cghidEventTap)
@@ -55,19 +68,49 @@ final class EventPoster: @unchecked Sendable {
         }
     }
 
+    /// Posts a single Escape key press through the guarded HID sink for menu cleanup, enforcing cancellation,
+    /// `strict_background`, frontmost ownership, and the synthetic `sessionNonce` (R3-13).
+    func postGuardedHIDEscape(pid: pid_t,
+                              signal: OperationSignal? = OperationContext.current?.signal,
+                              attention: AttentionGate? = AttentionGate.active) -> Bool {
+        guard signal?.isRevoked != true,
+              attention?.policy != .strictBackground,
+              Apps.isFrontmost(pid),
+              let code = KeyMap.named["escape"] else { return false }
+        return queue.sync {
+            guard signal?.isRevoked != true,
+                  attention?.policy != .strictBackground,
+                  Apps.isFrontmost(pid) else { return false }
+            for down in [true, false] {
+                guard let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { continue }
+                if down && (signal?.isRevoked == true || attention?.policy == .strictBackground) { return false }
+                e.setIntegerValueField(.eventSourceUserData, value: Self.sessionNonce)
+                UserPresence.noteOwnInput()
+                if down { UserPresence.noteOwnKeyDown() }
+                e.post(tap: .cghidEventTap)
+            }
+            usleep(20_000)
+            return true
+        }
+    }
+
     /// Runs one batch for the current operation. `validate` runs on the input queue immediately before the first
     /// event, the last moment at which the destination can still be checked.
-    func run<T: Sendable>(signal: OperationSignal? = OperationContext.current?.signal, validate: (@Sendable () throws -> Void)? = nil,
+    func run<T: Sendable>(signal: OperationSignal? = OperationContext.current?.signal,
+                          attention: AttentionGate? = AttentionGate.active,
+                          validate: (@Sendable () throws -> Void)? = nil,
                           _ work: @escaping @Sendable (EventPoster) throws -> T) async throws -> T {
         try signal?.begin()
         return try await withCheckedThrowingContinuation { c in
             queue.async {
                 self.signal = signal
                 self.lastMousePoint = nil
-                let r = Result {
-                    try self.checkpoint()
-                    try validate?()
-                    return try work(self)
+                let r = AttentionGate.$current.withValue(attention) {
+                    Result {
+                        try self.checkpoint()
+                        try validate?()
+                        return try work(self)
+                    }
                 }
                 // A batch that stops early releases all currently held buttons and keys so nothing sticks down.
                 if case .failure = r { self.releaseHeld() }

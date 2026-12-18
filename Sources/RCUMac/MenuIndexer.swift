@@ -22,13 +22,15 @@ final class MenuCache: @unchecked Sendable {
     private var uses: [pid_t: Int] = [:]
     private let activity: @Sendable (pid_t) -> AXEventCenter.Activity
     private let build: @Sendable (pid_t) -> MenuIndexer.Index
-    private let dirtyMenus: (@Sendable (pid_t) -> AXEventCenter.MenuDirty)?
+    private let peekDirtyMenus: (@Sendable (pid_t) -> (generation: UInt64, dirty: AXEventCenter.MenuDirty))?
+    private let ackDirtyMenus: (@Sendable (pid_t, UInt64) -> Void)?
     private let rebuildSubset: (@Sendable (pid_t, Set<String>, MenuIndexer.Index) -> MenuIndexer.Index?)?
 
     init() {
         self.activity = { AXEventCenter.shared.activity(pid: $0) }
         self.build = { MenuIndexer.build(pid: $0) }
-        self.dirtyMenus = { AXEventCenter.shared.takeDirtyMenus(pid: $0) }
+        self.peekDirtyMenus = { AXEventCenter.shared.peekDirtyMenus(pid: $0) }
+        self.ackDirtyMenus = { AXEventCenter.shared.acknowledgeDirtyMenus(pid: $0, generation: $1) }
         self.rebuildSubset = { MenuIndexer.rebuildTopLevel(pid: $0, titles: $1, mergingInto: $2) }
         AXEventCenter.shared.onProcessExit { [weak self] pid in self?.evict(pid) }
     }
@@ -37,7 +39,8 @@ final class MenuCache: @unchecked Sendable {
          build: @escaping @Sendable (pid_t) -> MenuIndexer.Index = { MenuIndexer.build(pid: $0) }) {
         self.activity = activity
         self.build = build
-        self.dirtyMenus = nil
+        self.peekDirtyMenus = nil
+        self.ackDirtyMenus = nil
         self.rebuildSubset = nil
     }
 
@@ -91,7 +94,7 @@ final class MenuCache: @unchecked Sendable {
     func index(pid: pid_t, refresh: Bool = false, now: Date = Date()) -> MenuIndexer.Index {
         // Read before building: what the app does while its menus are being read counts as after.
         let seen = activity(pid)
-        let dirty = dirtyMenus?(pid) ?? .all
+        let (dirtyGen, dirty) = peekDirtyMenus?(pid) ?? (0, .all)
         let used = lock.withLock { uses[pid] ?? 0 }
         if !refresh, let kept = lock.withLock({ entries[pid] }) {
             // An app that cannot be watched may have been used without a trace.
@@ -111,13 +114,15 @@ final class MenuCache: @unchecked Sendable {
                 if usedSince { for i in base.commands.indices { base.commands[i].stale = true } }
                 if let merged = rebuildSubset(pid, titles, base) {
                     lock.withLock { entries[pid] = merged.complete ? Entry(index: merged, activity: seen, uses: used) : nil }
+                    if merged.complete { ackDirtyMenus?(pid, dirtyGen) }
                     return merged
                 }
             }
         }
         let index = build(pid)
-        // Part of the menus is no index to keep: the next request reads them again.
+        // Part of the menus is no index to keep: the next request reads them again without acknowledging dirty state.
         lock.withLock { entries[pid] = index.complete ? Entry(index: index, activity: seen, uses: used) : nil }
+        if index.complete { ackDirtyMenus?(pid, dirtyGen) }
         return index
     }
 }
@@ -153,7 +158,7 @@ enum MenuIndexer {
             switch AX.answer(el, names) {
             case .values(let v): return v
             case .gone: return nil
-            case .stalled: markStalled(); return nil
+            case .stalled, .permissionDenied: markStalled(); return nil
             }
         }
 
@@ -164,7 +169,7 @@ enum MenuIndexer {
                 switch ans {
                 case .values(let v): return v
                 case .gone: return nil
-                case .stalled: markStalled(); return nil
+                case .stalled, .permissionDenied: markStalled(); return nil
                 }
             }
         }
@@ -577,7 +582,7 @@ enum MenuIndexer {
         var topTitle: String?
         for _ in 0..<12 {
             switch AX.answer(node, [kAXRoleAttribute, kAXParentAttribute, kAXTitleAttribute]) {
-            case .stalled: return .stalled
+            case .stalled, .permissionDenied: return .stalled
             case .gone: return .other
             case .values(let v):
                 guard let role = AX.stringValue(v[0]) else { return .other }
@@ -593,7 +598,7 @@ enum MenuIndexer {
 
     static func step(_ el: AXUIElement) -> Step<AXUIElement> {
         switch AX.answer(el, [kAXRoleAttribute, kAXParentAttribute]) {
-        case .stalled: return .stalled
+        case .stalled, .permissionDenied: return .stalled
         case .gone: return .gone
         case .values(let v):
             guard let role = AX.stringValue(v[0]) else { return .gone }

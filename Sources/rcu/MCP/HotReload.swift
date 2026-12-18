@@ -72,6 +72,7 @@ enum HotReload {
         }
 
         await desktop.settleAll()
+        await desktop.cleanupAssistiveClients()
         guard OperationRegistry.shared.count == 0 else {
             abort("active desktop operation started before reload")
             return

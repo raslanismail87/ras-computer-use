@@ -53,6 +53,14 @@ line `INCEPTION_API_KEY=…` and the same file rules. It is searched like the Op
 Requests go to `https://api.inceptionlabs.ai/v1/chat/completions` with the model without its prefix (`mercury-3`). The visual
 judge is only available through OpenRouter.
 
+### Gemini 4 Live (optional, primary stateful visual pilot)
+
+`GEMINI_API_KEY` (or `GOOGLE_API_KEY` if unset) powers the opt-in `gemini_4_live` stateful visual pilot over `v1beta`
+`BidiGenerateContent` WebSockets (`models/gemini-4-live`). It follows the same `chmod 600` file rules and search order
+using `RCU_GEMINI_ENV_FILE` and `~/.config/ras-computer-use/.env.gemini`. The key is never printed, logged, or echoed
+in errors. A persistent WebSocket connection does not guarantee server-side KV cache reuse (only server-reported
+`cachedContentTokenCount` is recorded).
+
 ### Local OpenAI-compatible server (optional, zero API key)
 
 Set `RCU_LOCAL_BASE_URL` or `RCU_PLANNER_BASE_URL` (for example `http://127.0.0.1:11434/v1` for Ollama, LM Studio, or
@@ -82,6 +90,20 @@ rcu doctor
 | `RCU_HANDOFF_MS` | `55000` | The longest the MCP server holds a call before it answers with a job id instead of the result. Keep it below the host's tool timeout. Values outside 5000–600000 are brought into that range. |
 | `RCU_STRUCTURED` | on | `0` (or `rcu mcp --no-structured`) leaves `structuredContent` out of tool results (for a host that mishandles it). The text result is the same either way. |
 | `RCU_NO_REMOTE_IMAGES` | unset | `1` disables every remote image use (`ask`, visual checks, grounding of `mark"…"` targets). Accessibility text still goes to the planner. Local Apple Vision (`m#`, `ocr_contains`, `region_color`) stays available. |
+| `RCU_PRIVACY_CEILING` | `full` | Process-wide 2D privacy ceiling (`inference` × `disclosure`) applied before constructing any model client or warmup probe: `full`, `structural`, `local_engine` / `local_only` (loopback-only + `structural` disclosure, which disables planning/judges and remote warmup), `local_full` (loopback-only + `full` disclosure, permitting local loopback **planning** — `JudgeFactory` excludes local OpenAI-compatible clients from its remote judge, automatically falls back to an available local `FoundationModels` judge on macOS 27+ when no cloud client is configured, and treats `RCU_LOCAL_JUDGE=1` as a preference to use the local judge first or in hybrid mode alongside a cloud judge under `full`), or `<inference>:<disclosure>`. Unrecognized non-empty values fail closed to `local_engine`. |
+| `RCU_LOCKS_DIR` | `~/Library/Application Support/ras-computer-use/locks` | Directory for cross-process `desktop.lock` and per-process assistive-flag locks (kept outside `Caches` so cache eviction cannot split lock inodes). |
+| `RCU_CURSOR` | `auto` (`off` under `CI` / `RCU_BENCH=1`) | Visible `Stage` cursor overlay in `RCU.app`: `auto`, `on`, or `off`. |
+| `RCU_HUD` | `auto` (`off` under `CI` / `RCU_BENCH=1`) | Native `Opt+Space` floating command HUD in `RCU.app`: `auto`, `on`, or `off`. Microphone access stays off unless explicitly started with user consent. |
+| `RCU_RECORD_FAILURES` | unset (`off`) | `1` opts in to redacted failure recording (still requires explicit per-session consent and tears down immediately on stop/quit; no automatic pixel DVR). |
+| `RCU_ATTENTION` | `background_first` | Process-wide attention ceiling (`strict_background`, `background_first`, `foreground`). `strict_background` refuses focus activation, Space switches, physical cursor moves, and pasteboard writes. |
+| `RCU_KERNEL` | `portable` | Backend selection for `rcu mcp`: `portable` (default) runs the full in-process backend; `app` or `auto` opts in to connecting to `RCU.app` via mutually authenticated Mach XPC (`de.raslan.rcu.xpc`, with fallback to `portable` when unreachable). |
+| `RCU_ALLOW_ADHOC_IPC` | unset | `1` opts in to ad-hoc signed XPC IPC for local development builds (ignored when `RCU_REQUIRE_SIGNED_IPC=1`). Because ad-hoc signing identifiers are self-asserted, ad-hoc IPC **also** requires pinned CDHashes via `RCU_ADHOC_SERVER_CDHASH` (on the bridge) and `RCU_ADHOC_CLIENT_CDHASHES` (comma-separated, on `RCU.app`). Default is fail-closed for ad-hoc builds. |
+| `RCU_REQUIRE_SIGNED_IPC` | unset | `1` unconditionally rejects ad-hoc signed XPC peers connecting to `RCU.app` (signed builds with a Team ID already enforce anchored team + signing identifier). |
+| `RCU_PILOT_MODE` | `off` | Experimental/unwired stateful visual pilot routing: `off` (default), `explicit` (opt-in), or `auto_cold_visual` (intended only after runtime integration and a passing 4-way ablation via `scripts/host-bench/ablation.py`). `ExecutionMachine`, `IRSimulator`, and `DualRunShadow` are also experimental library components; the live engine runs `IRAdmitter` then executes the admitted program. |
+| `RCU_PILOT_PROVIDER` | `gemini_4_live` | Pilot backend: `gemini_4_live` (primary), `local_loopback` (MLX/vLLM/Ollama; note a loopback URL alone does not guarantee offline privacy), or `openrouter`. GPT-Live is excluded. |
+| `RCU_PILOT_MODEL` | `google/gemini-2.5-flash` (OpenRouter) / `RCU_PLANNER_MODEL` (loopback) | Model ID used by `openrouter` or `local_loopback` pilot adapters. |
+| `RCU_GEMINI_LIVE_MODEL` | `gemini-4-live` | Gemini Live model ID for the `gemini_4_live` pilot adapter. |
+| `RCU_GEMINI_THINKING_LEVEL` | `minimal` | Thinking level for `gemini-4-live`: `minimal` (lowest latency) or `low` / `medium` / `high` (background reasoning; `thinking_budget` and `XHIGH` are unsupported). |
 | `RCU_YIELD` | on | `0` stops foreground input from waiting while someone is using the mouse or keyboard. |
 | `RCU_YIELD_WAIT` | `20` | Seconds that foreground input waits for the person to pause (one second of idle) before giving up. |
 | `RCU_AX_WORKERS` | `4` | Parallel accessibility readers per snapshot (clamped to `1`–`12`). |
@@ -112,8 +134,9 @@ Each of these prints extra detail to stderr when set. Stdout of `rcu mcp` carrie
 
 | What | Where |
 |---|---|
-| Learned skills | `~/Library/Application Support/ras-computer-use/skills/` (`rcu skills list\|show\|forget`) |
+| Learned skills | `~/Library/Application Support/ras-computer-use/skills/` (`rcu skills list\|show\|forget`; 2 matching verified runs required before automatic replay) |
+| Cross-process locks | `~/Library/Application Support/ras-computer-use/locks/` (`desktop.lock`, `desktop.owner.json`, `assistive-*.admin\|.readers\|.json`) |
 | Model log | `~/Library/Logs/ras-computer-use/models.jsonl` |
-| User key & config files | `~/.config/ras-computer-use/.env`, `.env.inception`, `config.toml`, `config.env` |
+| User key & config files | `~/.config/ras-computer-use/.env`, `.env.inception`, `.env.gemini`, `config.toml`, `config.env` |
 
 The plugin never writes into another plugin's data directory.

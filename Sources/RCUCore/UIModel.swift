@@ -375,7 +375,234 @@ public struct ColorProbeResult: Codable, Hashable, Sendable {
     }
 }
 
-/// A perceptually anchored local visual control mark (`m1..mK`) bound to a window, normalized box and luma patch.
+/// Versioned luminance + chrominance visual signature for `VisualMark` verification.
+/// Prevents equal-luma flat color swaps (e.g. red vs green swatches) and swapped chromatic halves from falsely matching.
+public struct VisualSignature: Codable, Hashable, Sendable {
+    public static let currentVersion = 1
+
+    public var version: Int
+    /// 16×16 mean/std-normalized grayscale patch (256 bytes; uniform 128 on flat luma).
+    public var lumaPatch: [UInt8]
+    /// 8×8 subsampled mean RGB patch (192 bytes, interleaved R,G,B in 0...255).
+    public var chromaPatch: [UInt8]
+    /// Mean RGB across the sampled region (`[r, g, b]` in `0...255`).
+    public var meanRGB: [Double]
+    /// Standard deviation of RGB across the sampled region (`[r, g, b]`).
+    public var stdRGB: [Double]
+    /// Raw luminance standard deviation before normalization.
+    public var lumaStd: Double
+
+    public struct MatchResult: Equatable, Sendable {
+        public var matched: Bool
+        public var lumaNCC: Double
+        public var colorDistance: Double
+        public var reason: String?
+
+        public init(matched: Bool, lumaNCC: Double, colorDistance: Double, reason: String? = nil) {
+            self.matched = matched
+            self.lumaNCC = lumaNCC
+            self.colorDistance = colorDistance
+            self.reason = reason
+        }
+    }
+
+    public init(version: Int = Self.currentVersion, lumaPatch: [UInt8], chromaPatch: [UInt8],
+                meanRGB: [Double], stdRGB: [Double], lumaStd: Double) {
+        self.version = version
+        self.lumaPatch = lumaPatch
+        self.chromaPatch = chromaPatch
+        self.meanRGB = meanRGB
+        self.stdRGB = stdRGB
+        self.lumaStd = lumaStd
+    }
+
+    public var isLumaFlat: Bool { lumaStd < 1.5 }
+    public var isChromaFlat: Bool { (stdRGB.max() ?? 0.0) < 1.5 }
+
+    public static func sample(from image: CapturedImage, rect: ScreenRect, borderPt: Double = 4) -> VisualSignature {
+        let flatLuma = [UInt8](repeating: 128, count: 256)
+        let emptyChroma = [UInt8](repeating: 0, count: 192)
+        guard image.width > 0, image.height > 0, image.scale > 0,
+              image.pixels.count >= image.width * image.height * 4 else {
+            return VisualSignature(lumaPatch: flatLuma, chromaPatch: emptyChroma,
+                                   meanRGB: [0, 0, 0], stdRGB: [0, 0, 0], lumaStd: 0)
+        }
+        let expanded = ScreenRect(
+            x: rect.x - borderPt,
+            y: rect.y - borderPt,
+            width: rect.width + 2 * borderPt,
+            height: rect.height + 2 * borderPt
+        )
+        guard let clipped = expanded.intersection(image.frame), !clipped.isEmpty else {
+            return VisualSignature(lumaPatch: flatLuma, chromaPatch: emptyChroma,
+                                   meanRGB: [0, 0, 0], stdRGB: [0, 0, 0], lumaStd: 0)
+        }
+        let topLeft = image.pixel(of: ScreenPoint(x: clipped.minX, y: clipped.minY))
+        let bottomRight = image.pixel(of: ScreenPoint(x: clipped.maxX, y: clipped.maxY))
+        let pxMin = max(0.0, min(Double(image.width), topLeft.x))
+        let pyMin = max(0.0, min(Double(image.height), topLeft.y))
+        let pxMax = max(pxMin, min(Double(image.width), bottomRight.x))
+        let pyMax = max(pyMin, min(Double(image.height), bottomRight.y))
+        let spanX = pxMax - pxMin
+        let spanY = pyMax - pyMin
+        guard spanX > 0, spanY > 0 else {
+            return VisualSignature(lumaPatch: flatLuma, chromaPatch: emptyChroma,
+                                   meanRGB: [0, 0, 0], stdRGB: [0, 0, 0], lumaStd: 0)
+        }
+
+        var luma = [Double](repeating: 0, count: 256)
+        var cellR = [Double](repeating: 0, count: 256)
+        var cellG = [Double](repeating: 0, count: 256)
+        var cellB = [Double](repeating: 0, count: 256)
+        let w = image.width
+        let h = image.height
+        let pixels = image.pixels
+        for gy in 0..<16 {
+            let cy0 = pyMin + (Double(gy) / 16.0) * spanY
+            let cy1 = pyMin + (Double(gy + 1) / 16.0) * spanY
+            let y0 = max(0, min(h - 1, Int(cy0.rounded(.down))))
+            let y1 = max(y0 + 1, min(h, Int(cy1.rounded(.up))))
+            let stepY = max(1, (y1 - y0) / 4)
+            for gx in 0..<16 {
+                let cx0 = pxMin + (Double(gx) / 16.0) * spanX
+                let cx1 = pxMin + (Double(gx + 1) / 16.0) * spanX
+                let x0 = max(0, min(w - 1, Int(cx0.rounded(.down))))
+                let x1 = max(x0 + 1, min(w, Int(cx1.rounded(.up))))
+                let stepX = max(1, (x1 - x0) / 4)
+                var sr = 0.0, sg = 0.0, sb = 0.0
+                var count = 0
+                var py = y0
+                while py < y1 {
+                    let rowBase = py * w
+                    var px = x0
+                    while px < x1 {
+                        let idx = (rowBase + px) * 4
+                        sr += Double(pixels[idx])
+                        sg += Double(pixels[idx + 1])
+                        sb += Double(pixels[idx + 2])
+                        count += 1
+                        px += stepX
+                    }
+                    py += stepY
+                }
+                let inv = count > 0 ? 1.0 / Double(count) : 0.0
+                let r = sr * inv, g = sg * inv, b = sb * inv
+                let i = gy * 16 + gx
+                cellR[i] = r
+                cellG[i] = g
+                cellB[i] = b
+                luma[i] = 0.299 * r + 0.587 * g + 0.114 * b
+            }
+        }
+
+        let meanL = luma.reduce(0, +) / 256.0
+        let meanR = cellR.reduce(0, +) / 256.0
+        let meanG = cellG.reduce(0, +) / 256.0
+        let meanB = cellB.reduce(0, +) / 256.0
+        var varL = 0.0, varR = 0.0, varG = 0.0, varB = 0.0
+        for i in 0..<256 {
+            let dl = luma[i] - meanL; varL += dl * dl
+            let dr = cellR[i] - meanR; varR += dr * dr
+            let dg = cellG[i] - meanG; varG += dg * dg
+            let db = cellB[i] - meanB; varB += db * db
+        }
+        let lumaStd = (varL / 256.0).squareRoot()
+        let stdRGB = [(varR / 256.0).squareRoot(), (varG / 256.0).squareRoot(), (varB / 256.0).squareRoot()]
+
+        var lumaPatch = flatLuma
+        if lumaStd >= 1e-3 {
+            for i in 0..<256 {
+                let normalized = 128.0 + ((luma[i] - meanL) / lumaStd) * 48.0
+                lumaPatch[i] = UInt8(max(0.0, min(255.0, normalized.rounded())))
+            }
+        }
+
+        var chromaPatch = [UInt8](repeating: 0, count: 192)
+        for cy in 0..<8 {
+            for cx in 0..<8 {
+                let i0 = (cy * 2) * 16 + (cx * 2)
+                let i1 = i0 + 1
+                let i2 = i0 + 16
+                let i3 = i2 + 1
+                let outIdx = (cy * 8 + cx) * 3
+                chromaPatch[outIdx] = UInt8(max(0, min(255, ((cellR[i0] + cellR[i1] + cellR[i2] + cellR[i3]) * 0.25).rounded())))
+                chromaPatch[outIdx + 1] = UInt8(max(0, min(255, ((cellG[i0] + cellG[i1] + cellG[i2] + cellG[i3]) * 0.25).rounded())))
+                chromaPatch[outIdx + 2] = UInt8(max(0, min(255, ((cellB[i0] + cellB[i1] + cellB[i2] + cellB[i3]) * 0.25).rounded())))
+            }
+        }
+
+        return VisualSignature(
+            version: Self.currentVersion,
+            lumaPatch: lumaPatch,
+            chromaPatch: chromaPatch,
+            meanRGB: [meanR, meanG, meanB],
+            stdRGB: stdRGB,
+            lumaStd: lumaStd
+        )
+    }
+
+    public static func compare(_ a: VisualSignature, _ b: VisualSignature,
+                               minNCC: Double = 0.85, maxColorDistance: Double = 18.0) -> MatchResult {
+        guard a.version == b.version else {
+            return MatchResult(matched: false, lumaNCC: 0, colorDistance: .infinity, reason: "signature version mismatch")
+        }
+        guard a.meanRGB.count == 3, b.meanRGB.count == 3,
+              a.chromaPatch.count == 192, b.chromaPatch.count == 192 else {
+            return MatchResult(matched: false, lumaNCC: 0, colorDistance: .infinity, reason: "incomplete signature")
+        }
+        let dr = a.meanRGB[0] - b.meanRGB[0]
+        let dg = a.meanRGB[1] - b.meanRGB[1]
+        let db = a.meanRGB[2] - b.meanRGB[2]
+        let meanDist = (dr * dr + dg * dg + db * db).squareRoot()
+
+        var sqSum = 0.0
+        for i in stride(from: 0, to: 192, by: 3) {
+            let cr = Double(a.chromaPatch[i]) - Double(b.chromaPatch[i])
+            let cg = Double(a.chromaPatch[i + 1]) - Double(b.chromaPatch[i + 1])
+            let cb = Double(a.chromaPatch[i + 2]) - Double(b.chromaPatch[i + 2])
+            sqSum += cr * cr + cg * cg + cb * cb
+        }
+        let rmsDist = (sqSum / 64.0).squareRoot()
+        let colorDist = max(meanDist, rmsDist)
+
+        let completelyFlatA = a.isLumaFlat && a.isChromaFlat
+        let completelyFlatB = b.isLumaFlat && b.isChromaFlat
+        if completelyFlatA != completelyFlatB {
+            return MatchResult(matched: false, lumaNCC: 0, colorDistance: colorDist,
+                               reason: "patch changed between flat and textured")
+        }
+        if completelyFlatA && completelyFlatB {
+            let limit = min(maxColorDistance, 10.0)
+            guard colorDist <= limit else {
+                return MatchResult(matched: false, lumaNCC: 0, colorDistance: colorDist,
+                                   reason: String(format: "flat patch color changed (ΔRGB %.1f > %.1f)", colorDist, limit))
+            }
+            return MatchResult(matched: true, lumaNCC: 1.0, colorDistance: colorDist)
+        }
+        if colorDist > maxColorDistance {
+            return MatchResult(matched: false, lumaNCC: VisualMark.ncc(a.lumaPatch, b.lumaPatch),
+                               colorDistance: colorDist,
+                               reason: String(format: "color changed (ΔRGB %.1f > %.1f)", colorDist, maxColorDistance))
+        }
+        if a.isLumaFlat && b.isLumaFlat {
+            // Equal-luma chromatic pattern: verify spatial RGB correlation on chromaPatch.
+            let chromaNCC = VisualMark.ncc(a.chromaPatch, b.chromaPatch)
+            guard chromaNCC >= minNCC else {
+                return MatchResult(matched: false, lumaNCC: chromaNCC, colorDistance: colorDist,
+                                   reason: String(format: "chroma layout changed (NCC %.2f < %.2f)", chromaNCC, minNCC))
+            }
+            return MatchResult(matched: true, lumaNCC: chromaNCC, colorDistance: colorDist)
+        }
+        let ncc = VisualMark.ncc(a.lumaPatch, b.lumaPatch)
+        guard ncc >= minNCC else {
+            return MatchResult(matched: false, lumaNCC: ncc, colorDistance: colorDist,
+                               reason: String(format: "visual similarity %.2f < %.2f", ncc, minNCC))
+        }
+        return MatchResult(matched: true, lumaNCC: ncc, colorDistance: colorDist)
+    }
+}
+
+/// A perceptually anchored local visual control mark (`m1..mK`) bound to a window, normalized box and luma/chroma signature.
 public struct VisualMark: Codable, Hashable, Sendable {
     public var ref: String
     public var windowId: UInt32?
@@ -383,12 +610,17 @@ public struct VisualMark: Codable, Hashable, Sendable {
     public var normalizedRect: ScreenRect
     public var patchHash: [UInt8]
     public var observedHostTime: UInt64
+    public var observedEndHostTime: UInt64?
     public var observedEpoch: UInt64?
+    public var streamInstanceId: UInt64?
+    public var signature: VisualSignature?
     public var ocrText: String?
     public var enclosingPanelText: String?
 
     public init(ref: String, windowId: UInt32? = nil, windowFrame: ScreenRect, normalizedRect: ScreenRect,
-                patchHash: [UInt8] = [], observedHostTime: UInt64 = 0, observedEpoch: UInt64? = nil,
+                patchHash: [UInt8] = [], observedHostTime: UInt64 = 0, observedEndHostTime: UInt64? = nil,
+                observedEpoch: UInt64? = nil, streamInstanceId: UInt64? = nil,
+                signature: VisualSignature? = nil,
                 ocrText: String? = nil, enclosingPanelText: String? = nil) {
         self.ref = ref
         self.windowId = windowId
@@ -396,7 +628,10 @@ public struct VisualMark: Codable, Hashable, Sendable {
         self.normalizedRect = normalizedRect
         self.patchHash = patchHash
         self.observedHostTime = observedHostTime
+        self.observedEndHostTime = observedEndHostTime
         self.observedEpoch = observedEpoch
+        self.streamInstanceId = streamInstanceId
+        self.signature = signature
         self.ocrText = ocrText
         self.enclosingPanelText = enclosingPanelText
     }
@@ -518,16 +753,21 @@ public struct VisualScene: Codable, Hashable, Sendable {
     public var textBoxes: [TextBox]
     public var marks: [VisualMark]
     public var epoch: UInt64?
+    public var streamInstanceId: UInt64?
     public var capturedHostTime: UInt64
+    public var capturedEndHostTime: UInt64?
 
     public init(windowId: UInt32? = nil, windowFrame: ScreenRect? = nil, textBoxes: [TextBox] = [],
-                marks: [VisualMark] = [], epoch: UInt64? = nil, capturedHostTime: UInt64 = 0) {
+                marks: [VisualMark] = [], epoch: UInt64? = nil, streamInstanceId: UInt64? = nil,
+                capturedHostTime: UInt64 = 0, capturedEndHostTime: UInt64? = nil) {
         self.windowId = windowId
         self.windowFrame = windowFrame
         self.textBoxes = textBoxes
         self.marks = marks
         self.epoch = epoch
+        self.streamInstanceId = streamInstanceId
         self.capturedHostTime = capturedHostTime
+        self.capturedEndHostTime = capturedEndHostTime
     }
 }
 

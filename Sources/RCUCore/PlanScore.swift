@@ -186,6 +186,7 @@ public enum PlanScore {
             add(step.to)
             add(step.expect)
             add(step.guardCondition)
+            step.fillEntries?.forEach { add($0.target) }
         }
         p.handlers.forEach { add($0.when) }
         add(p.doneWhen)
@@ -447,7 +448,7 @@ public enum PlanScore {
             guard s.action == .menu, let item = s.menu?.last.map(Resolver.fold) else { return false }
             return saveWords.contains { item.hasPrefix(Resolver.fold($0)) }
         }
-        let changes: Set<StepAction> = [.type, .paste, .draw, .set, .press, .click, .dclick, .rclick, .menu, .key, .drag, .select, .call]
+        let changes: Set<StepAction> = [.type, .paste, .draw, .set, .press, .click, .dclick, .rclick, .menu, .key, .drag, .select, .call, .fill, .adjust, .ensure]
         guard let i = steps.lastIndex(where: { $0.action == .call && writesOutput($0) }) else { return nil }
         let after = steps[(i + 1)...]
         guard after.contains(where: { changes.contains($0.action) }), !after.contains(where: saves) else { return nil }
@@ -706,7 +707,8 @@ public enum PlanScore {
             }
         }
         let steps = PlanDSL.allSteps(p)
-        return steps.contains { target($0.target) || target($0.to) || condition($0.expect) || condition($0.guardCondition) }
+        return steps.contains { target($0.target) || target($0.to) || condition($0.expect) || condition($0.guardCondition)
+                || ($0.fillEntries?.contains { target($0.target) } == true) }
             || condition(p.doneWhen) || p.handlers.contains { condition($0.when) }
     }
 
@@ -722,7 +724,7 @@ public enum PlanScore {
             guard !bases.isEmpty else { return false }
             return !bases.contains { observation.contains($0) || goal.contains($0) || UIWords.byWord[$0] != nil }
         }
-        return p.resolved.steps.filter { unseen($0.target) || unseen($0.to) }.count
+        return PlanDSL.allSteps(p.resolved).filter { unseen($0.target) || unseen($0.to) || ($0.fillEntries?.contains { unseen($0.target) } == true) }.count
     }
 
     /// What the program does, lowercased: the text it types, pastes or sets, the data and settings of what it draws,
@@ -764,6 +766,10 @@ public enum PlanScore {
             parts += s.menu ?? []
             parts += (s.menuFallbacks ?? []).flatMap { $0 }
             parts += target(s.target) + target(s.to)
+            for entry in s.fillEntries ?? [] {
+                parts += target(entry.target)
+                parts.append(entry.value)
+            }
         }
         return parts.joined(separator: "\n").lowercased()
     }

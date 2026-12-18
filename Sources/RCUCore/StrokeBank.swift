@@ -158,6 +158,10 @@ public struct DecomposedReference: Codable, Hashable, Sendable {
 /// Stores purely geometric data (points, pressures, SVG paths, seed coordinates) — never commands or executable text.
 public final class StrokeBank: @unchecked Sendable {
     public static let shared = StrokeBank()
+    /// Task-local override allowing isolated sessions (e.g. `RCU.app` XPC clients) to expand `foreach` seed tokens
+    /// against their own `StrokeBank` rather than the process-wide `shared` instance.
+    @TaskLocal public static var current: StrokeBank?
+    public static var active: StrokeBank { current ?? shared }
 
     /// Maximum number of decomposed references retained in RAM before evicting the oldest entry.
     public let maxEntries: Int

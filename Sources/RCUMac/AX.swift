@@ -27,16 +27,54 @@ enum AX {
         static let focused = 18, parent = 19, singleSelectedCells = 20
     }
 
-    static func attribute(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> CFTypeRef? {
+    /// Typed result of a single AX attribute read so `.apiDisabled` permission denial is never collapsed into `nil`.
+    enum ReadResult {
+        case value(CFTypeRef)
+        case absent
+        case permissionDenied
+        case error(AXError)
+    }
+
+    static func isPermissionDenied(_ err: AXError) -> Bool {
+        err == .apiDisabled
+    }
+
+    /// Extracts an embedded `AXError` from an `AXValue` returned by `AXUIElementCopyMultipleAttributeValues`.
+    static func embeddedAXError(_ v: CFTypeRef) -> AXError? {
+        guard CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError else { return nil }
+        var code = AXError.success
+        guard AXValueGetValue(v as! AXValue, .axError, &code) else { return .failure }
+        return code
+    }
+
+    static func attributeResult(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> ReadResult {
         AXUIElementSetMessagingTimeout(el, timeout)
         var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(el, name as CFString, &value) == .success ? value : nil
+        let err = AXUIElementCopyAttributeValue(el, name as CFString, &value)
+        if err == .success, let value { return .value(value) }
+        if isPermissionDenied(err) { return .permissionDenied }
+        if err == .noValue || err == .attributeUnsupported { return .absent }
+        return .error(err)
+    }
+
+    static func parameterizedResult(_ el: AXUIElement, _ name: String, _ parameter: CFTypeRef, timeout: Float = messagingTimeout) -> ReadResult {
+        AXUIElementSetMessagingTimeout(el, timeout)
+        var value: CFTypeRef?
+        let err = AXUIElementCopyParameterizedAttributeValue(el, name as CFString, parameter, &value)
+        if err == .success, let value { return .value(value) }
+        if isPermissionDenied(err) { return .permissionDenied }
+        if err == .noValue || err == .attributeUnsupported || err == .parameterizedAttributeUnsupported { return .absent }
+        return .error(err)
+    }
+
+    static func attribute(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> CFTypeRef? {
+        if case .value(let v) = attributeResult(el, name, timeout: timeout) { return v }
+        return nil
     }
 
     static func parameterized(_ el: AXUIElement, _ name: String, _ parameter: CFTypeRef, timeout: Float = messagingTimeout) -> CFTypeRef? {
-        AXUIElementSetMessagingTimeout(el, timeout)
-        var value: CFTypeRef?
-        return AXUIElementCopyParameterizedAttributeValue(el, name as CFString, parameter, &value) == .success ? value : nil
+        if case .value(let v) = parameterizedResult(el, name, parameter, timeout: timeout) { return v }
+        return nil
     }
 
     static func string(_ el: AXUIElement, _ name: String) -> String? { stringValue(attribute(el, name)) }
@@ -62,6 +100,8 @@ enum AX {
         case gone
         /// The app did not answer in time: what the element is and holds stays unknown.
         case stalled
+        /// macOS / the target app explicitly denied Accessibility access (`kAXErrorAPIDisabled`).
+        case permissionDenied
     }
 
     static let messagingTimeout: Float = 0.5
@@ -83,17 +123,34 @@ enum AX {
         let start = DispatchTime.now()
         let err = AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
         if err == .success, let array = values as? [CFTypeRef], array.count == names.count {
-            return .values(array.map { v in
-                if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { return nil }
-                return v
-            })
+            var out: [CFTypeRef?] = []
+            out.reserveCapacity(array.count)
+            for v in array {
+                if let embedded = embeddedAXError(v) {
+                    if isPermissionDenied(embedded) { return .permissionDenied }
+                    out.append(nil)
+                } else {
+                    out.append(v)
+                }
+            }
+            return .values(out)
         }
+        if isPermissionDenied(err) { return .permissionDenied }
         // An element that is gone, or an app that did not answer in time, will not answer attribute by attribute either:
         // asking again would wait out the timeout once per attribute.
         if err == .cannotComplete { return stalled(err, after: seconds(since: start)) ? .stalled : .gone }
         if err == .invalidUIElement { return .gone }
         if debugCounters { counterLock.withLock { batchFallbacks += 1 } }
-        return .values(names.map { attribute(el, $0, timeout: timeout) })
+        var fallback: [CFTypeRef?] = []
+        fallback.reserveCapacity(names.count)
+        for name in names {
+            switch attributeResult(el, name, timeout: timeout) {
+            case .value(let v): fallback.append(v)
+            case .permissionDenied: return .permissionDenied
+            case .absent, .error: fallback.append(nil)
+            }
+        }
+        return .values(fallback)
     }
 
     /// Fetches many attributes in one IPC round trip; missing attributes come back as nil. The whole result is nil
@@ -110,17 +167,41 @@ enum AX {
     /// Batched reads of many elements on `workers` threads, answers in input order. Once one read stalls, the elements
     /// not yet asked are answered `.stalled` without a request.
     static func answers(_ els: [AXUIElement], _ names: [String], workers: Int) -> [Answer] {
-        spread(els, workers: workers, halted: .stalled, halts: { if case .stalled = $0 { true } else { false } }) { answer($0, names) }
+        let denied = Latch()
+        let out = spread(els, workers: workers, halted: .stalled, halts: { ans in
+            switch ans {
+            case .stalled: return true
+            case .permissionDenied: denied.set(); return true
+            case .values, .gone: return false
+            }
+        }) { answer($0, names) }
+        if denied.isSet {
+            return out.map { if case .stalled = $0 { return .permissionDenied } else { return $0 } }
+        }
+        return out
     }
 
-    /// The elements an array attribute lists (none when the element lacks it); nil when the app did not answer in time.
-    static func listed(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> [AXUIElement]? {
+    enum ListedResult {
+        case items([AXUIElement])
+        case stalled
+        case permissionDenied
+    }
+
+    static func listedResult(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> ListedResult {
         AXUIElementSetMessagingTimeout(el, timeout)
         var value: CFTypeRef?
         let start = DispatchTime.now()
         let err = AXUIElementCopyAttributeValue(el, name as CFString, &value)
-        if stalled(err, after: seconds(since: start)) { return nil }
-        return (err == .success ? value as? [AXUIElement] : nil) ?? []
+        if isPermissionDenied(err) { return .permissionDenied }
+        if stalled(err, after: seconds(since: start)) { return .stalled }
+        return .items((err == .success ? value as? [AXUIElement] : nil) ?? [])
+    }
+
+    /// The elements an array attribute lists (none when the element lacks it); nil when the app did not answer in time
+    /// or denied Accessibility access.
+    static func listed(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> [AXUIElement]? {
+        if case .items(let items) = listedResult(el, name, timeout: timeout) { return items }
+        return nil
     }
 
     /// The action names of many elements, read on `workers` threads, in input order. Once one read stalls, the elements

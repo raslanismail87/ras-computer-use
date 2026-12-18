@@ -37,9 +37,18 @@ Keep the following in mind:
     Inception directly.
   - Screenshots go to OpenRouter (Nace Drex Max, or OpenAI Luna for larger requests) only for visual questions;
     `RCU_NO_REMOTE_IMAGES=1` disables that.
+  - Set `RCU_PRIVACY_CEILING=local_engine` (or `local_only`) to block remote client construction, warmup probes, and
+    remote Inception fallback entirely (only explicit loopback `RCU_LOCAL_BASE_URL` endpoints are permitted; note that a
+    loopback URL alone does not guarantee offline privacy if a local proxy forwards traffic off-machine).
+- **Learned procedures:** Skills and exported `AppAtlas` macros are content-addressed and require at least 2 matching
+  verified runs before automatic replay or autonomous planner `call` (explicit `act` may invoke single-run candidates
+  with live guards; any semantic, version, or dependency change resets reputation to candidate, and any rejected macro
+  line drops the whole macro).
 - **Local data:**
   - Learned skills (step sequences, labels, goal templates) are kept in
     `~/Library/Application Support/ras-computer-use/skills`.
+  - Cross-process lock files (PID/operation/generation metadata only; no user or document content) are kept in
+    `~/Library/Application Support/ras-computer-use/locks` (`0700` dir, `0600` regular files opened with `O_NOFOLLOW`).
   - The model log is kept in `~/Library/Logs/ras-computer-use`.
 
 ## Supported versions

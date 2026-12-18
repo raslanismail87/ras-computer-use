@@ -17,11 +17,42 @@ struct MCP: AsyncParsableCommand {
         var combinedEnv = Secrets.loadConfig(environment: env)
         for (k, v) in env { combinedEnv[k] = v }
         let mergedEnv = combinedEnv
+        let privacyCeiling = PrivacyPolicy.fromEnvironment(mergedEnv)
+        Models.configure(ceiling: privacyCeiling)
+        StageHub.shared.setDisclosure(privacyCeiling.disclosure)
         let structured = !noStructured && mergedEnv["RCU_STRUCTURED"] != "0"
 
         let transport = StdioTransport()
         let boot = HotReload.consumeBootHandoff(environment: env)
         let pid = ProcessInfo.processInfo.processIdentifier
+
+        let kernelPref = mergedEnv["RCU_KERNEL"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "portable"
+        let attentionCeiling = AttentionPolicy.fromEnvironment(mergedEnv)
+        Models.configure(attention: attentionCeiling)
+        let noRemoteImages = mergedEnv["RCU_NO_REMOTE_IMAGES"] == "1"
+        let serverReq = PeerAuthenticator.serverCodeSigningRequirement(environment: mergedEnv)
+        let backend: any ToolBackend
+        let usingXPC: Bool
+        if kernelPref != "portable", let serverReq,
+           await XPCKernelBackend.probe(timeoutMs: 150, codeSigningRequirement: serverReq) {
+            backend = XPCKernelBackend(
+                codeSigningRequirement: serverReq,
+                constraints: XPCConstraints(privacy: privacyCeiling, attention: attentionCeiling, noRemoteImages: noRemoteImages),
+                readFile: Models.readFile
+            )
+            usingXPC = true
+        } else {
+            if kernelPref == "app" {
+                if serverReq == nil {
+                    serverLog("RCU.app XPC disabled: unsigned/ad-hoc build requires signing or RCU_ALLOW_ADHOC_IPC=1; falling back to portable backend")
+                } else {
+                    serverLog("RCU.app XPC service (\(RCUKernelConstants.machServiceName)) unreachable; falling back to portable backend")
+                }
+            }
+            backend = RCUBackend()
+            usingXPC = false
+        }
+
         if boot.reloaded {
             let slotLabel = PrivateCopy.currentSlotIndex.map { "slot-\($0)" } ?? "direct"
             serverLog("hot-reloaded (pid \(pid), \(slotLabel), restored \(boot.restoredApps) app(s))")
@@ -29,17 +60,19 @@ struct MCP: AsyncParsableCommand {
                 MCPServer.sendToolsListChanged(over: transport)
             }
         } else {
-            serverLog("ready (pid \(pid))")
+            serverLog("ready (pid \(pid), backend \(usingXPC ? "RCU.app/xpc" : "portable"))")
         }
 
         let server = MCPServer(
-            backend: RCUBackend(),
+            backend: backend,
             transport: transport,
             policy: HandOffPolicy(ceilingMs: HandOffPolicy.ceilingMs(environment: mergedEnv), graceMs: TaskEngine.budgetGraceMs),
             structured: structured,
             shutdownMs: Lifecycle.quiesceMs,
             onIdle: {
-                await HotReload.attemptIfNeeded(transport: transport, environment: mergedEnv)
+                if !usingXPC {
+                    await HotReload.attemptIfNeeded(transport: transport, environment: mergedEnv)
+                }
             }
         )
         if boot.reloaded {

@@ -93,13 +93,28 @@ extension AXSource {
     }
 }
 
+/// Thread-safe latch capturing whether any AX read in a snapshot encountered `kAXErrorAPIDisabled`.
+final class AXDeniedLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _denied = false
+    var denied: Bool { lock.withLock { _denied } }
+    func mark() { lock.withLock { _denied = true } }
+}
+
 /// The accessibility tree of a running app.
 struct LiveAXSource: AXSource {
     let app: AXUIElement
+    let denied = AXDeniedLatch()
 
     init(pid: pid_t) { app = AX.app(pid) }
 
-    func windows() -> [AXUIElement]? { AX.listed(app, kAXWindowsAttribute) }
+    func windows() -> [AXUIElement]? {
+        switch AX.listedResult(app, kAXWindowsAttribute) {
+        case .items(let items): return items
+        case .stalled: return nil
+        case .permissionDenied: denied.mark(); return nil
+        }
+    }
     func focusedWindow(among windows: [AXUIElement]) -> AXUIElement? { Background.keyboardWindow(app, among: windows) }
     func mainWindow() -> AXUIElement? { AX.element(app, kAXMainWindowAttribute) }
     func focusedElement() -> AXUIElement? { AX.element(app, kAXFocusedUIElementAttribute) }
@@ -109,6 +124,9 @@ struct LiveAXSource: AXSource {
             ? [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXFocusedUIElementAttribute]
             : [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute]
         switch AX.answer(app, attrs) {
+        case .permissionDenied:
+            denied.mark()
+            return AXAppHeader(windows: nil, focusedWindow: nil, mainWindow: nil, focusedElement: nil)
         case .stalled:
             return AXAppHeader(windows: nil, focusedWindow: nil, mainWindow: nil, focusedElement: nil)
         case .gone:
@@ -141,12 +159,21 @@ struct LiveAXSource: AXSource {
             return (rec, nil, false)
         case .gone:
             return (AXWindowRecord(), includeChildren ? [] : nil, includeChildren)
+        case .permissionDenied:
+            denied.mark()
+            return (AXWindowRecord(stalled: true), nil, includeChildren)
         case .stalled:
             return (AXWindowRecord(stalled: true), nil, includeChildren)
         }
     }
 
-    func children(ofWindow node: AXUIElement) -> [AXUIElement]? { AX.listed(node, kAXChildrenAttribute) }
+    func children(ofWindow node: AXUIElement) -> [AXUIElement]? {
+        switch AX.listedResult(node, kAXChildrenAttribute) {
+        case .items(let items): return items
+        case .stalled: return nil
+        case .permissionDenied: denied.mark(); return nil
+        }
+    }
 
     func read(_ nodes: [AXUIElement]) -> [AXRecord<AXUIElement>] {
         AX.answers(nodes, AX.batchAttributes, workers: AXSnapshotter.workers).map { answer in
@@ -155,6 +182,10 @@ struct LiveAXSource: AXSource {
             switch answer {
             case .values(let values): return Self.record(values)
             case .gone: return silent
+            case .permissionDenied:
+                denied.mark()
+                silent.stalled = true
+                return silent
             case .stalled:
                 silent.stalled = true
                 return silent
@@ -163,8 +194,16 @@ struct LiveAXSource: AXSource {
     }
 
     func single(_ node: AXUIElement) -> AXRecord<AXUIElement>? {
-        guard let v = AX.read(node, AX.singleAttributes), AX.stringValue(v[AX.Slot.role]) != nil else { return nil }
-        return Self.record(v, single: true)
+        switch AX.answer(node, AX.singleAttributes) {
+        case .values(let v):
+            guard AX.stringValue(v[AX.Slot.role]) != nil else { return nil }
+            return Self.record(v, single: true)
+        case .permissionDenied:
+            denied.mark()
+            return nil
+        case .gone, .stalled:
+            return nil
+        }
     }
 
     func actions(_ nodes: [AXUIElement]) -> [[String]] { AX.actions(nodes, workers: AXSnapshotter.workers) }
@@ -325,6 +364,7 @@ struct AXSnapshotter {
     struct Result {
         var snapshot: Snapshot
         var registry: [String: AXUIElement]
+        var permissionDenied = false
     }
 
     private static let labelRoles: Set<String> = ["AXStaticText"]
@@ -477,8 +517,9 @@ struct AXSnapshotter {
     static let workers = max(1, Int(ProcessInfo.processInfo.environment["RCU_AX_WORKERS"] ?? "") ?? 4)
 
     static func snapshot(app: AppRef, id: UInt64, options: SnapshotOptions, refs: RefTable<AXUIElement>? = nil) -> Result {
-        let walked = walk(LiveAXSource(pid: app.pid), app: app, id: id, options: options, refs: refs)
-        return Result(snapshot: walked.snapshot, registry: walked.registry)
+        let source = LiveAXSource(pid: app.pid)
+        let walked = walk(source, app: app, id: id, options: options, refs: refs)
+        return Result(snapshot: walked.snapshot, registry: walked.registry, permissionDenied: source.denied.denied)
     }
 
     /// Reads one element again in a single batched IPC: its role, names, value, frame and enabled, focused and selected
@@ -809,7 +850,7 @@ struct AXSnapshotter {
     /// window, sheet, unknown-element, or silent-notification delta so the caller transparently falls back to full `walk`.
     static func fastRefresh(app: AppRef, id: UInt64, options: SnapshotOptions,
                             baseline prev: FastBaseline,
-                            actedSinceBaseline: Bool = true) -> (result: Result, baseline: FastBaseline, unlisted: Set<CGWindowID>)? {
+                            actedSinceBaseline: Bool = true) -> (result: Result, baseline: FastBaseline, unlisted: Set<CGWindowID>, dirtyGen: UInt64)? {
         let start = DispatchTime.now()
         guard options == prev.options, options.maxElements > 0, !prev.snapshot.truncated, !prev.snapshot.unanswered,
               !prev.snapshot.windows.isEmpty, let focusedWinEl = prev.focusedWindowEl else { return nil }
@@ -891,7 +932,7 @@ struct AXSnapshotter {
 
         let observed = AXEventCenter.shared.isObserved(pid: app.pid)
         let liveEvents = AXEventCenter.shared.eventCount(pid: app.pid)
-        let dirty = AXEventCenter.shared.takeDirtyElements(pid: app.pid)
+        let (dirtyGen, dirty) = AXEventCenter.shared.peekDirtyElements(pid: app.pid)
         let smallTree = prev.snapshot.elements.count <= Self.smallTreeLimit
 
         var updatedElements = prev.snapshot.elements
@@ -903,6 +944,7 @@ struct AXSnapshotter {
             }
         }
 
+        let knownWindows = Set(prev.snapshot.windows.compactMap { prev.registry[$0.ref] })
         func refreshIndices(_ indices: [Int]) -> Bool {
             guard !indices.isEmpty else { return true }
             var nodes: [AXUIElement] = []
@@ -918,6 +960,17 @@ struct AXSnapshotter {
                 if rec.role != updatedElements[idx].role || rec.subrole != updatedElements[idx].subrole { return false }
                 var refreshed = Self.element(rec, ref: updatedElements[idx].ref)
                 refreshed.focused = focusedEl.map { CFEqual(nodes[k], $0) } ?? rec.focused
+                if !Self.parentStillMatches(
+                    live: rec.parent,
+                    recordedParentRef: updatedElements[idx].parentRef,
+                    windowRef: updatedElements[idx].windowRef,
+                    isFocused: refreshed.focused,
+                    registry: prev.registry,
+                    isKnownNode: { prev.nodeIndex[$0] != nil || knownWindows.contains($0) },
+                    equal: { CFEqual($0, $1) }
+                ) {
+                    return false
+                }
                 updatedElements[idx] = updatedElements[idx].refreshed(from: refreshed)
             }
             return true
@@ -994,12 +1047,50 @@ struct AXSnapshotter {
             capturedAtNs: nowNs, hasSheet: prev.hasSheet
         )
         let unlisted = liveOnScreenIds.subtracting(liveAxIds)
-        return (Result(snapshot: snap, registry: prev.registry), nextBaseline, unlisted)
+        // Caller acknowledges `dirtyGen` atomically only if `nextBaseline` wins compare-and-publish (R2-13).
+        return (Result(snapshot: snap, registry: prev.registry), nextBaseline, unlisted, dirtyGen)
+    }
+
+    /// Returns whether a single-element re-read's live parent still matches the baseline's recorded parent (or
+    /// enclosing window when `recordedParentRef` is `nil`), invalidating `fastRefresh` so a full BFS walk rebuilds
+    /// `parentRef` on reparenting (R25-01). For the focused element, any mismatch — including `nil` or an
+    /// unregistered/elided wrapper — fails closed; for unfocused elements, mismatches to another registered node
+    /// (including windows) fail while unchanged elided wrappers retain incremental refresh.
+    static func parentStillMatches<Node>(
+        live: Node?,
+        recordedParentRef: String?,
+        windowRef: String?,
+        isFocused: Bool,
+        registry: [String: Node],
+        isKnownNode: (Node) -> Bool,
+        equal: (Node, Node) -> Bool
+    ) -> Bool {
+        if isFocused {
+            if let recordedParentRef {
+                guard let live, let expected = registry[recordedParentRef] else { return false }
+                return equal(live, expected)
+            }
+            if let windowRef {
+                guard let live, let expectedWin = registry[windowRef] else { return false }
+                return equal(live, expectedWin)
+            }
+            return live == nil
+        }
+        guard let live, isKnownNode(live) else { return true }
+        if let recordedParentRef {
+            guard let expected = registry[recordedParentRef] else { return false }
+            return equal(live, expected)
+        }
+        if let windowRef, let expectedWin = registry[windowRef] {
+            return equal(live, expectedWin)
+        }
+        return false
     }
 
     /// Captures a `FastBaseline` from a completed full `walk` when the snapshot is whole and non-empty.
     static func captureBaseline(app: AppRef, result: Result, options: SnapshotOptions,
-                                onScreenIds: Set<CGWindowID>) -> (baseline: FastBaseline?, unlisted: Set<CGWindowID>) {
+                                onScreenIds: Set<CGWindowID>,
+                                dirtyGenerationBeforeWalk: UInt64? = nil) -> (baseline: FastBaseline?, unlisted: Set<CGWindowID>) {
         let axIds = result.snapshot.windows.compactMap { $0.windowId.map { CGWindowID($0) } }
         let unlisted = onScreenIds.subtracting(axIds)
         guard options.maxElements > 0, !result.snapshot.truncated, !result.snapshot.unanswered,
@@ -1018,7 +1109,7 @@ struct AXSnapshotter {
             if el.role == "AXSheet" { hasSheet = true }
             if let node = result.registry[el.ref] { nodeIndex[node] = i }
         }
-        AXEventCenter.shared.clearDirtyElements(pid: app.pid)
+        // Caller acknowledges `dirtyGenerationBeforeWalk` atomically only if `baseline` wins compare-and-publish (R2-13).
         let baseline = FastBaseline(
             snapshot: result.snapshot, registry: result.registry, nodeIndex: nodeIndex, options: options,
             onScreenWindowIds: onScreenIds, axWindowIds: axIds,

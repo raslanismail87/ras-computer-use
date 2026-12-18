@@ -14,7 +14,7 @@ struct RCU: AsyncParsableCommand {
                       MenuCmd.self, CaptureCmd.self, OCRCmd.self])
 }
 
-let desktop = MacDesktop()
+let desktop = MacDesktop(protectedKeyFilesProvider: { Models.keyFiles() })
 
 /// The window the app has focused: the sheet, alert or panel in front, which need not be its largest window. Pictures
 /// of "the app" show this one.
@@ -163,14 +163,29 @@ struct MenuCmd: AsyncParsableCommand {
     @Option var app: String?
     @Option(help: "Filter commands containing this text.") var grep: String?
     @Option(help: "Press the command at this path, e.g. 'File > New'.") var press: String?
+    @Option(help: "Allow a risky menu action (delete, overwrite, send, purchase, discard, quit, system, settings).") var allow: [String] = []
 
     func run() async throws {
         let target = try await desktop.resolveApp(app)
         if let refusal = AppAccess.refusal(target, safety: SafetyGate()) { throw ValidationError(refusal.text) }
         if let press {
             let path = press.split(whereSeparator: { $0 == ">" || $0 == "›" }).map { $0.trimmingCharacters(in: .whitespaces) }
-            let outcome = try await Lifecycle.operation { try await desktop.perform(.menu(path), on: target, preference: .backgroundFirst) }
-            await desktop.settle(target)
+            if let decision = SafetyGate.menuDecision(path) {
+                let allowed = Set(allow.compactMap { RiskClass(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) })
+                if !allowed.contains(decision.risk) {
+                    throw ValidationError("refused risky menu action (\(decision.risk.rawValue)): \(decision.reason). Pass --allow \(decision.risk.rawValue) to proceed.")
+                }
+            }
+            let outcome = try await Lifecycle.operation {
+                do {
+                    let result = try await desktop.perform(.menu(path), on: target, preference: .backgroundFirst)
+                    await desktop.settle(target)
+                    return result
+                } catch {
+                    await desktop.settle(target)
+                    throw error
+                }
+            }
             print("pressed \(outcome.note ?? press) via \(outcome.mode.rawValue) in \(String(format: "%.1f", outcome.durationMs)) ms")
             return
         }
@@ -240,9 +255,18 @@ struct Launch: AsyncParsableCommand {
     @Argument var app: String
 
     func run() async throws {
+        let safety = SafetyGate()
+        if safety.isDenied(name: app) {
+            throw ValidationError("\(app) is on the deny list; drive it through the host's own tools")
+        }
+        if let resolved = desktop.inspectApplication(app),
+           safety.isDenied(name: resolved.name) || (resolved.bundleId.map { safety.isDenied(name: $0) } ?? false) {
+            throw ValidationError("\(resolved.name) is on the deny list; drive it through the host's own tools")
+        }
         let before = await desktop.frontmostApp()
         let start = DispatchTime.now()
-        let target = try await desktop.launch(app)
+        let appName = app
+        let target = try await Lifecycle.operation { try await desktop.launch(appName) }
         let after = await desktop.frontmostApp()
         print(String(format: "%@ (pid %d) ready in %.0f ms; frontmost before %@, after %@", target.name, target.pid, ms(since: start),
                      before?.name ?? "-", after?.name ?? "-"))

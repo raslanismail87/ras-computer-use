@@ -178,6 +178,37 @@ extension PlanDSL {
         return parts
     }
 
+    /// Splits `s` on `separator` only where it lies outside quoted strings and outside `(...)` groups
+    /// (so commas inside `@(0.5,0.5)` or `cell(1,2)` are preserved).
+    public static func splitAllOutsideQuotesAndParens(_ s: String, separator: String) throws -> [String] {
+        let (chars, quoted) = quoting(s)
+        let mark = Array(separator)
+        var parts: [String] = []
+        var current = ""
+        var depth = 0
+        var i = 0
+        while i < chars.count {
+            if !quoted[i] {
+                if chars[i] == "(" {
+                    depth += 1
+                } else if chars[i] == ")" {
+                    depth -= 1
+                    if depth < 0 { throw LineError("unexpected ')' in '\(s)'") }
+                } else if depth == 0, chars[i...].starts(with: mark) {
+                    parts.append(current.trimmingCharacters(in: .whitespaces))
+                    current = ""
+                    i += mark.count
+                    continue
+                }
+            }
+            current.append(chars[i])
+            i += 1
+        }
+        if depth != 0 { throw LineError("unclosed '(' in '\(s)'") }
+        parts.append(current.trimmingCharacters(in: .whitespaces))
+        return parts
+    }
+
     /// The characters of a line and, for each, whether it lies in a quoted string (its quotes included) as the
     /// tokenizer reads the line: the quote that closes a label written without its opening quote opens nothing.
     static func quoting(_ s: String) -> (chars: [Character], quoted: [Bool]) {

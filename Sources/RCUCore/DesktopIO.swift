@@ -240,6 +240,13 @@ public struct Stroke: Sendable, Hashable, Codable {
     }
 }
 
+/// Three-state result for stream-backed region freshness checks (never collapses "unobserved" into "changed").
+public enum RegionFreshness: Equatable, Sendable {
+    case observedUnchanged
+    case observedChanged
+    case unobserved(String)
+}
+
 public enum PrimitiveAction: Sendable, Hashable {
     case press(ElementHandle)
     case setValue(ElementHandle, String)
@@ -479,6 +486,9 @@ public protocol DesktopIO: Sendable {
     func renderOverlay(_ image: CapturedImage, overlay: VisualOverlay, marks: [VisualMark], normalizedRegion: ScreenRect?, canvasFrame: CanvasFrame?, unlabeledElements: [UIElement]) -> CapturedImage
     /// Fast check whether a continuously watched window region has had zero pixel diffs since `sinceHostTime`.
     func isRegionUnchanged(app: AppRef, windowId: UInt32, normalizedRect: ScreenRect, sinceHostTime: UInt64, epoch: UInt64?) async -> Bool
+    /// Three-state region freshness distinguishing unchanged, observed change, and missing/interrupted stream continuity.
+    func regionFreshness(app: AppRef, windowId: UInt32, normalizedRect: ScreenRect, sinceHostTime: UInt64,
+                         epoch: UInt64?, streamInstanceId: UInt64?) async -> RegionFreshness
     /// Settles all apps currently held in background-active state (used on shutdown/teardown).
     func settleAll() async
     /// Opens a file directly in the target app without driving an interactive file panel.
@@ -548,6 +558,13 @@ extension DesktopIO {
 
     public func isRegionUnchanged(app: AppRef, windowId: UInt32, normalizedRect: ScreenRect, sinceHostTime: UInt64, epoch: UInt64?) async -> Bool {
         false
+    }
+
+    public func regionFreshness(app: AppRef, windowId: UInt32, normalizedRect: ScreenRect, sinceHostTime: UInt64,
+                                epoch: UInt64?, streamInstanceId: UInt64?) async -> RegionFreshness {
+        let unchanged = await isRegionUnchanged(app: app, windowId: windowId, normalizedRect: normalizedRect,
+                                                sinceHostTime: sinceHostTime, epoch: epoch)
+        return unchanged ? .observedUnchanged : .unobserved("stream continuity unavailable")
     }
 
     public func settleAll() async {}

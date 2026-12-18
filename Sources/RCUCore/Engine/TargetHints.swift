@@ -12,7 +12,7 @@ public enum TargetHints {
         let dialog = Resolver.blockingDialog(snap)
         let blocked = Resolver.blockedBySheet(snap)
         let focusedWindow = snap.windows.first(where: \.isFocused)?.ref
-        let wantedRole = target.role.map { String($0.split(separator: "/", maxSplits: 1)[0]) }
+        let wantedRole = target.role.flatMap { $0.split(separator: "/", maxSplits: 1).first.map(String.init) }
         let labelAlts = (target.label ?? target.text ?? target.identifier ?? "")
             .split(separator: "|")
             .map { Resolver.fold(String($0)) }

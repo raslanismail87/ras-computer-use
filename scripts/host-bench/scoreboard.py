@@ -28,6 +28,38 @@ import tasks as T  # noqa: E402
 TASK_ARCHETYPE = {t.id: getattr(t, "archetype", "") for t in T.TASKS}
 
 
+WORKLOAD_CLASS_BY_ARCHETYPE = {
+    "A1": "cold_structured",
+    "A2": "cold_structured",
+    "A3": "cold_structured",
+    "A4": "cold_structured",
+    "A5": "cold_visual",
+}
+
+
+def interval_union_seconds(calls):
+    """Returns the total wall-clock seconds covered by the union of call intervals [ts, ts + ms/1000]."""
+    intervals = []
+    for c in calls:
+        start = float(c.get("ts", 0.0))
+        dur = max(0.0, float(c.get("ms", 0.0)) / 1000.0)
+        intervals.append((start, start + dur))
+    if not intervals:
+        return 0.0
+    intervals.sort()
+    total = 0.0
+    cur_s, cur_e = intervals[0]
+    for s, e in intervals[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return total
+
+
 def load_json(path):
     if not path or not os.path.exists(path):
         return None
@@ -104,25 +136,52 @@ def summarize_run(run_dir, profile="opus"):
         task_arena = load_json(os.path.join(run_dir, "out", tid, "arena-watch.json"))
         violations = CM.arena_violations(task_arena) + global_violations
         if calls:
-            wall_s = calls[-1]["ts"] + calls[-1]["ms"] / 1000.0 - calls[0]["ts"]
-            server_s = sum(c["ms"] for c in calls) / 1000.0
+            starts = [float(c["ts"]) for c in calls]
+            ends = [float(c["ts"]) + max(0.0, float(c["ms"])) / 1000.0 for c in calls]
+            first_ts = min(starts)
+            last_ts = max(ends)
+            wall_s = max(0.0, last_ts - first_ts)
+            server_s = interval_union_seconds(calls)
+            server_sum_s = sum(max(0.0, float(c["ms"])) for c in calls) / 1000.0
             host_s = max(0.0, wall_s - server_s)
+            req_ts_raw = (v or {}).get("request_ts")
+            if req_ts_raw is None:
+                req_candidates = [float(c["request_ts"]) for c in calls if isinstance(c.get("request_ts"), (int, float)) and not isinstance(c.get("request_ts"), bool)]
+                req_ts_raw = min(req_candidates) if req_candidates else None
+            verified_at_raw = (v or {}).get("verified_at")
+            request_wall_s = None
+            if req_ts_raw is not None and verified_at_raw is not None:
+                try:
+                    req_f = float(req_ts_raw)
+                    ver_f = float(verified_at_raw)
+                    import math
+                    # Require finite, monotonically ordered request -> tool span -> verification timestamps (R2-42).
+                    if math.isfinite(req_f) and math.isfinite(ver_f) and req_f <= first_ts and ver_f >= last_ts and ver_f >= req_f:
+                        request_wall_s = ver_f - req_f
+                except (TypeError, ValueError):
+                    request_wall_s = None
             toks = CM.estimate_call_tokens(calls)
             est_llm_s = CM.estimate_llm_wall_s(calls, profile=profile)
             imgs = sum(c.get("images", 0) for c in calls)
         else:
-            wall_s = server_s = host_s = est_llm_s = 0.0
+            wall_s = server_s = server_sum_s = host_s = est_llm_s = 0.0
+            request_wall_s = None
             toks = {"fresh_in_tok": 0, "out_tok_est": 0, "cum_in_tok": 0}
             imgs = 0
+        arch = TASK_ARCHETYPE.get(tid, "")
+        workload_class = (v or {}).get("workload_class") or WORKLOAD_CLASS_BY_ARCHETYPE.get(arch, "cold_structured")
         disqualified = bool(violations)
         effective_wall_s = wall_s if (passed and not disqualified and wall_s > 0) else CM.FAILED_CAP_SECONDS
         out[tid] = {
             "task": tid,
-            "archetype": TASK_ARCHETYPE.get(tid, ""),
+            "archetype": arch,
+            "workload_class": workload_class,
             "calls": len(calls),
             "wall_s": round(wall_s, 2),
+            "request_wall_s": round(request_wall_s, 2) if request_wall_s is not None else None,
             "effective_wall_s": round(effective_wall_s, 2),
             "server_s": round(server_s, 2),
+            "server_sum_s": round(server_sum_s, 2),
             "host_s": round(host_s, 2),
             "est_llm_s": est_llm_s,
             "images": imgs,
@@ -180,6 +239,20 @@ def build_scoreboard(cycle, l0_base=None, l0_cur=None, base_run=None, cur_run=No
     # Rank remaining wall-clock bottleneck across current tasks
     cur_list = [r["cur"] for r in rows if r["cur"]]
     top_task = max(cur_list, key=lambda x: x["wall_s"]) if cur_list else None
+    # Tool-span clock (first tool call -> last tool completion), keeping failed/disqualified attempts in denominator.
+    total_attempt_wall_s = sum(
+        x["wall_s"] if x["wall_s"] > 0 else CM.FAILED_CAP_SECONDS
+        for x in cur_list
+    )
+    verified_tph = round(3600.0 * passed_cur / total_attempt_wall_s, 2) if total_attempt_wall_s > 0 else None
+    # Request-to-verification clock: only reported when every task carries both request_ts and verified_at (P2-20).
+    all_have_request_clock = bool(cur_list) and all(x.get("request_wall_s") is not None for x in cur_list)
+    total_request_wall_s = sum(x["request_wall_s"] for x in cur_list) if all_have_request_clock else None
+    request_verified_tph = (
+        round(3600.0 * passed_cur / total_request_wall_s, 2)
+        if (total_request_wall_s is not None and total_request_wall_s > 0)
+        else None
+    )
     return {
         "cycle": cycle,
         "profile": profile,
@@ -187,6 +260,10 @@ def build_scoreboard(cycle, l0_base=None, l0_cur=None, base_run=None, cur_run=No
         "tasks": rows,
         "headline": {
             "cold_pass_rate": f"{passed_cur}/{total_cur}" if total_cur else "n/a",
+            "cold_verified_tasks_per_hour": verified_tph,
+            "cold_total_attempt_wall_s": round(total_attempt_wall_s, 2) if cur_list else None,
+            "cold_request_verified_tasks_per_hour": request_verified_tph,
+            "cold_request_total_wall_s": round(total_request_wall_s, 2) if total_request_wall_s is not None else None,
             "cold_geomean_vs_base": round(CM.geomean(vs_base_ratios), 2) if CM.geomean(vs_base_ratios) else None,
             "cold_geomean_vs_claude_est": round(CM.geomean(vs_claude_ratios), 2) if CM.geomean(vs_claude_ratios) else None,
             "cold_geomean_vs_codex_est": round(CM.geomean(vs_codex_ratios), 2) if CM.geomean(vs_codex_ratios) else None,
@@ -402,6 +479,42 @@ def selftest():
         assert comp["geomean_ms_vs_c0"][-1] > 12.0, comp
         cmd_md = render_compare_markdown(comp)
         assert "c0→c2" in cmd_md and "key_10_finder" in cmd_md
+
+        # V2.0: overlapping call intervals must not double-count server_s, dual clock must track request_ts,
+        # and failed attempts must stay in the verified_tasks_per_hour denominator.
+        ov_r = os.path.join(tmp, "overlap")
+        os.makedirs(os.path.join(ov_r, "logs"), exist_ok=True)
+        with open(os.path.join(ov_r, "logs", "calls.jsonl"), "w") as f:
+            f.write(json.dumps({"tag": "t1", "ts": 100.0, "ms": 2000.0, "request_ts": 98.0}) + "\n")
+            f.write(json.dumps({"tag": "t1", "ts": 101.0, "ms": 2000.0}) + "\n")
+            f.write(json.dumps({"tag": "t2", "ts": 200.0, "ms": 5000.0}) + "\n")
+        with open(os.path.join(ov_r, "verify.json"), "w") as f:
+            json.dump({
+                "t1": {"pass": True, "workload_class": "cold_visual", "verified_at": 105.0},
+                "t2": {"pass": False, "workload_class": "cold_visual"},
+            }, f)
+        ov_sum = summarize_run(ov_r)
+        assert ov_sum["t1"]["wall_s"] == 3.0, ov_sum["t1"]
+        assert ov_sum["t1"]["server_s"] == 3.0, ov_sum["t1"]
+        assert ov_sum["t1"]["server_sum_s"] == 4.0, ov_sum["t1"]
+        assert ov_sum["t1"]["host_s"] == 0.0, ov_sum["t1"]
+        assert ov_sum["t1"]["request_wall_s"] == 7.0, ov_sum["t1"]
+        assert ov_sum["t2"]["request_wall_s"] is None, ov_sum["t2"]
+        assert ov_sum["t1"]["workload_class"] == "cold_visual", ov_sum["t1"]
+        b_ov = build_scoreboard("2.0", cur_run=ov_r)
+        # Tool-span: 1 verified across 3.0 s + 5.0 s = 8.0 s -> 450.0 tasks/hr; request clock is None since t2 lacks timestamps.
+        assert b_ov["headline"]["cold_total_attempt_wall_s"] == 8.0, b_ov["headline"]
+        assert b_ov["headline"]["cold_verified_tasks_per_hour"] == 450.0, b_ov["headline"]
+        assert b_ov["headline"]["cold_request_verified_tasks_per_hour"] is None, b_ov["headline"]
+
+        # Regression (R2-42): reversed/inconsistent timestamps return None instead of collapsing to tool-span.
+        rev_r = os.path.join(tmp, "reversed")
+        os.makedirs(os.path.join(rev_r, "logs"), exist_ok=True)
+        with open(os.path.join(rev_r, "logs", "calls.jsonl"), "w") as f:
+            f.write(json.dumps({"tag": "t1", "ts": 100.0, "ms": 3000.0, "request_ts": 105.0}) + "\n")
+        with open(os.path.join(rev_r, "verify.json"), "w") as f:
+            json.dump({"t1": {"pass": True, "verified_at": 98.0}}, f)
+        assert summarize_run(rev_r)["t1"]["request_wall_s"] is None
         print("scoreboard selftest PASS")
 
 

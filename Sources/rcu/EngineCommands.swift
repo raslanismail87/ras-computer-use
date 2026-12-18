@@ -26,8 +26,12 @@ enum EngineFactory {
             guard let target = try? await desktop.resolveApp(query),
                   AppAccess.refusal(target, safety: safety) == nil else { return }
             let bundleKey = target.bundleId ?? target.name
-            for macro in atlas.macros(for: bundleKey) where seen.insert(macro.name).inserted {
-                macros.append(macro)
+            for var macro in atlas.macros(for: bundleKey) {
+                if macro.bundleId == nil || macro.bundleId?.isEmpty == true { macro.bundleId = bundleKey }
+                let scopedKey = "\(bundleKey.lowercased())::\(macro.name.lowercased())"
+                if seen.insert(scopedKey).inserted {
+                    macros.append(macro)
+                }
             }
         }
         await collect(from: appQuery)
@@ -40,11 +44,13 @@ enum EngineFactory {
     }
 
     static func make() -> TaskEngine {
-        let client = Models.warmClient()
-        let judge = JudgeFactory.makeJudge(remoteClient: client)
+        let ceiling = Models.currentCeiling
+        let client = ceiling.allowsRemoteInference ? Models.warmClient() : Models.clientOrNil()
+        let allowFull = ceiling.disclosure == .full
+        let judge = allowFull ? JudgeFactory.makeJudge(remoteClient: client) : nil
         let healer = JudgeFactory.makeHealer()
         let session = client?.sessionId ?? "rcu"
-        return TaskEngine(desktop: desktop, planner: client.map { ModelPlanner(client: $0) },
+        return TaskEngine(desktop: desktop, planner: allowFull ? client.map { ModelPlanner(client: $0) } : nil,
                           grounder: judge.map { MarkGrounder(desktop: desktop, judge: $0, sessionId: session) },
                           checker: judge.map { DecisionScreenChecker(desktop: desktop, judge: $0, sessionId: session) },
                           memory: SkillMemory(directory: SkillMemory.defaultDirectory), sessionId: session, shown: shown,
@@ -99,11 +105,17 @@ struct Do: AsyncParsableCommand {
     @OptionGroup var options: RunOptions
 
     func run() async throws {
-        let request = GoalRequest(app: options.app, goal: goal, successCriterion: criterion, timeBudgetMs: options.budgetMs,
+        let ceiling = Models.currentCeiling
+        if ceiling.disclosure == .structural {
+            throw ValidationError("do planning is disabled under structural disclosure policy")
+        }
+        var request = GoalRequest(app: options.app, goal: goal, successCriterion: criterion, timeBudgetMs: options.budgetMs,
                                   maxSteps: options.maxSteps ?? GoalArguments.defaultDoSteps, allow: try parseAllow(options.allow),
                                   delivery: options.delivery, inputs: try options.inputValues())
+        request.privacy = ceiling
+        let finalRequest = request
         let engine = EngineFactory.make()
-        try options.finish(await Lifecycle.operation { await engine.run(request, progress: printProgress) })
+        try options.finish(try await Lifecycle.operation { await engine.run(finalRequest, progress: printProgress) })
     }
 }
 
@@ -124,18 +136,21 @@ struct Act: AsyncParsableCommand {
             text = inline ?? ""
         }
         let atlasMacros = await EngineFactory.atlasMacros(forApp: options.app, programText: text)
-        let call: GoalArguments.Act
+        let targetBundleId = atlasMacros.isEmpty ? nil : (try? await desktop.resolveApp(options.app))?.bundleId
+        var call: GoalArguments.Act
         do {
             call = try GoalArguments.act(program: text, app: options.app, timeBudgetMs: options.budgetMs,
                                          maxSteps: options.maxSteps ?? GoalArguments.defaultActSteps, allow: try parseAllow(options.allow),
                                          delivery: options.delivery, inputs: try options.inputValues(),
                                          after: try GoalArguments.after(["observe": .string(observe)]),
-                                         atlasMacros: atlasMacros)
+                                         atlasMacros: atlasMacros, targetBundleId: targetBundleId)
         } catch let problem as GoalArguments.Problem {
             throw ValidationError(problem.description)
         }
+        call.request.privacy = Models.currentCeiling
+        let finalCall = call
         let engine = EngineFactory.make()
-        try options.finish(await Lifecycle.operation { await engine.run(program: call.program, request: call.request, progress: printProgress) })
+        try options.finish(try await Lifecycle.operation { await engine.run(program: finalCall.program, request: finalCall.request, progress: printProgress) })
     }
 }
 

@@ -17,9 +17,24 @@ public struct Skill: Codable, Sendable {
     public var version: Int?
     /// Replays in a row that did not end in a verified outcome (nil after one that did).
     public var failedReplays: Int?
+    /// Content-addressed digest covering app, version, language, template, steps, handlers, doneWhen, and fingerprints.
+    public var canonicalHash: String? = nil
+    /// Verified run counts keyed by ordered branch signature (e.g. `"main"`).
+    public var verifiedBranches: [String: Int]? = nil
 
     /// A demoted skill is neither replayed nor offered as a procedure until a verified run teaches its template again.
     public var demoted: Bool { (failedReplays ?? 0) >= SkillMemory.demotedAfter }
+
+    public var eligibilityTier: ProcedureEligibility.Tier {
+        ProcedureEligibility.skillTier(self)
+    }
+
+    public func computedHash() -> String {
+        ProcedureEligibility.skillDigest(
+            app: app, appVersion: appVersion, language: language,
+            template: template, program: program, fingerprints: fingerprints
+        )
+    }
 }
 
 /// Stores skills per app as JSON. Matching is a deterministic regex over the goal, so replay needs no model call.
@@ -39,8 +54,65 @@ public final class SkillMemory: @unchecked Sendable {
 
     static func key(_ app: AppRef) -> String { (app.bundleId ?? app.name).replacingOccurrences(of: "/", with: "_") }
 
+    private static func sanitize(_ skill: Skill) -> Skill {
+        var s = skill
+        // Strip transient export metadata excluded from the skill digest so persisted skills cannot promote macros (R5-04).
+        s.program.exportedMacros = []
+        let expected = s.computedHash()
+        if let stored = s.canonicalHash, stored != expected {
+            // Persisted skill was altered relative to its recorded canonical digest; reset reputation (R2-21, R3-04).
+            s.successes = 0
+            s.verifiedBranches = nil
+            s.canonicalHash = expected
+        }
+        return s
+    }
+
+    private static let filenamePlaceholderRegex = try! NSRegularExpression(pattern: #"\{[A-Za-z_][A-Za-z0-9_]*:name\}"#)
+    private static let barePlaceholderRegex = try! NSRegularExpression(pattern: #"^\{[A-Za-z_][A-Za-z0-9_]*\}$"#)
+
+    /// True when a stored skill contains a malformed target role (e.g. `""` or `"/"`) or a target label relying on
+    /// a legacy regex-matched parameter placeholder without explicit literal-identity flags (`{param:name}` without
+    /// `literalLabel` + `literalItem` on non-window targets, or pre-v3 bare `{param}` without `literalLabel`, or
+    /// without `literalItem` on list-item-capable/unspecified roles — R19-03, R20-03, R20-04).
+    static func hasLegacyParameterTarget(_ skill: Skill) -> Bool {
+        let isLegacyVersion = (skill.version ?? 0) < Self.currentVersion
+        return skill.program.hasTarget { t in
+            let baseRole: String?
+            if let role = t.role {
+                guard let first = role.split(separator: "/", maxSplits: 1).first,
+                      !first.isEmpty,
+                      first == first.trimmingCharacters(in: .whitespaces) else {
+                    return true
+                }
+                baseRole = String(first)
+            } else {
+                baseRole = nil
+            }
+            guard let label = t.label, label.contains("{") else { return false }
+            let range = NSRange(label.startIndex..., in: label)
+            if filenamePlaceholderRegex.firstMatch(in: label, range: range) != nil {
+                let isWindow = baseRole.map { Resolver.windowKinds.contains($0) } ?? false
+                return isWindow ? !t.literalLabel : !(t.literalLabel && t.literalItem)
+            }
+            if isLegacyVersion, barePlaceholderRegex.firstMatch(in: label, range: range) != nil {
+                if !t.literalLabel { return true }
+                if baseRole.map(Resolver.isListItemCapableRole) ?? true {
+                    return !t.literalItem
+                }
+            }
+            return false
+        }
+    }
+
+    /// True when a persisted skill carries neither a `sealedOrigin` nor a legacy unpinned parameter-name target (R16-01, R19-03).
+    static func isValidStored(_ skill: Skill) -> Bool {
+        skill.program.sealedOrigin == nil && !hasLegacyParameterTarget(skill)
+    }
+
     private func load(_ key: String) -> [Skill] {
-        store.load(key, defaultValue: { [] })
+        // Reject persisted skills carrying `sealedOrigin` or legacy unpinned parameter-name targets (R16-01, R19-03).
+        store.load(key, defaultValue: { [] }).compactMap { Self.isValidStored($0) ? Self.sanitize($0) : nil }
     }
 
     public static func normalize(_ s: String, appNames: [String]? = nil) -> String {
@@ -149,7 +221,7 @@ public final class SkillMemory: @unchecked Sendable {
         guard let (_, names, m) = found else { return nil }
         var params: [String: String] = [:]
         for (i, n) in names.enumerated() {
-            guard let r = Range(m.range(at: i + 1), in: g) else { continue }
+            guard let r = Range(m.range(at: i + 1), in: g) else { return nil }
             let value = String(g[r])
             // A value the goal quotes ends at its closing quote. Any other value ends where the template goes on, and
             // one that runs on into further instructions has swallowed work the template does not do.
@@ -159,6 +231,8 @@ public final class SkillMemory: @unchecked Sendable {
             if !isQuote, value.contains("\"") || !inQuotes && carriesInstruction(value) { return nil }
             // A number joined to another by an operator is a calculation, not a value ("5678 minus 91").
             if !inQuotes, !isQuote, Self.calculation.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil { return nil }
+            // Repeated occurrences of the same placeholder must agree with the first capture (R18-03).
+            if let prev = params[n], prev != value { return nil }
             params[n] = value
         }
         return params
@@ -200,9 +274,23 @@ public final class SkillMemory: @unchecked Sendable {
     /// (`template: Export to {path}`) stay parameterized; values not in the goal stay fixed. Nil unless extraction
     /// round-trips. `order` lists parameter names by first use in the program, so equal values (two "200"s) pair with
     /// their occurrences in the goal in the same order.
+    private static let maxTemplateSampleBytes = 4_096
+
     public static func learnTemplate(goal: String, params: [String: String], order: [String] = [], appNames: [String]? = nil) -> (template: String, fixed: [String: String])? {
+        learnTemplateWithBindings(goal: goal, params: params, order: order, appNames: appNames).map { ($0.template, $0.fixed) }
+    }
+
+    /// Variant of `learnTemplate` returning the validated `extracted` bindings reproduced from the sample goal (so
+    /// explicit parameterized templates like `template: Rename to {value}` can verify candidate resolution without
+    /// pulling in transient `request.inputs` — R17-02, R17-04).
+    static func learnTemplateWithBindings(
+        goal: String,
+        params: [String: String],
+        order: [String] = [],
+        appNames: [String]? = nil
+    ) -> (template: String, fixed: [String: String], extracted: [String: String])? {
         var template = goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !template.isEmpty else { return nil }
+        guard !template.isEmpty, template.utf8.count <= maxTemplateSampleBytes else { return nil }
         var fixed: [String: String] = [:]
         var used: [String: String] = [:]
         var alreadyParameterized = false
@@ -228,10 +316,19 @@ public final class SkillMemory: @unchecked Sendable {
             template.replaceSubrange(r, with: placeholder)
             used[name] = value
         }
-        let sampleGoal = alreadyParameterized ? Program.substitute(template, used) : goal
+        let sampleGoal: String
+        if alreadyParameterized {
+            var budget = Program.SubstitutionBudget(remaining: maxTemplateSampleBytes)
+            // Expand with sealed `data: used` under `maxTemplateSampleBytes` so oversized values or `{=...}` cannot
+            // blow up memory or evaluate during template learning (R17-02).
+            sampleGoal = Program.substituteBounded(template, [:], data: used, budget: &budget)
+            if budget.exceeded { return nil }
+        } else {
+            sampleGoal = goal
+        }
         guard let extracted = extract(template: template, goal: sampleGoal, appNames: appNames), extracted.count == used.count,
               used.allSatisfy({ extracted[$0.key]?.caseInsensitiveCompare($0.value) == .orderedSame }) else { return nil }
-        return (template, fixed)
+        return (template, fixed, extracted)
     }
 
     /// The best skill for a goal, with parameters extracted from the goal text. Demoted skills are passed over.
@@ -272,17 +369,58 @@ public final class SkillMemory: @unchecked Sendable {
         return nil
     }
 
-    /// Stores a skill a verified run taught. It takes the place of the skill with the same template, and of any skill
-    /// that failed its last replay and covers the same goal: the new run is how that goal is done now.
+    /// Stores a skill a verified run taught. When an existing non-demoted skill has the exact same template,
+    /// app version, and canonical hash, increments its verified count and merges branch evidence so distinct runs
+    /// promote it from `.candidate` to `.verified`. Any semantic change resets reputation (never inherited).
     public func save(_ skill: Skill) {
+        guard Self.isValidStored(skill) else { return }
         let app = AppRef(name: skill.app, bundleId: skill.app, pid: 0)
         let key = Self.key(app)
+        var stamped = skill
+        let incomingHash = stamped.computedHash()
+        let suppliedMismatch = skill.canonicalHash != nil && skill.canonicalHash != incomingHash
+        if suppliedMismatch {
+            // Reset any inherited successes/branches when a caller modifies a skill without matching its digest (R2-21).
+            stamped.successes = 0
+            stamped.verifiedBranches = nil
+        }
+        stamped.canonicalHash = incomingHash
         store.modify(key, defaultValue: { [] }) { skills in
-            skills = skills.filter { old in
-                old.template.lowercased() != skill.template.lowercased()
-                    && !((old.failedReplays ?? 0) > 0 && Self.extract(template: old.template, goal: skill.template, appNames: Self.names(of: app)) != nil)
+            skills = skills.compactMap { Self.isValidStored($0) ? Self.sanitize($0) : nil }
+            var merged = stamped
+            if let existing = skills.first(where: { $0.template.lowercased() == stamped.template.lowercased() }) {
+                if !existing.demoted,
+                   existing.appVersion == stamped.appVersion,
+                   existing.computedHash() == incomingHash {
+                    merged.id = existing.id
+                    merged.created = existing.created
+                    merged.uses = existing.uses + max(1, stamped.uses)
+                    merged.successes = existing.successes + max(0, stamped.successes)
+                    merged.lastUsed = max(existing.lastUsed, stamped.lastUsed)
+                    merged.failedReplays = nil
+                    var branches = existing.verifiedBranches ?? [:]
+                    if let incomingBranches = stamped.verifiedBranches, !incomingBranches.isEmpty {
+                        for (k, v) in incomingBranches { branches[k, default: 0] += v }
+                    } else if stamped.successes > 0 {
+                        branches[ProcedureEligibility.defaultBranch, default: 0] += stamped.successes
+                    }
+                    merged.verifiedBranches = branches.isEmpty ? nil : branches
+                } else if existing.computedHash() != incomingHash, !suppliedMismatch {
+                    // Semantic replacement of an existing skill: never inherit or jump past 1 verified run (R2-21).
+                    let capped = min(1, max(0, stamped.successes))
+                    merged.successes = capped
+                    if var branches = stamped.verifiedBranches {
+                        for k in branches.keys { branches[k] = min(capped, max(0, branches[k] ?? 0)) }
+                        let filtered = branches.filter { $0.value > 0 }
+                        merged.verifiedBranches = filtered.isEmpty ? nil : filtered
+                    }
+                }
             }
-            skills.append(skill)
+            skills = skills.filter { old in
+                old.template.lowercased() != stamped.template.lowercased()
+                    && !((old.failedReplays ?? 0) > 0 && Self.extract(template: old.template, goal: stamped.template, appNames: Self.names(of: app)) != nil)
+            }
+            skills.append(merged)
             return (true, ())
         }
     }
@@ -302,12 +440,16 @@ public final class SkillMemory: @unchecked Sendable {
     /// Records a use of a skill. `success` is a verified outcome; it also clears earlier failed replays. A use without
     /// one only counts: the caller may have stopped for a confirmation, for the person at the Mac or for a
     /// cancellation, none of which says anything about the skill (`recordFailedReplay` says that a replay failed).
-    public func recordUse(_ id: String, app: AppRef, success: Bool) {
-        update(id, app: app) { skill in
+    public func recordUse(_ id: String, app: AppRef, success: Bool, branch: String = ProcedureEligibility.defaultBranch,
+                          expectedHash: String? = nil) {
+        update(id, app: app, expectedHash: expectedHash) { skill in
             skill.uses += 1
             if success {
                 skill.successes += 1
                 skill.failedReplays = nil
+                var branches = skill.verifiedBranches ?? [:]
+                branches[branch, default: 0] += 1
+                skill.verifiedBranches = branches
             }
             skill.lastUsed = Date()
         }
@@ -315,28 +457,31 @@ public final class SkillMemory: @unchecked Sendable {
 
     /// Records a replay that ran to its end and failed verification, and demotes the skill: replaying it first again
     /// would only repeat that.
-    public func recordFailedReplay(_ id: String, app: AppRef) {
-        update(id, app: app) { skill in
+    public func recordFailedReplay(_ id: String, app: AppRef, expectedHash: String? = nil) {
+        update(id, app: app, expectedHash: expectedHash) { skill in
             skill.uses += 1
             skill.failedReplays = Self.demotedAfter
             skill.lastUsed = Date()
         }
     }
 
-    private func update(_ id: String, app: AppRef, _ change: (inout Skill) -> Void) {
+    private func update(_ id: String, app: AppRef, expectedHash: String? = nil, _ change: (inout Skill) -> Void) {
         let key = Self.key(app)
         store.modify(key, defaultValue: { [] }) { skills in
+            skills = skills.compactMap { Self.isValidStored($0) ? Self.sanitize($0) : nil }
             guard let i = skills.firstIndex(where: { $0.id == id }) else { return (false, ()) }
+            // Refuse applying an in-flight replay outcome to a skill whose body was edited concurrently (R4-04).
+            if let expectedHash, skills[i].computedHash() != expectedHash { return (false, ()) }
             change(&skills[i])
             return (true, ())
         }
     }
 
-    public static let currentVersion = 2
+    public static let currentVersion = 3
 
     /// Marks a legacy skill as revalidated by a verified replay.
-    public func markCurrent(_ id: String, app: AppRef) {
-        update(id, app: app) { $0.version = Self.currentVersion }
+    public func markCurrent(_ id: String, app: AppRef, expectedHash: String? = nil) {
+        update(id, app: app, expectedHash: expectedHash) { $0.version = Self.currentVersion }
     }
 
     /// Removes a skill.
@@ -352,8 +497,8 @@ public final class SkillMemory: @unchecked Sendable {
     /// been in the way this once (an open dialog, a blocked window), so the skill is kept and tried again another time;
     /// a second such failure in a row demotes it. A verified run of the same goal replaces it either way. The skill
     /// stays matchable, so the caller must keep it out of the run that saw it fail.
-    public func recordGuardFailure(_ id: String, app: AppRef) {
-        update(id, app: app) { skill in
+    public func recordGuardFailure(_ id: String, app: AppRef, expectedHash: String? = nil) {
+        update(id, app: app, expectedHash: expectedHash) { skill in
             skill.uses += 1
             skill.failedReplays = (skill.failedReplays ?? 0) + 1
             skill.lastUsed = Date()

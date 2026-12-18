@@ -155,7 +155,7 @@ extension TaskEngine {
                   let text = el.value.flatMap({ $0.isEmpty ? nil : $0 }) ?? el.label else { return nil }
             // After the run entered something, what the element showed before is no answer it produced (a display
             // cleared again). A goal that only reads may find its answer shown from the start.
-            if run.performed.contains(where: { [.type, .paste, .set].contains($0.step.action) }),
+            if run.performed.contains(where: { [.type, .paste, .set, .fill].contains($0.step.action) }),
                let first = run.initialSnapshot, let was = Resolver.find(Resolver.fingerprint(of: el, in: snap), in: first),
                Resolver.fold(was.value.flatMap({ $0.isEmpty ? nil : $0 }) ?? was.label ?? "") == Resolver.fold(text) { return nil }
             shown.append(text)
@@ -251,7 +251,7 @@ extension TaskEngine {
             return UIWords.confirms(name) || leave.contains { name.hasPrefix(Resolver.fold($0)) }
         }
         switch s.action {
-        case .type, .set, .drag, .dclick, .select, .draw, .paste:
+        case .type, .set, .drag, .dclick, .select, .draw, .paste, .fill, .adjust, .ensure:
             return true
         case .keydown:
             // Holding a modifier changes nothing by itself; any other key held down is typed.

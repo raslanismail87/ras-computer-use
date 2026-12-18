@@ -16,14 +16,14 @@ through OpenRouter. `RCU_PLANNER_MODEL` selects another planner. See [configurat
 
 ## Requirements
 
-- macOS 15.2 or later, on Apple silicon or Intel.
+- macOS 15.2 or later, on Apple silicon.
 - Xcode 26 / Swift 6.2 to build.
 - An [OpenRouter API key](https://openrouter.ai/keys) or local OpenAI-compatible server (`RCU_LOCAL_BASE_URL` / `RCU_PLANNER_BASE_URL`), only for `do`, remote `mark` / `check` in programs, or server-side model answers in `ask` and `look(query:)`. `look` (including `overlay` visual marks `m#`) and `act` need no API key, and without one `look(query:)` returns the compact observation and `ask` returns the focused window screenshot for the host model to answer directly.
 - Claude Code or Codex with plugin support.
 
 ## Setup
 
-Build the universal plugin binary:
+Build the Apple silicon plugin binary:
 
 ```bash
 git clone https://github.com/raslanismail87/ras-computer-use.git

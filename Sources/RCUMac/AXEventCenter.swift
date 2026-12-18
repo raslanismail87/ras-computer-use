@@ -78,7 +78,9 @@ final class AXEventCenter: @unchecked Sendable {
     /// Menus that opened and were not yet asked whether they are the menu bar's (the callback reads nothing).
     private var openedMenus: [pid_t: [AXUIElement]] = [:]
     private var dirtyMenus: [pid_t: MenuDirty] = [:]
+    private var dirtyMenuGen: [pid_t: UInt64] = [:]
     private var dirtyElements: [pid_t: DirtyElements] = [:]
+    private var dirtyElementGen: [pid_t: UInt64] = [:]
     private var exitHandlers: [@Sendable (pid_t) -> Void] = []
     private var windowChangeHandlers: [@Sendable (pid_t) -> Void] = []
     private var distributedHandlers: [String: [@Sendable () -> Void]] = [:]
@@ -165,7 +167,9 @@ final class AXEventCenter: @unchecked Sendable {
             structuralCounts.removeValue(forKey: pid)
             openedMenus.removeValue(forKey: pid)
             dirtyMenus.removeValue(forKey: pid)
+            dirtyMenuGen.removeValue(forKey: pid)
             dirtyElements.removeValue(forKey: pid)
+            dirtyElementGen.removeValue(forKey: pid)
             return (obs, runLoop, src)
         }
         teardown.2?.cancel()
@@ -182,6 +186,21 @@ final class AXEventCenter: @unchecked Sendable {
         lock.withLock { (transientPIDs[pid] ?? 0) > 0 }
     }
 
+    /// Non-destructively reads the non-structural dirty elements for `pid` along with their current generation.
+    /// Call `acknowledgeDirtyElements(pid:generation:)` only after the caller publishes a complete refreshed baseline.
+    func peekDirtyElements(pid: pid_t) -> (generation: UInt64, dirty: DirtyElements) {
+        lock.withLock { (dirtyElementGen[pid] ?? 0, dirtyElements[pid] ?? .none) }
+    }
+
+    /// Clears pending dirty elements for `pid` only if no newer dirty event incremented `generation` since peeking.
+    func acknowledgeDirtyElements(pid: pid_t, generation: UInt64) {
+        lock.withLock {
+            if (dirtyElementGen[pid] ?? 0) == generation {
+                dirtyElements.removeValue(forKey: pid)
+            }
+        }
+    }
+
     /// Returns and clears the non-structural elements that reported value/title/selection changes for `pid`.
     func takeDirtyElements(pid: pid_t) -> DirtyElements {
         lock.withLock { dirtyElements.removeValue(forKey: pid) ?? .none }
@@ -189,7 +208,10 @@ final class AXEventCenter: @unchecked Sendable {
 
     /// Clears pending dirty elements after a full walk establishes a fresh baseline.
     func clearDirtyElements(pid: pid_t) {
-        _ = lock.withLock { dirtyElements.removeValue(forKey: pid) }
+        lock.withLock {
+            dirtyElements.removeValue(forKey: pid)
+            dirtyElementGen[pid, default: 0] &+= 1
+        }
     }
 
     func onProcessExit(_ handler: @escaping @Sendable (pid_t) -> Void) {
@@ -244,6 +266,24 @@ final class AXEventCenter: @unchecked Sendable {
         }
     }
 
+    /// Non-destructively reads the top-level menu bar titles that opened since the last acknowledged build along with
+    /// their generation. Call `acknowledgeDirtyMenus(pid:generation:)` only after a complete cache entry is published.
+    func peekDirtyMenus(pid: pid_t) -> (generation: UInt64, dirty: MenuDirty) {
+        sortMenus(pid)
+        return lock.withLock {
+            (dirtyMenuGen[pid] ?? 0, dirtyMenus[pid] ?? .none)
+        }
+    }
+
+    /// Clears pending dirty menus for `pid` only if no newer menu event incremented `generation` since peeking.
+    func acknowledgeDirtyMenus(pid: pid_t, generation: UInt64) {
+        lock.withLock {
+            if (dirtyMenuGen[pid] ?? 0) == generation {
+                dirtyMenus.removeValue(forKey: pid)
+            }
+        }
+    }
+
     /// Returns and clears the top-level menu bar titles that opened since the last call (`.all` when unknown).
     func takeDirtyMenus(pid: pid_t) -> MenuDirty {
         sortMenus(pid)
@@ -280,13 +320,18 @@ final class AXEventCenter: @unchecked Sendable {
             counts[pid, default: Activity()].menuEvents += 1
             if dirtyAll {
                 dirtyMenus[pid] = .all
+                dirtyMenuGen[pid, default: 0] &+= 1
             } else if !dirtyTitles.isEmpty {
                 switch dirtyMenus[pid] ?? .none {
-                case .all: break
-                case .none: dirtyMenus[pid] = .menus(dirtyTitles)
+                case .all:
+                    dirtyMenuGen[pid, default: 0] &+= 1
+                case .none:
+                    dirtyMenus[pid] = .menus(dirtyTitles)
+                    dirtyMenuGen[pid, default: 0] &+= 1
                 case .menus(var existing):
                     existing.formUnion(dirtyTitles)
                     dirtyMenus[pid] = .menus(existing)
+                    dirtyMenuGen[pid, default: 0] &+= 1
                 }
             }
         }
@@ -350,7 +395,9 @@ final class AXEventCenter: @unchecked Sendable {
             structuralCounts.removeValue(forKey: pid)
             openedMenus.removeValue(forKey: pid)
             dirtyMenus.removeValue(forKey: pid)
+            dirtyMenuGen.removeValue(forKey: pid)
             dirtyElements.removeValue(forKey: pid)
+            dirtyElementGen.removeValue(forKey: pid)
             return (obs, runLoop, src, subs, exitHandlers)
         }
         src?.cancel()
@@ -380,10 +427,12 @@ final class AXEventCenter: @unchecked Sendable {
             counts[pid, default: Activity()].events += 1
             if Self.structuralKinds.contains(kind) { structuralCounts[pid, default: 0] += 1 }
             if Self.valueChangeKinds.contains(kind) {
+                dirtyElementGen[pid, default: 0] &+= 1
                 if let element {
                     switch dirtyElements[pid] ?? .none {
                     case .all: break
-                    case .none: dirtyElements[pid] = .elements([element])
+                    case .none:
+                        dirtyElements[pid] = .elements([element])
                     case .elements(var list):
                         if !list.contains(where: { CFEqual($0, element) }) {
                             if list.count < Self.elementBacklog {
@@ -404,6 +453,7 @@ final class AXEventCenter: @unchecked Sendable {
                 } else {
                     counts[pid, default: Activity()].menuEvents += 1
                     dirtyMenus[pid] = .all
+                    dirtyMenuGen[pid, default: 0] &+= 1
                 }
             }
             var subs = Array((subscribers[pid] ?? [:]).values)

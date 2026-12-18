@@ -4,7 +4,8 @@ extension TaskEngine {
     /// The strokes of a `draw` step on screen, and how they are to be delivered. They fill the target itself (for a
     /// point inside a container, that container), and every point stays inside it: a stroke never reaches a
     /// neighbouring control.
-    static func drawing(_ step: Step, resolved: ResolvedTarget?, in snap: Snapshot?, planning: Snapshot? = nil) throws -> (strokes: [Stroke], options: StrokeGeometry.Options) {
+    static func drawing(_ step: Step, resolved: ResolvedTarget?, in snap: Snapshot?, planning: Snapshot? = nil,
+                        strokes bank: StrokeBank = .shared) throws -> (strokes: [Stroke], options: StrokeGeometry.Options) {
         var area = resolved?.frame ?? resolved?.element?.frame
         if let t = step.target, t.relative != nil {
             // The resolver's frame for a point is the small area sampled around it, not the container.
@@ -26,14 +27,14 @@ extension TaskEngine {
             }
             let rawData = (step.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if StrokeBank.isStrokeToken(rawData) {
-                guard let decomposed = StrokeBank.shared.resolve(rawData) else {
+                guard let decomposed = bank.resolve(rawData) else {
                     throw DesktopError.failed("stroke bank reference '\(rawData)' was not found (run decompose_image first or check the slice range)")
                 }
                 guard !decomposed.isEmpty else {
                     throw DesktopError.failed("stroke bank reference '\(rawData)' holds no strokes")
                 }
                 let refId = String(rawData.dropFirst().prefix(while: { $0 != ":" }))
-                let ref = StrokeBank.shared.get(refId)
+                let ref = bank.get(refId)
                 let refBox: ScreenRect? = {
                     if let explicit = options.viewBox, step.options?["box"] != nil { return explicit }
                     if let ref, ref.width > 0, ref.height > 0 {

@@ -37,6 +37,12 @@ public final class OpenRouterClient: @unchecked Sendable {
     public let sessionId: String
     /// True when talking to a local or custom OpenAI-compatible chat endpoint (`/v1/chat/completions`).
     public let isLocalOpenAI: Bool
+    /// When false (e.g. under `PrivacyPolicy.InferencePolicy.localOnly`), `warmUp()` sends no background HTTP probes.
+    public let allowWarmUp: Bool
+    /// When true, HTTP redirects to non-loopback hosts are rejected (prevents loopback proxies/servers from escaping `local_only`).
+    public let restrictRedirectsToLoopback: Bool
+    /// Active disclosure ceiling enforced at the provider serialization boundary (blocks images/judges under `.structural`).
+    public let disclosure: DisclosurePolicy
     public var hasInceptionFallback: Bool { inceptionKey != nil }
 
     /// After a route rejects the key (invalid, revoked or out of credits) it is not asked again for this long: a
@@ -52,13 +58,20 @@ public final class OpenRouterClient: @unchecked Sendable {
     public init(key: String, base: URL = URL(string: "https://openrouter.ai")!, session: URLSession? = nil,
                 telemetry: Telemetry = .shared, sessionId: String = "rcu-" + UUID().uuidString.prefix(8).lowercased(),
                 inceptionKey: String? = nil, inceptionBase: URL = URL(string: "https://api.inceptionlabs.ai")!,
-                localOpenAI: Bool? = nil,
+                localOpenAI: Bool? = nil, allowWarmUp: Bool = true,
+                restrictRedirectsToLoopback: Bool? = nil,
+                disclosure: DisclosurePolicy = .full,
                 now: @escaping @Sendable () -> Date = { Date() }) {
         self.key = key
         self.now = now
         self.health = RouteHealth(file: telemetry.directory.map { URL(fileURLWithPath: $0).appendingPathComponent("routes.json") }, now: now)
         self.base = base
-        self.isLocalOpenAI = localOpenAI ?? Self.isLoopback(base)
+        let resolvedLocal = localOpenAI ?? Self.isLoopback(base)
+        self.isLocalOpenAI = resolvedLocal
+        self.allowWarmUp = allowWarmUp
+        let restrict = restrictRedirectsToLoopback ?? (resolvedLocal && !allowWarmUp)
+        self.restrictRedirectsToLoopback = restrict
+        self.disclosure = disclosure
         self.inceptionKey = inceptionKey.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         self.inceptionBase = inceptionBase
         self.telemetry = telemetry
@@ -69,8 +82,9 @@ public final class OpenRouterClient: @unchecked Sendable {
         config.waitsForConnectivity = false
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
-        self.session = session ?? URLSession(configuration: config)
-        self.hedgeSession = session ?? URLSession(configuration: config)
+        let delegate: (any URLSessionTaskDelegate)? = restrict ? LoopbackRedirectGuard() : nil
+        self.session = session ?? URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        self.hedgeSession = session ?? URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
     /// True for loopback hosts (`127.0.0.1`, `localhost`, `::1`), where local OpenAI-compatible servers may run without an API key.
@@ -92,25 +106,35 @@ public final class OpenRouterClient: @unchecked Sendable {
 
     public static func fromEnvironment(environment: [String: String] = ProcessInfo.processInfo.environment,
                                        home: String = NSHomeDirectory(),
-                                       devRoot: String? = Secrets.devCheckoutRoot) throws -> OpenRouterClient {
+                                       devRoot: String? = Secrets.devCheckoutRoot,
+                                       privacy: PrivacyPolicy? = nil) throws -> OpenRouterClient {
+        let effectivePrivacy = (privacy ?? .full).mostRestrictive(with: PrivacyPolicy.fromEnvironment(environment))
         let localURL = resolveLocalBaseURL(environment: environment, home: home)
+        if !effectivePrivacy.allowsRemoteInference {
+            guard let localURL, isLoopback(localURL) else {
+                throw ModelError.unavailable("remote inference disabled by privacy policy (local_only)")
+            }
+            // Never attach remote Inception fallback or fire unsolicited warmup probes under local_only.
+            return OpenRouterClient(key: "", base: localURL, inceptionKey: nil, localOpenAI: true, allowWarmUp: false, restrictRedirectsToLoopback: true, disclosure: effectivePrivacy.disclosure)
+        }
         let r = Secrets.resolve(environment: environment, home: home, devRoot: devRoot)
         for w in r.warnings { Diagnostics.write("rcu: \(w)\n") }
         let inception = Secrets.resolveInception(environment: environment, home: home, devRoot: devRoot)
         for w in inception.warnings { Diagnostics.write("rcu: \(w)\n") }
         if let localURL {
             if isLoopback(localURL) {
-                return OpenRouterClient(key: r.key ?? "", base: localURL, inceptionKey: inception.key, localOpenAI: true)
+                return OpenRouterClient(key: r.key ?? "", base: localURL, inceptionKey: inception.key, localOpenAI: true, disclosure: effectivePrivacy.disclosure)
             }
             guard let key = r.key else { throw ModelError.keyMissing(r.searched) }
-            return OpenRouterClient(key: key, base: localURL, inceptionKey: inception.key, localOpenAI: true)
+            return OpenRouterClient(key: key, base: localURL, inceptionKey: inception.key, localOpenAI: true, disclosure: effectivePrivacy.disclosure)
         }
         guard let key = r.key else { throw ModelError.keyMissing(r.searched) }
-        return OpenRouterClient(key: key, inceptionKey: inception.key)
+        return OpenRouterClient(key: key, inceptionKey: inception.key, disclosure: effectivePrivacy.disclosure)
     }
 
     /// Opens the TLS connection to every configured route ahead of the first real call (fire and forget).
     public func warmUp() {
+        guard allowWarmUp else { return }
         let primaryPath = isLocalOpenAI ? (base.path.hasSuffix("/v1") || base.path.hasSuffix("/v1/") ? "models" : "v1/models") : "api/v1/key"
         var targets = [(base.appendingPathComponent(primaryPath), key)]
         if let inceptionKey { targets.append((inceptionBase.appendingPathComponent("v1/models"), inceptionKey)) }
@@ -192,7 +216,7 @@ public final class OpenRouterClient: @unchecked Sendable {
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         req.timeoutInterval = timeout
         do {
-            let (data, response) = try await Self.data(session, req, MetricsCollector(), within: timeout)
+            let (data, response) = try await Self.data(session, req, MetricsCollector(restrictRedirectsToLoopback: restrictRedirectsToLoopback), within: timeout)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if [401, 402, 403].contains(status) { return .rejected(status: status) }
             guard status == 200 else { return .unreachable("HTTP \(status)") }
@@ -249,6 +273,22 @@ public final class OpenRouterClient: @unchecked Sendable {
         let body = try Self.chatBody(model: requestedModel, messages: messages, maxTokens: maxTokens, temperature: temperature,
                                      reasoningEffort: reasoningEffort, provider: provider,
                                      sessionId: route == 0 ? effectiveSessionId : "\(effectiveSessionId)-h\(route)", realtime: realtime, localOpenAI: local)
+        if disclosure == .structural {
+            let hasImage = body.range(of: Data("image_url".utf8)) != nil
+                || body.range(of: Data("data:image/".utf8)) != nil
+            if hasImage {
+                throw ModelError.unavailable("image payload blocked by structural disclosure policy")
+            }
+            // Enforce an explicit allowlist under structural disclosure so observation-bearing purposes such as
+            // `plan`, `replan`, `judge`, `ask`, and `answer` are rejected automatically (R3-16).
+            let allowedStructuralPurposes: Set<String> = [
+                "probe", "probe.inception",
+                "pilot", "pilot.local", "pilot.local_loopback", "pilot.openrouter", "pilot.structural",
+            ]
+            if !allowedStructuralPurposes.contains(purpose.lowercased()) {
+                throw ModelError.unavailable("\(purpose) blocked by structural disclosure policy")
+            }
+        }
         let routedPurpose = (route == 0 ? purpose : purpose + ".hedge") + (direct ? ".inception" : "")
         let (obj, usage) = try await post(path: chatPath(for: provider), body: body, model: requestedModel,
                                           purpose: routedPurpose, deadline: deadline, session: route == 0 ? session : hedgeSession,
@@ -270,6 +310,9 @@ public final class OpenRouterClient: @unchecked Sendable {
     }
 
     public func decisions(body: [String: Any], model: String, purpose: String, deadline: TimeInterval, hedge: Bool) async throws -> ([String: Any], ModelUsage) {
+        if disclosure == .structural {
+            throw ModelError.unavailable("decision judge requests are blocked by structural disclosure policy")
+        }
         var dict = body
         dict["model"] = model
         dict["session_id"] = sessionId
@@ -420,7 +463,7 @@ public final class OpenRouterClient: @unchecked Sendable {
                 req.setValue("ras-computer-use", forHTTPHeaderField: "X-Title")
             }
             let t0 = DispatchTime.now()
-            let metrics = MetricsCollector()
+            let metrics = MetricsCollector(restrictRedirectsToLoopback: restrictRedirectsToLoopback)
             do {
                 let (respData, response) = try await Self.data(session, req, metrics, within: remaining)
                 try Task.checkCancellation()
@@ -586,13 +629,44 @@ public final class OpenRouterClient: @unchecked Sendable {
     }
 }
 
-/// Captures URLSessionTaskMetrics to report whether a request reused a warm connection.
+/// Session-level redirect guard rejecting any HTTP redirect away from loopback hosts under `local_only`.
+final class LoopbackRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        if let url = request.url, OpenRouterClient.isLoopback(url) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
+/// Captures URLSessionTaskMetrics to report whether a request reused a warm connection, and enforces loopback-only
+/// redirect blocking when attached to a `local_only` client.
 final class MetricsCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
+    private let restrictRedirectsToLoopback: Bool
     private var _reused: Bool?
     var reused: Bool? { lock.withLock { _reused } }
 
+    init(restrictRedirectsToLoopback: Bool = false) {
+        self.restrictRedirectsToLoopback = restrictRedirectsToLoopback
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
         lock.withLock { _reused = metrics.transactionMetrics.last?.isReusedConnection }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        if restrictRedirectsToLoopback {
+            if let url = request.url, OpenRouterClient.isLoopback(url) {
+                completionHandler(request)
+            } else {
+                completionHandler(nil)
+            }
+            return
+        }
+        completionHandler(request)
     }
 }

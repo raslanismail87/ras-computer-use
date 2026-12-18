@@ -91,7 +91,7 @@ public enum HealPolicy {
         guard mode == .safe else { return false }
         guard attemptsUsed < maxAttemptsPerStep else { return false }
         guard !isUncertainReceipt, !isDoneCheck else { return false }
-        guard step.target != nil, healableActions.contains(step.action) else { return false }
+        guard let target = step.target, !target.isLiteralIdentity, healableActions.contains(step.action) else { return false }
         return true
     }
 

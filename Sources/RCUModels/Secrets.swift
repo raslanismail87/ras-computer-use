@@ -13,6 +13,8 @@ public enum Secrets {
 
     public static let variable = "OPENROUTER_API_KEY"
     public static let inceptionVariable = "INCEPTION_API_KEY"
+    public static let geminiVariable = "GEMINI_API_KEY"
+    public static let googleVariable = "GOOGLE_API_KEY"
 
     /// The repository checkout this binary was built from (development fallback only).
     public static let devCheckoutRoot: String = {
@@ -48,9 +50,14 @@ public enum Secrets {
         "structured": "RCU_STRUCTURED",
         "no_remote_images": "RCU_NO_REMOTE_IMAGES",
         "skills_dir": "RCU_SKILLS_DIR",
+        "pilot_mode": "RCU_PILOT_MODE",
+        "pilot_provider": "RCU_PILOT_PROVIDER",
+        "pilot_model": "RCU_PILOT_MODEL",
+        "gemini_live_model": "RCU_GEMINI_LIVE_MODEL",
+        "gemini_thinking_level": "RCU_GEMINI_THINKING_LEVEL",
     ]
 
-    private static let secretKeys: Set<String> = [variable, inceptionVariable]
+    private static let secretKeys: Set<String> = [variable, inceptionVariable, geminiVariable, googleVariable]
 
     /// Parses non-secret `KEY = "VALUE"` / `key = value` settings from a simple TOML file (ignoring `[sections]` and `#` comments).
     public static func parseConfigToml(_ text: String) -> [String: String] {
@@ -114,6 +121,10 @@ public enum Secrets {
         userEnvPath(environment: environment, home: home) + ".inception"
     }
 
+    public static func userGeminiEnvPath(environment: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()) -> String {
+        userEnvPath(environment: environment, home: home) + ".gemini"
+    }
+
     public static func resolve(environment: [String: String] = ProcessInfo.processInfo.environment,
                                home: String = NSHomeDirectory(), devRoot: String? = devCheckoutRoot) -> Resolution {
         resolve(variable: variable, overrideVariable: "RCU_ENV_FILE", filename: ".env",
@@ -126,7 +137,19 @@ public enum Secrets {
                 userPath: userInceptionEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
     }
 
-    /// Every file either key may be read from, in the order searched. The list is what callers refuse to read as
+    /// Resolves `GEMINI_API_KEY` (falling back to `GOOGLE_API_KEY` only if unset), searching env then `chmod 600` `.env.gemini`.
+    public static func resolveGemini(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                     home: String = NSHomeDirectory(), devRoot: String? = devCheckoutRoot) -> Resolution {
+        let primary = resolve(variable: geminiVariable, overrideVariable: "RCU_GEMINI_ENV_FILE", filename: ".env.gemini",
+                              userPath: userGeminiEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
+        if primary.key != nil { return primary }
+        let fallback = resolve(variable: googleVariable, overrideVariable: "RCU_GEMINI_ENV_FILE", filename: ".env.gemini",
+                               userPath: userGeminiEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
+        if fallback.key != nil { return fallback }
+        return Resolution(key: nil, source: nil, searched: primary.searched + [googleVariable], warnings: primary.warnings)
+    }
+
+    /// Every file any key may be read from, in the order searched. The list is what callers refuse to read as
     /// anything else (a program file, an input value), so a new place for a key is added here and nowhere else.
     public static func keyFiles(environment: [String: String] = ProcessInfo.processInfo.environment,
                                 home: String = NSHomeDirectory(), devRoot: String? = devCheckoutRoot) -> [String] {
@@ -134,6 +157,8 @@ public enum Secrets {
                    environment: environment, devRoot: devRoot)
             + candidates(overrideVariable: "RCU_INCEPTION_ENV_FILE", filename: ".env.inception",
                          userPath: userInceptionEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
+            + candidates(overrideVariable: "RCU_GEMINI_ENV_FILE", filename: ".env.gemini",
+                         userPath: userGeminiEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
     }
 
     private static func candidates(overrideVariable: String, filename: String, userPath: String, environment: [String: String],
