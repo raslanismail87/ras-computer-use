@@ -236,7 +236,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                 let name = GoalPresentation.pictureApp(requested: call.request.app, result: result)
                 let pic = await self.captureAfterPicture(appName: name, mode: effectiveMode, roi: call.imageROI,
                                                          baseline: baseline, allowanceMs: allowance, engine: engine,
-                                                         actionBounds: result.pointerBounds, cursorPoint: result.lastPointerPoint)
+                                                         actionBounds: result.strokeBounds ?? result.pointerBounds, cursorPoint: result.lastPointerPoint)
                 if let criticIntent = call.critic {
                     let ceiling = call.request.privacy
                     let judge: (any Judge)? = {

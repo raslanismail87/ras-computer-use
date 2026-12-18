@@ -385,7 +385,7 @@ final class KernelToolExecutor: @unchecked Sendable {
                     let pic = await SharedPictureCapture.captureAfterPicture(
                         desktop: self.desktop, appName: name, mode: effectiveMode, roi: finalParsed.imageROI,
                         baselineWindowId: capturedBaseline?.windowId, allowanceMs: allowance, engine: eng,
-                        actionBounds: result.pointerBounds,
+                        actionBounds: result.strokeBounds ?? result.pointerBounds,
                         captureVisualDiff: { target, windowId, canvasFrame, diffMode, windowROI, quality in
                             try await self.desktop.captureVisualDiff(
                                 baseline: capturedBaseline, app: target, windowId: windowId,

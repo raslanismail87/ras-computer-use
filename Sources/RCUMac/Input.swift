@@ -695,7 +695,7 @@ final class EventPoster: @unchecked Sendable {
                     let cp = ScreenPoint(x: c.x, y: c.y)
                     let off = min(Self.distance(cp, previous, last), Self.distance(cp, beforePrev, previous))
                     let typed = UserPresence.foreignKeyPress(since: began)
-                    if off > 12.0 || typed {
+                    if off > 16.0 || typed {
                         releaseHeld()
                         throw DesktopError.userBusy(String(format: "the %@ was used while moving the pointer (cursor %.1f pt off the path)",
                                                            typed ? "keyboard" : "mouse", off))
@@ -913,7 +913,7 @@ final class EventPoster: @unchecked Sendable {
                 deadline = DispatchTime.now().uptimeNanoseconds
             }
             let stroke1StartNs = DispatchTime.now().uptimeNanoseconds
-            var last = first, previous = first
+            var last = first, previous = first, beforePrev = first
             var lastIdx = 0
             for (i, p) in stroke.points.enumerated().dropFirst() where p != last {
                 pace()
@@ -926,9 +926,10 @@ final class EventPoster: @unchecked Sendable {
                         throw DesktopError.userBusy("the mouse was used during a stroke (hardware input detected); it stopped after releasing the button")
                     }
                     if let c = UserPresence.cursor() {
-                        let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
+                        let cp = ScreenPoint(x: c.x, y: c.y)
+                        let off = min(Self.distance(cp, previous, last), Self.distance(cp, beforePrev, previous))
                         let typed = UserPresence.foreignKeyPress(since: began)
-                        if off > 3 || typed {
+                        if off > 6.0 || typed {
                             try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                                       pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
                             releaseHeld()
@@ -948,6 +949,7 @@ final class EventPoster: @unchecked Sendable {
                     try mouse(.leftMouseDragged, p, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                               pressure: pressure(i), tiltX: tiltX(i), tiltY: tiltY(i), rotation: rotation(i))
                 }
+                beforePrev = previous
                 previous = last
                 last = p
                 lastIdx = i
@@ -980,9 +982,10 @@ final class EventPoster: @unchecked Sendable {
                             throw DesktopError.userBusy("the mouse was used during a stroke (hardware input detected); it stopped after releasing the button")
                         }
                         if let c = UserPresence.cursor() {
-                            let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
+                            let cp = ScreenPoint(x: c.x, y: c.y)
+                            let off = min(Self.distance(cp, previous, last), Self.distance(cp, beforePrev, previous))
                             let typed = UserPresence.foreignKeyPress(since: began)
-                            if off > 3 || typed {
+                            if off > 6.0 || typed {
                                 try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                                           pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
                                 releaseHeld()

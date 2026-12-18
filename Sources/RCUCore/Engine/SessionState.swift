@@ -778,6 +778,7 @@ extension TaskEngine {
         var lastVerifiedCanvas: (windowId: UInt32, windowFrame: ScreenRect, at: DispatchTime, windowEventMark: Int)?
         /// Union screen-point bounding box and final point of pointer actions executed in this run (for `image: "fovea"`).
         var pointerBounds: ScreenRect?
+        var strokeBounds: ScreenRect?
         var lastPointerPoint: ScreenPoint?
         /// System cursor shape reported right after the most recent `hover` step (e.g. `"resizeLeftRight"`).
         var lastHoverCursorShape: String?

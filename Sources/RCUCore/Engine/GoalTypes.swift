@@ -239,8 +239,10 @@ public struct GoalResult: Codable, Sendable {
     /// `observation` is what the app shows after a caller's program (`AfterObservation`): the result is written for
     /// a caller that acts on it at once.
     public var reportsAfter: Bool?
-    /// Union bounding box (screen points) of pointer actions delivered during the run (used by `act(image: "fovea")`).
+    /// Union bounding box (screen points) of pointer actions delivered during the run.
     public var pointerBounds: ScreenRect?
+    /// Union bounding box (screen points) of `.draw` / `.drag` strokes only, so `act(image: "fovea")` focuses on painted work rather than toolbar clicks.
+    public var strokeBounds: ScreenRect?
     /// Final pointer coordinate (screen points) delivered during the run (used for foveated crosshair overlay).
     public var lastPointerPoint: ScreenPoint?
     /// Optional single-line post-action visual critic summary when `act(critic:)` ran (including auto-undo status).

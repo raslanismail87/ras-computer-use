@@ -312,7 +312,7 @@ struct Steer: AsyncParsableCommand {
                 let pic = await SharedPictureCapture.captureAfterPicture(
                     desktop: desktop, appName: target.name, mode: .fovea, roi: nil,
                     baselineWindowId: nil, allowanceMs: min(2_000, rem), engine: engine,
-                    actionBounds: res.pointerBounds,
+                    actionBounds: res.strokeBounds ?? res.pointerBounds,
                     captureVisualDiff: { t, w, cf, m, r, q in
                         try await desktop.captureVisualDiff(baseline: nil, app: t, windowId: w, canvasFrame: cf, mode: m, roi: r, quality: q, cursorPoint: lastPtr)
                     }

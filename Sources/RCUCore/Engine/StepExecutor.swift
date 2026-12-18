@@ -881,6 +881,11 @@ extension TaskEngine {
                     }
                     let rect = ScreenRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
                     run.pointerBounds = run.pointerBounds?.union(rect) ?? rect
+                    switch a {
+                    case .draw, .drag:
+                        run.strokeBounds = run.strokeBounds?.union(rect) ?? rect
+                    default: break
+                    }
                     run.lastPointerPoint = deliveredPts.last
                 }
                 if case .draw = a {} else {

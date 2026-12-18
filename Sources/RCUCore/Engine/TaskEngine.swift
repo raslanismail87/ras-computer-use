@@ -398,6 +398,7 @@ public final class TaskEngine: @unchecked Sendable {
             var out = GoalResult(status: status, summary: note.map { "\(summary); \($0)" } ?? summary, steps: r?.records ?? [], timing: t,
                                  observation: observation, pending: pending, skill: skill, app: r?.app.name)
             out.pointerBounds = r?.pointerBounds
+            out.strokeBounds = r?.strokeBounds
             out.lastPointerPoint = r?.lastPointerPoint
             return out
         }
