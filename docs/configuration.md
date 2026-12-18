@@ -62,9 +62,11 @@ judging runs through Gemini (`gemini-decision-2`) or OpenRouter.
   `score` questions in a single prefill pass with 0 output tokens. The key is sent strictly in `x-goog-api-key`.
 - **Opt-in `gemini_4_live` stateful visual pilot** over `v1beta` `BidiGenerateContent` WebSockets (`models/gemini-4-live`).
 
-It follows the same `chmod 600` file rules and search order using `RCU_GEMINI_ENV_FILE` and
-`~/.config/ras-computer-use/.env.gemini`. The key is never printed, logged, or echoed in errors. A persistent WebSocket
-connection does not guarantee server-side KV cache reuse (only server-reported `cachedContentTokenCount` is recorded).
+It follows the same `chmod 600` file rules and search order, checking `RCU_GEMINI_ENV_FILE` /
+`~/.config/ras-computer-use/.env.gemini` (and `.env.gemini`) first, then falling back to `chmod 600` `.env`
+(`RCU_ENV_FILE` / `~/.config/ras-computer-use/.env` / `.env`). The key is never printed, logged, or echoed
+in errors. A persistent WebSocket connection does not guarantee server-side KV cache reuse (only server-reported
+`cachedContentTokenCount` is recorded).
 
 ### Local OpenAI-compatible server (optional, zero API key)
 

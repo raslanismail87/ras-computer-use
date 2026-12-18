@@ -55,6 +55,9 @@ public enum Secrets {
         "pilot_model": "RCU_PILOT_MODEL",
         "gemini_live_model": "RCU_GEMINI_LIVE_MODEL",
         "gemini_thinking_level": "RCU_GEMINI_THINKING_LEVEL",
+        "judge_provider": "RCU_JUDGE_PROVIDER",
+        "gemini_decision_model": "RCU_GEMINI_DECISION_MODEL",
+        "gemini_decision_resolution": "RCU_GEMINI_DECISION_RESOLUTION",
     ]
 
     private static let secretKeys: Set<String> = [variable, inceptionVariable, geminiVariable, googleVariable]
@@ -137,16 +140,30 @@ public enum Secrets {
                 userPath: userInceptionEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
     }
 
-    /// Resolves `GEMINI_API_KEY` (falling back to `GOOGLE_API_KEY` only if unset), searching env then `chmod 600` `.env.gemini`.
+    /// Resolves `GEMINI_API_KEY` (falling back to `GOOGLE_API_KEY` only if unset), searching environment, then
+    /// `chmod 600` `.env.gemini` (`RCU_GEMINI_ENV_FILE`), then `chmod 600` `.env` (`RCU_ENV_FILE`).
     public static func resolveGemini(environment: [String: String] = ProcessInfo.processInfo.environment,
                                      home: String = NSHomeDirectory(), devRoot: String? = devCheckoutRoot) -> Resolution {
-        let primary = resolve(variable: geminiVariable, overrideVariable: "RCU_GEMINI_ENV_FILE", filename: ".env.gemini",
-                              userPath: userGeminiEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
-        if primary.key != nil { return primary }
-        let fallback = resolve(variable: googleVariable, overrideVariable: "RCU_GEMINI_ENV_FILE", filename: ".env.gemini",
-                               userPath: userGeminiEnvPath(environment: environment, home: home), environment: environment, devRoot: devRoot)
-        if fallback.key != nil { return fallback }
-        return Resolution(key: nil, source: nil, searched: primary.searched + [googleVariable], warnings: primary.warnings)
+        let attempts: [(variable: String, overrideVar: String, filename: String, userPath: String)] = [
+            (geminiVariable, "RCU_GEMINI_ENV_FILE", ".env.gemini", userGeminiEnvPath(environment: environment, home: home)),
+            (geminiVariable, "RCU_ENV_FILE", ".env", userEnvPath(environment: environment, home: home)),
+            (googleVariable, "RCU_GEMINI_ENV_FILE", ".env.gemini", userGeminiEnvPath(environment: environment, home: home)),
+            (googleVariable, "RCU_ENV_FILE", ".env", userEnvPath(environment: environment, home: home)),
+        ]
+        var searched: [String] = []
+        var seenSearched: Set<String> = []
+        var warnings: [String] = []
+        var seenWarnings: Set<String> = []
+        for a in attempts {
+            let res = resolve(variable: a.variable, overrideVariable: a.overrideVar, filename: a.filename,
+                              userPath: a.userPath, environment: environment, devRoot: devRoot)
+            for s in res.searched where seenSearched.insert(s).inserted { searched.append(s) }
+            for w in res.warnings where seenWarnings.insert(w).inserted { warnings.append(w) }
+            if let found = res.key {
+                return Resolution(key: found, source: res.source, searched: searched, warnings: warnings)
+            }
+        }
+        return Resolution(key: nil, source: nil, searched: searched, warnings: warnings)
     }
 
     /// Every file any key may be read from, in the order searched. The list is what callers refuse to read as

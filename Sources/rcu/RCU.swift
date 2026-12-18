@@ -143,9 +143,10 @@ struct Doctor: AsyncParsableCommand {
         print("skills:              \(SkillMemory.defaultDirectory)")
         print("model log:           \(Telemetry.defaultPath)")
         for g in report.guidance { print("→ \(g)") }
-        for w in key.warnings { print("→ \(w)") }
-        for w in inception.warnings { print("→ \(w)") }
-        for w in gemini.warnings { print("→ \(w)") }
+        var seenWarnings: Set<String> = []
+        for w in key.warnings + inception.warnings + gemini.warnings where seenWarnings.insert(w).inserted {
+            print("→ \(w)")
+        }
         if key.key == nil && localURL == nil {
             print("→ Zero-key mode active: `look` (with on-device OCR/marks) and `act` work out of the box.")
             print("→ For optional `do` / remote `ask`, set RCU_LOCAL_BASE_URL in ~/.config/ras-computer-use/config.toml or run `rcu setup --from <path to .env>`.")

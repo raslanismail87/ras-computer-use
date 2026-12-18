@@ -130,4 +130,36 @@ struct GeminiDecisionJudgeTests {
         let goodCrit = try await good.evaluate(after: Data([1, 2]), intent: "eyelash", sessionId: "s")
         #expect(!goodCrit.shouldUndo && goodCrit.recommendation == .keep)
     }
+
+    @Test func resolveGeminiFallsBackToPrivateDotEnvAndRejectsInsecureMode() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("rcu-gem-env-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let dotEnv = dir.appendingPathComponent(".env")
+        let gemEnv = dir.appendingPathComponent(".env.gemini")
+
+        // 0644 `.env` is refused with a single deduplicated chmod 600 warning.
+        try Data("GEMINI_API_KEY=test-gem-from-dotenv\n".utf8).write(to: dotEnv)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dotEnv.path)
+        let insecure = Secrets.resolveGemini(environment: [:], home: dir.path, devRoot: dir.path)
+        #expect(insecure.key == nil)
+        #expect(insecure.warnings.count == 1)
+        #expect(insecure.warnings[0].contains("chmod 600"))
+
+        // 0600 `.env` resolves cleanly.
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dotEnv.path)
+        let fromDotEnv = Secrets.resolveGemini(environment: [:], home: dir.path, devRoot: dir.path)
+        #expect(fromDotEnv.key == "test-gem-from-dotenv")
+        #expect(fromDotEnv.source == dotEnv.path)
+        #expect(fromDotEnv.warnings.isEmpty)
+
+        // 0600 `.env.gemini` takes precedence over `.env`.
+        try Data("GEMINI_API_KEY=test-gem-from-dedicated\n".utf8).write(to: gemEnv)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: gemEnv.path)
+        let fromDedicated = Secrets.resolveGemini(environment: [:], home: dir.path, devRoot: dir.path)
+        #expect(fromDedicated.key == "test-gem-from-dedicated")
+        #expect(fromDedicated.source == gemEnv.path)
+    }
 }
