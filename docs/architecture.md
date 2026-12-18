@@ -196,6 +196,17 @@ Input and verification must also preserve these contracts:
   hand arrives, and a sample where the path turns sharply is sent twice, so a canvas that merges samples under load
   keeps its corners. A hover uses the real cursor, and a window on another Space or a minimized one is brought forward
   first.
+- **Foreground interruption** uses a passive, listen-only event tap on a dedicated run loop. The CLI, portable MCP
+  server and app kernel arm it before foreground delivery, including a fallback from background delivery. Startup
+  waits up to 50 ms for acknowledgment. The tap runs only with existing Input Monitoring permission. Run `rcu doctor`
+  to see the permission preflight and the local tap state. An idle process has no active tap. Only the app kernel
+  registers Control-Option-Escape. Double Escape stops the current foreground operation. Background work leaves
+  Escape alone, and interactive live mode requires an explicit opt-in for double Escape.
+  The lease ends monitoring and invalidates its callbacks before the next operation can take control.
+  Without the tap, foreground gestures still check the keyboard and cursor when yielding is enabled.
+  Each gesture keeps up to 24 positions from the last 100 ms. A delayed cursor can follow any recent segment within
+  16 pt for a glide, 6 pt for a stroke, or 3 pt for a drag. Confirmed external pointer or key input always interrupts
+  the gesture, even on the path. On divergence the diagnostic gives both distance from the path and distance to the tip.
 - **Background focus:** an inactive AppKit app has no key window, so a control whose action travels the responder
   chain (bold, a font size, most menu commands) changes its own state and nothing else. Before a click, keys, a menu
   command or an accessibility press or value write, the app in the background is told that it is active with the

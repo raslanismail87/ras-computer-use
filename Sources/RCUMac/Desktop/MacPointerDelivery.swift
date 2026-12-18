@@ -288,6 +288,7 @@ extension MacDesktop {
                 return done(frontmost ? .accessibility : .foreground, note: note + " (enabled after waiting)")
             }
             // Opening the menus revalidates the item; it is pressed only if it is really enabled.
+            await InterruptMonitor.prepareForeground()
             try live()
             guard try await Self.pressThroughOpenMenu(cmd.path, pid: pid) else {
                 throw DesktopError.failed("menu command is disabled: \(cmd.displayPath) (its precondition is not met, e.g. nothing is selected)")

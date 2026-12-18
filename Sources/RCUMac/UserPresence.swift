@@ -31,8 +31,13 @@ enum UserPresence {
         lock.withLock { lastTapHardwarePointer } > t
     }
 
+    nonisolated(unsafe) private static var lastTapKey = 0.0
+    static func noteTapKey() { lock.withLock { lastTapKey = now() } }
+
     /// Whether a key was pressed at the hardware level after `t` that was not one of ours.
     static func foreignKeyPress(since t: Double) -> Bool {
+        if lock.withLock({ lastTapKey > t }) { return true }
+        guard enabled else { return false }
         let at = now() - CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
         return at > t + 0.02 && at > lock.withLock { lastOwnKeyDown } + 0.05
     }
@@ -50,6 +55,7 @@ enum UserPresence {
     /// keyboard as the wait began. Exits promptly if the task is cancelled or the active operation is revoked.
     static func idleWait(minIdle: Double = minIdle, timeout: Double = maxWait, enabled: Bool = enabled,
                          sinceInput: @Sendable () -> Double = { secondsSinceUserInput() }) async -> (idle: Bool, waited: Bool) {
+        await InterruptMonitor.prepareForeground()
         guard enabled else { return (true, false) }
         if sinceInput() >= minIdle { return (true, false) }
         let deadline = now() + timeout
@@ -68,4 +74,52 @@ enum UserPresence {
 
     /// Where the real cursor is now.
     static func cursor() -> CGPoint? { CGEvent(source: nil)?.location }
+}
+
+enum CursorCheck: Equatable, Sendable {
+    case foreignHardware
+    case foreignKey
+    case onPath
+    case diverged(lateralPt: Double, lagPt: Double, nearestAgeMs: Double)
+}
+
+struct PostedCursorHistory: Sendable {
+    private static let capacity = 24
+    let recentWindowSeconds = 0.100
+    private var samples: [(point: ScreenPoint, timestamp: Double)] = []
+
+    var isEmpty: Bool { samples.isEmpty }
+
+    mutating func record(_ point: ScreenPoint, at timestamp: Double) {
+        if samples.count == Self.capacity { samples.removeFirst() }
+        samples.append((point, timestamp))
+    }
+
+    func classify(cursor: ScreenPoint?, at now: Double, lateralLimit: Double,
+                  tapHardwareDetected: Bool, foreignKeyDetected: Bool) -> CursorCheck {
+        if tapHardwareDetected { return .foreignHardware }
+        if foreignKeyDetected { return .foreignKey }
+        guard let cursor, let tip = samples.last else {
+            return .diverged(lateralPt: .infinity, lagPt: .infinity, nearestAgeMs: .infinity)
+        }
+        let lag = cursor.distance(to: tip.point)
+        var nearest = Double.infinity
+        var nearestTime = tip.timestamp
+        var end = tip
+        for start in samples.reversed() {
+            guard start.timestamp >= now - recentWindowSeconds, start.timestamp <= now else { break }
+            let dx = end.point.x - start.point.x, dy = end.point.y - start.point.y
+            let lengthSquared = dx * dx + dy * dy
+            let dot = (cursor.x - start.point.x) * dx + (cursor.y - start.point.y) * dy
+            let t = lengthSquared > 0 ? min(1, max(0, dot / lengthSquared)) : 1
+            let distance = hypot(cursor.x - (start.point.x + t * dx), cursor.y - (start.point.y + t * dy))
+            if distance <= lateralLimit { return .onPath }
+            if distance < nearest {
+                nearest = distance
+                nearestTime = start.timestamp + t * (end.timestamp - start.timestamp)
+            }
+            end = start
+        }
+        return .diverged(lateralPt: nearest, lagPt: lag, nearestAgeMs: (now - nearestTime) * 1000)
+    }
 }

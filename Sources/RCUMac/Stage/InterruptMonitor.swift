@@ -49,10 +49,50 @@ public struct DoubleEscapeDetector: Sendable {
     }
 }
 
-/// Manages the dedicated global stop hotkey (`Ctrl+Opt+Esc`, Carbon `RegisterEventHotKey` on the main thread) and an
-/// optional passive `.listenOnly` `CGEventTap` for foreground-only double-Escape (armed strictly when
-/// `CGPreflightListenEventAccess()` is already `true` — never triggers a new permission prompt).
-/// Completely independent of `StageController` so cursor-off sessions still have an immediate Stop hotkey.
+public enum TapHealth: String, Equatable, Sendable {
+    case idle, denied, starting, active, degraded
+}
+
+struct TapBackend: Sendable {
+    var preflight: @Sendable () -> Bool = { CGPreflightListenEventAccess() }
+    var create: @Sendable (TapCallback) -> CFMachPort? = { callback in
+        let types: [CGEventType] = [
+            .keyDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged,
+            .otherMouseDragged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
+        ]
+        let mask = types.reduce(CGEventMask(0)) { $0 | CGEventMask(1 << $1.rawValue) }
+        return CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+            eventsOfInterest: mask, callback: { _, type, event, info in
+                if let info {
+                    let callback = Unmanaged<TapCallback>.fromOpaque(info).takeUnretainedValue()
+                    callback.receive(type, sourceUserData: event.getIntegerValueField(.eventSourceUserData),
+                                     keyCode: type == .keyDown ? event.getIntegerValueField(.keyboardEventKeycode) : 0)
+                }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: Unmanaged.passUnretained(callback).toOpaque()
+        )
+    }
+    var source: @Sendable (CFMachPort) -> CFRunLoopSource? = { CFMachPortCreateRunLoopSource(kCFAllocatorDefault, $0, 0) }
+    var enable: @Sendable (CFMachPort) -> Bool = { port in
+        CGEvent.tapEnable(tap: port, enable: true)
+        return CGEvent.tapIsEnabled(tap: port)
+    }
+    var invalidate: @Sendable (CFMachPort) -> Void = { port in
+        CGEvent.tapEnable(tap: port, enable: false)
+        CFMachPortInvalidate(port)
+    }
+}
+
+final class TapCallback: @unchecked Sendable {
+    weak var owner: InterruptMonitor?
+    init(_ owner: InterruptMonitor) { self.owner = owner }
+
+    func receive(_ type: CGEventType, sourceUserData: Int64 = 0, keyCode: Int64 = 0) {
+        owner?.handleTapEvent(self, type: type, sourceUserData: sourceUserData, keyCode: keyCode)
+    }
+}
+
 public final class InterruptMonitor: @unchecked Sendable {
     public var onStop: (@Sendable (String) -> Void)? {
         get { lock.withLock { _onStop } }
@@ -77,7 +117,7 @@ public final class InterruptMonitor: @unchecked Sendable {
         case .keyDown:
             return .keyDown
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-             .leftMouseDown, .rightMouseDown, .scrollWheel:
+             .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
             return .hardwarePointer
         default:
             return .ignored
@@ -104,21 +144,32 @@ public final class InterruptMonitor: @unchecked Sendable {
     nonisolated(unsafe) private var hotKeyRef: EventHotKeyRef?
     nonisolated(unsafe) private var hotKeyBox: Unmanaged<WeakBox>?
 
-    // Dedicated passive event-tap thread state
-    private var tapGeneration: UInt64 = 0
-    nonisolated(unsafe) private var tapPort: CFMachPort?
-    nonisolated(unsafe) private var tapRunLoop: CFRunLoop?
-
+    @TaskLocal static var current: InterruptMonitor?
+    private let enableGlobalHotkey: Bool
+    private let backend: TapBackend
+    private var leaseSignal: OperationSignal?
+    private var health: TapHealth = .idle
+    private var waiters: [UUID: CheckedContinuation<TapHealth, Never>] = [:]
+    // A fresh callback object identifies each arm, including while its thread is still starting.
+    private var arm: TapCallback?
+    private var tapPort: CFMachPort?
+    private var tapRunLoop: CFRunLoop?
     private static let hotKeySignature: OSType = 0x5243_5553 // 'RCUS'
-    private static let hotKeyID: UInt32 = 1
+    private var hotKeyID: UInt32 = 0
 
-    public init(ownNonce: Int64? = nil, allowInLive: Bool = false) {
+    public convenience init(ownNonce: Int64? = nil, allowInLive: Bool = false, enableGlobalHotkey: Bool = true) {
+        self.init(ownNonce: ownNonce, allowInLive: allowInLive, enableGlobalHotkey: enableGlobalHotkey, backend: TapBackend())
+    }
+
+    init(ownNonce: Int64? = nil, allowInLive: Bool = false, enableGlobalHotkey: Bool, backend: TapBackend) {
         self.ownNonce = ownNonce ?? EventPoster.sessionNonce
         self.allowInLive = allowInLive
+        self.enableGlobalHotkey = enableGlobalHotkey
+        self.backend = backend
     }
 
     deinit {
-        stopTap()
+        Self.stopLoop(tapRunLoop)
         let hk = hotKeyRef
         let eh = eventHandlerRef
         let box = hotKeyBox
@@ -135,38 +186,126 @@ public final class InterruptMonitor: @unchecked Sendable {
     public var isHotkeyRegistered: Bool { lock.withLock { _hotkeyRegistered } }
     public var hasHotkeyConflict: Bool { lock.withLock { _hotkeyConflict } }
 
+    public var tapHealth: TapHealth { lock.withLock { health } }
+    public var tapStatusSummary: String { tapHealth.rawValue }
+
+    public func withOperation<T: Sendable>(_ operation: OperationContext, state: InterruptPolicy.ExecutionState,
+                                           work: @Sendable () async throws -> T) async throws -> T {
+        try operation.signal.check()
+        guard lock.withLock({
+            guard leaseSignal == nil, _state == .idle, state != .idle else { return false }
+            leaseSignal = operation.signal
+            return true
+        }) else { throw DesktopError.failed("invalid interruption monitor lease") }
+        defer { setState(.idle) }
+        setState(state)
+        _ = await awaitTapReady()
+        try operation.signal.check()
+        return try await Self.$current.withValue(self) { try await work() }
+    }
+
+    static func prepareForeground() async {
+        guard let monitor = current, let signal = OperationContext.current?.signal, !signal.isRevoked else { return }
+        monitor.transition(to: .foregroundHID, for: signal)
+        _ = await monitor.awaitTapReady()
+    }
+
     public func setState(_ next: InterruptPolicy.ExecutionState) {
-        let (prev, changed) = lock.withLock { () -> (InterruptPolicy.ExecutionState, Bool) in
-            let old = _state
-            _state = next
-            if next == .idle { detector.reset() }
-            return (old, old != next)
-        }
-        guard changed else { return }
-        let wantHotkey = InterruptPolicy.shouldRegisterGlobalHotkey(state: next)
-        let hadHotkey = InterruptPolicy.shouldRegisterGlobalHotkey(state: prev)
-        if wantHotkey != hadHotkey {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if wantHotkey { self.registerHotkeyOnMain() } else { self.unregisterHotkeyOnMain() }
+        transition(to: next, for: nil)
+    }
+
+    private func transition(to next: InterruptPolicy.ExecutionState, for signal: OperationSignal?) {
+        let callback: TapCallback? = lock.withLock {
+            if let signal {
+                guard leaseSignal === signal, _state == .background else { return nil }
             }
+            guard _state != next else { return nil }
+            let wasArmed = InterruptPolicy.shouldRegisterGlobalHotkey(state: _state)
+            let shouldArm = InterruptPolicy.shouldRegisterGlobalHotkey(state: next)
+            _state = next
+            if next == .idle { leaseSignal = nil }
+            if enableGlobalHotkey, wasArmed != shouldArm {
+                if shouldArm { hotKeyID &+= 1 }
+                let id = hotKeyID
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if shouldArm { self.registerHotkeyOnMain(id: id) } else { self.unregisterHotkeyOnMain() }
+                }
+            }
+            detector.reset()
+            arm = nil
+            Self.stopLoop(tapRunLoop)
+            tapPort = nil
+            tapRunLoop = nil
+            publish(.idle)
+            guard next == .foregroundHID || next == .interactiveLive else { return nil }
+            let callback = TapCallback(self)
+            arm = callback
+            publish(.starting)
+            return callback
         }
-        let wantTap = InterruptPolicy.shouldTriggerDoubleEscape(state: next, allowInLive: allowInLive)
-        if wantTap {
-            startTapIfPermitted()
-        } else if !wantTap && InterruptPolicy.shouldTriggerDoubleEscape(state: prev, allowInLive: allowInLive) {
-            stopTap()
+        guard let callback else { return }
+        guard backend.preflight() else {
+            update(callback, to: .denied)
+            return
+        }
+        startTap(callback)
+    }
+
+    public func stopAll() { setState(.idle) }
+
+    public func awaitTapReady(timeoutMs: Int = 50) async -> TapHealth {
+        let status = tapHealth
+        guard status == .starting else { return status }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.withLock {
+                    guard health == .starting, timeoutMs > 0, !Task.isCancelled else {
+                        continuation.resume(returning: health)
+                        return
+                    }
+                    waiters[id] = continuation
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(min(timeoutMs, 60_000))) { [weak self] in
+                        self?.finishWait(id)
+                    }
+                }
+            }
+        } onCancel: { self.finishWait(id) }
+    }
+
+    private func finishWait(_ id: UUID) {
+        lock.withLock { waiters.removeValue(forKey: id)?.resume(returning: health) }
+    }
+
+    private func publish(_ value: TapHealth) {
+        health = value
+        if value != .starting {
+            for waiter in waiters.values { waiter.resume(returning: value) }
+            waiters.removeAll()
         }
     }
 
-    public func stopAll() {
-        setState(.idle)
-        stopTap()
+    private func update(_ callback: TapCallback, to value: TapHealth) {
+        lock.withLock {
+            guard arm === callback else { return }
+            publish(value)
+        }
+    }
+
+    private var stopHandler: (@Sendable (String) -> Void)? {
+        if let signal = leaseSignal { return { reason in signal.revoke(reason) } }
+        return _onStop
+    }
+
+    private func hotkeyPressed(id: UInt32) {
+        let stop = lock.withLock { id == hotKeyID && _state != .idle ? stopHandler : nil }
+        stop?("stopped by global hotkey (Ctrl+Opt+Esc)")
     }
 
     // MARK: - Carbon global hotkey (main thread)
 
-    private func registerHotkeyOnMain() {
+    private func registerHotkeyOnMain(id: UInt32) {
         guard hotKeyRef == nil else { return }
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         if eventHandlerRef == nil {
@@ -186,13 +325,12 @@ public final class InterruptMonitor: @unchecked Sendable {
                         &hk
                     )
                     guard err == noErr,
-                          hk.signature == InterruptMonitor.hotKeySignature,
-                          hk.id == InterruptMonitor.hotKeyID else {
+                          hk.signature == InterruptMonitor.hotKeySignature else {
                         return OSStatus(eventNotHandledErr)
                     }
                     let holder = Unmanaged<WeakBox>.fromOpaque(userData).takeUnretainedValue()
                     guard let monitor = holder.owner else { return OSStatus(eventNotHandledErr) }
-                    monitor.triggerStop(reason: "stopped by global hotkey (Ctrl+Opt+Esc)")
+                    monitor.hotkeyPressed(id: hk.id)
                     return noErr
                 },
                 1,
@@ -207,7 +345,7 @@ public final class InterruptMonitor: @unchecked Sendable {
             }
             hotKeyBox = box
         }
-        let hkID = EventHotKeyID(signature: Self.hotKeySignature, id: Self.hotKeyID)
+        let hkID = EventHotKeyID(signature: Self.hotKeySignature, id: id)
         let modifiers = UInt32(controlKey | optionKey)
         let status = RegisterEventHotKey(UInt32(kVK_Escape), modifiers, hkID, GetApplicationEventTarget(), 0, &hotKeyRef)
         lock.withLock {
@@ -240,153 +378,93 @@ public final class InterruptMonitor: @unchecked Sendable {
 
     // MARK: - Passive preflight-only CGEventTap (dedicated run loop)
 
-    private func startTapIfPermitted() {
-        // Strictly preflight-only: never call CGRequestListenEventAccess() so enabling the cursor never prompts.
-        guard CGPreflightListenEventAccess() else { return }
-        let myGen: UInt64? = lock.withLock {
-            guard tapPort == nil else { return nil }
-            tapGeneration &+= 1
-            return tapGeneration
-        }
-        guard let myGen else { return }
-
-        let thread = Thread { [weak self] in
-            // Complete creation, source installation, and tap enabling BEFORE publishing `tapPort`/`tapRunLoop`,
-            // and release the strong reference to `self` before entering `CFRunLoopRun()` (R2-26).
-            struct InstalledTap {
-                let port: CFMachPort
-                let source: CFRunLoopSource?
-                let box: Unmanaged<WeakBox>
+    private func startTap(_ callback: TapCallback) {
+        let thread = Thread { [backend] in
+            defer { withExtendedLifetime(callback) {} }
+            guard callback.owner?.isCurrent(callback) == true else { return }
+            guard let port = backend.create(callback) else {
+                callback.owner?.update(callback, to: .degraded)
+                return
             }
-            let installed: InstalledTap? = { [weak self] in
-                guard let self else { return nil }
-                let stillWanted: Bool = self.lock.withLock {
-                    self.tapGeneration == myGen
-                        && self.tapPort == nil
-                        && InterruptPolicy.shouldTriggerDoubleEscape(state: self._state, allowInLive: self.allowInLive)
-                }
-                guard stillWanted else { return nil }
-                let watchedTypes: [CGEventType] = [
-                    .keyDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged,
-                    .otherMouseDragged, .leftMouseDown, .rightMouseDown, .scrollWheel,
-                ]
-                let mask = watchedTypes.reduce(CGEventMask(0)) { $0 | CGEventMask(1 << $1.rawValue) }
-                let box = Unmanaged.passRetained(WeakBox(self))
-                guard let port = CGEvent.tapCreate(
-                    tap: .cgSessionEventTap,
-                    place: .headInsertEventTap,
-                    options: .listenOnly,
-                    eventsOfInterest: mask,
-                    callback: { _, type, event, userInfo in
-                        guard let userInfo else { return Unmanaged.passUnretained(event) }
-                        let holder = Unmanaged<WeakBox>.fromOpaque(userInfo).takeUnretainedValue()
-                        holder.owner?.handleTapEvent(type: type, event: event)
-                        return Unmanaged.passUnretained(event)
-                    },
-                    userInfo: box.toOpaque()
-                ) else {
-                    box.release()
-                    return nil
-                }
-                let rl = CFRunLoopGetCurrent()
-                let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-                if let source { CFRunLoopAddSource(rl, source, .commonModes) }
-                CGEvent.tapEnable(tap: port, enable: true)
-                let keep: Bool = self.lock.withLock {
-                    guard self.tapGeneration == myGen,
-                          self.tapPort == nil,
-                          InterruptPolicy.shouldTriggerDoubleEscape(state: self._state, allowInLive: self.allowInLive) else {
-                        return false
-                    }
-                    self.tapPort = port
-                    self.tapRunLoop = rl
-                    return true
-                }
-                if !keep {
-                    CGEvent.tapEnable(tap: port, enable: false)
-                    if let source { CFRunLoopRemoveSource(rl, source, .commonModes) }
-                    CFMachPortInvalidate(port)
-                    box.release()
-                    return nil
-                }
-                return InstalledTap(port: port, source: source, box: box)
-            }()
-            guard let installed else { return }
-            let rl = CFRunLoopGetCurrent()
+            defer { backend.invalidate(port) }
+            guard let source = backend.source(port), let loop = CFRunLoopGetCurrent() else {
+                callback.owner?.update(callback, to: .degraded)
+                return
+            }
+            CFRunLoopAddSource(loop, source, .commonModes)
+            defer { CFRunLoopRemoveSource(loop, source, .commonModes) }
+            guard callback.owner?.isCurrent(callback) == true else { return }
+            guard CFRunLoopContainsSource(loop, source, .commonModes), backend.enable(port) else {
+                callback.owner?.update(callback, to: .degraded)
+                return
+            }
+            guard callback.owner?.installed(callback, port: port, loop: loop) == true else { return }
             CFRunLoopRun()
-            CGEvent.tapEnable(tap: installed.port, enable: false)
-            if let source = installed.source { CFRunLoopRemoveSource(rl, source, .commonModes) }
-            CFMachPortInvalidate(installed.port)
-            if let owner = self {
-                owner.lock.withLock {
-                    if owner.tapPort === installed.port {
-                        owner.tapPort = nil
-                        owner.tapRunLoop = nil
-                    }
-                }
-            }
-            installed.box.release()
+            callback.owner?.ended(callback)
         }
         thread.name = "rcu.interrupt-tap"
         thread.qualityOfService = .userInteractive
         thread.start()
     }
 
-    private func stopTap() {
-        let (port, rl) = lock.withLock { () -> (CFMachPort?, CFRunLoop?) in
-            tapGeneration &+= 1
-            defer { tapPort = nil; tapRunLoop = nil }
-            return (tapPort, tapRunLoop)
-        }
-        if let port {
-            CGEvent.tapEnable(tap: port, enable: false)
-            CFMachPortInvalidate(port)
-        }
-        if let rl {
-            CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
-                CFRunLoopStop(rl)
-            }
-            CFRunLoopStop(rl)
-            CFRunLoopWakeUp(rl)
+    private func isCurrent(_ callback: TapCallback) -> Bool { lock.withLock { arm === callback } }
+
+    private func installed(_ callback: TapCallback, port: CFMachPort, loop: CFRunLoop) -> Bool {
+        lock.withLock {
+            guard arm === callback else { return false }
+            tapPort = port
+            tapRunLoop = loop
+            publish(.active)
+            return true
         }
     }
 
-    private func handleTapEvent(type: CGEventType, event: CGEvent) {
+    private func ended(_ callback: TapCallback) {
+        lock.withLock {
+            guard arm === callback else { return }
+            tapPort = nil
+            tapRunLoop = nil
+            publish(.degraded)
+        }
+    }
+
+    private static func stopLoop(_ loop: CFRunLoop?) {
+        guard let loop else { return }
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) { CFRunLoopStop(loop) }
+        CFRunLoopWakeUp(loop)
+    }
+
+    fileprivate func handleTapEvent(_ callback: TapCallback, type: CGEventType, sourceUserData: Int64, keyCode: Int64) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let port = lock.withLock({ tapPort }) { CGEvent.tapEnable(tap: port, enable: true) }
-            return
-        }
-        let kind = Self.classifyTapEvent(
-            type: type,
-            sourceUserData: event.getIntegerValueField(.eventSourceUserData),
-            ownNonce: ownNonce
-        )
-        if kind == .hardwarePointer {
-            UserPresence.noteTapHardwarePointer()
-            lock.withLock { _onHardwarePointer }?()
-            return
-        }
-        guard kind == .keyDown else { return }
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        guard keyCode == Int64(kVK_Escape) else {
-            lock.withLock { detector.reset() }
-            return
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        let shouldFire: Bool = lock.withLock {
-            guard InterruptPolicy.shouldTriggerDoubleEscape(state: _state, allowInLive: allowInLive) else {
+            let port = lock.withLock { () -> CFMachPort? in
+                guard arm === callback, let tapPort else { return nil }
                 detector.reset()
-                return false
+                publish(.degraded)
+                return tapPort
             }
-            return detector.recordEscape(at: now)
+            if let port, backend.enable(port) { update(callback, to: .active) }
+            return
         }
-        if shouldFire {
-            triggerStop(reason: "stopped by double-Escape")
+        let kind = Self.classifyTapEvent(type: type, sourceUserData: sourceUserData, ownNonce: ownNonce)
+        let action: (@Sendable () -> Void)? = lock.withLock {
+            guard arm === callback, tapPort != nil else { return nil }
+            switch kind {
+            case .ignored:
+                return nil
+            case .hardwarePointer:
+                UserPresence.noteTapHardwarePointer()
+                return _onHardwarePointer
+            case .keyDown:
+                UserPresence.noteTapKey()
+                guard keyCode == Int64(kVK_Escape),
+                      InterruptPolicy.shouldTriggerDoubleEscape(state: _state, allowInLive: allowInLive) else {
+                    detector.reset()
+                    return nil
+                }
+                guard detector.recordEscape(at: UserPresence.now()), let stop = stopHandler else { return nil }
+                return { stop("stopped by double-Escape") }
+            }
         }
-    }
-
-    private func triggerStop(reason: String) {
-        let cb = lock.withLock { _onStop }
-        cb?(reason)
+        action?()
     }
 }

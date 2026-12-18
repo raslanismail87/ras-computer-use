@@ -1,4 +1,5 @@
 import ArgumentParser
+import CoreGraphics
 import Foundation
 import RCUCore
 import RCUMac
@@ -86,6 +87,8 @@ struct Doctor: AsyncParsableCommand {
         print("host app:            \(hostLabel)")
         print("accessibility:       \(report.accessibility ? "granted" : "MISSING")")
         print("screen recording:    \(report.screenRecording ? "granted" : "MISSING")")
+        let monitoring = CGPreflightListenEventAccess() ? "granted" : "denied"
+        print("input monitoring / interrupt tap: \(monitoring) / \(Lifecycle.interrupts.tapStatusSummary)")
         print("background delivery: \(report.backgroundDelivery ? "available" : "unavailable (foreground only)")")
         let localURL = OpenRouterClient.resolveLocalBaseURL()
         let key = Secrets.resolve()

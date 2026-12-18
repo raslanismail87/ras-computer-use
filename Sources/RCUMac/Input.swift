@@ -18,7 +18,7 @@ final class EventPoster: @unchecked Sendable {
     typealias Sink = @Sendable (CGEvent, Target) -> Void
 
     static let shared = EventPoster()
-    private let source: CGEventSource
+    private let source: CGEventSource?
     private let queue: DispatchQueue
     private let sink: Sink
     private let usesLiveSink: Bool
@@ -32,6 +32,7 @@ final class EventPoster: @unchecked Sendable {
     private var penNear: (point: ScreenPoint, target: Target, window: CGWindowID?)?
     /// Previous pointer position in the current batch, for computing `kCGMouseEventDeltaX/Y` (Blender/OpenGL).
     private var lastMousePoint: ScreenPoint?
+    private var postedCursor = PostedCursorHistory()
     /// The device id our pen events carry (an app accepts pen points only from a device that announced itself).
     static let penDevice: Int64 = 0x5243
     /// Random per-process nonce written to `eventSourceUserData` so a passive `.listenOnly` `CGEventTap` can tell
@@ -42,12 +43,18 @@ final class EventPoster: @unchecked Sendable {
         return bytes == 0 ? 0x5243_5501 : bytes
     }()
 
+    private static func privateSource() -> CGEventSource? {
+        guard let src = CGEventSource(stateID: .privateState) else { return nil }
+        src.localEventsSuppressionInterval = 0
+        return src
+    }
+
     init(sink: Sink? = nil, label: String = "rcu.input") {
-        source = CGEventSource(stateID: .privateState)!
-        source.localEventsSuppressionInterval = 0
+        source = sink == nil ? Self.privateSource() : nil
         queue = DispatchQueue(label: label, qos: .userInteractive)
         self.usesLiveSink = sink == nil
         self.sink = sink ?? Self.post
+        if sink != nil { modifierHeldByPerson = { false } }
         let env = ProcessInfo.processInfo.environment
         self.humanGlideEnabled = (sink == nil) && env["RCU_BENCH"] != "1" && env["CI"] == nil && env["RCU_HUMAN_GLIDE"] != "0"
     }
@@ -87,7 +94,7 @@ final class EventPoster: @unchecked Sendable {
     func postGuardedHIDEscape(pid: pid_t,
                               signal: OperationSignal? = OperationContext.current?.signal,
                               attention: AttentionGate? = AttentionGate.active) -> Bool {
-        guard signal?.isRevoked != true,
+        guard let source, signal?.isRevoked != true,
               attention?.policy != .strictBackground,
               Apps.isFrontmost(pid),
               let code = KeyMap.named["escape"] else { return false }
@@ -114,6 +121,7 @@ final class EventPoster: @unchecked Sendable {
                           attention: AttentionGate? = AttentionGate.active,
                           validate: (@Sendable () throws -> Void)? = nil,
                           _ work: @escaping @Sendable (EventPoster) throws -> T) async throws -> T {
+        if usesLiveSink, source == nil { throw DesktopError.failed("private input source unavailable") }
         try signal?.begin()
         return try await withCheckedThrowingContinuation { c in
             queue.async {
@@ -129,6 +137,7 @@ final class EventPoster: @unchecked Sendable {
                 // A batch that stops early releases all currently held buttons and keys so nothing sticks down.
                 if case .failure = r { self.releaseHeld() }
                 self.lastMousePoint = nil
+                self.postedCursor = PostedCursorHistory()
                 self.signal = nil
                 signal?.end()
                 c.resume(with: r)
@@ -139,6 +148,7 @@ final class EventPoster: @unchecked Sendable {
     /// Releases a held key where it was pressed (`fallback` when it is not held). Always allowed, even after the
     /// operation that pressed it lost its permission.
     func releaseKey(_ combo: KeyCombo, fallback: Target) async throws {
+        if usesLiveSink, source == nil { throw DesktopError.failed("private input source unavailable") }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             queue.async {
                 let code = KeyMap.modifier(named: combo.key).flatMap { KeyMap.modifierKeys[$0] } ?? KeyMap.shared.stroke(for: combo)?.keyCode
@@ -259,6 +269,7 @@ final class EventPoster: @unchecked Sendable {
         default: break
         }
         sink(e, target)
+        if case .hid = target, usesLiveSink { postedCursor.record(p, at: UserPresence.now()) }
     }
 
     private func keyEvent(_ code: CGKeyCode, down: Bool, flags: CGEventFlags, target: Target) throws {
@@ -317,6 +328,7 @@ final class EventPoster: @unchecked Sendable {
     }
 
     func move(_ p: ScreenPoint, target: Target = .hid, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
+        postedCursor = PostedCursorHistory()
         if shouldGlide(target), let cur = currentCursor() {
             let stepUs = UInt64(max(1, strokeFloorMicros))
             let began = UserPresence.now()
@@ -333,6 +345,7 @@ final class EventPoster: @unchecked Sendable {
     func click(_ p: ScreenPoint, button: MouseButton, count: Int, modifiers: Set<Modifier>, target: Target,
                windowId: CGWindowID? = nil, targetSize: Double? = nil,
                onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
+        postedCursor = PostedCursorHistory()
         let t = Self.types(button)
         awaitFreeModifiers(target, upToMicros: 600_000)
         let natural = shouldGlide(target)
@@ -426,16 +439,17 @@ final class EventPoster: @unchecked Sendable {
               windowId: CGWindowID? = nil, feedback: DragFeedback? = nil,
               onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
               onTipPoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
+        postedCursor = PostedCursorHistory()
         guard let first = points.first else { return }
         let pacing = UInt64(pacingMicros ?? Self.refreshPacingMicros)
         let t = Self.types(button)
         awaitFreeModifiers(target, upToMicros: 1_500_000)
+        let dragStart = UserPresence.now()
         var glided = false
         if shouldGlide(target), let cur = currentCursor() {
             let stepUs = UInt64(max(1, strokeFloorMicros))
-            let began = UserPresence.now()
             var glideDeadline = DispatchTime.now().uptimeNanoseconds
-            glided = try glide(from: cur, to: first, flags: [], target: target, seed: 47, began: began,
+            glided = try glide(from: cur, to: first, flags: [], target: target, seed: 47, began: dragStart,
                                allowOvershoot: false, onGlidePoint: onGlidePoint,
                                pace: { Self.advanceDeadline(&glideDeadline, byMicros: stepUs) })
         }
@@ -444,32 +458,21 @@ final class EventPoster: @unchecked Sendable {
             try arrive(at: first, from: points.last ?? first, flags: flags, target: target, windowId: windowId) { if pacing > 0 { usleep(UInt32(pacing)) } }
             try mouse(.mouseMoved, first, t.cg, clicks: 0, flags: flags, target: target, windowId: windowId)
         }
+        let watch: Bool = { if case .hid = target { return usesLiveSink }; return false }()
+        if watch { try checkBeforePress(since: dragStart) }
         try mouse(t.down, first, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
         var deadline = DispatchTime.now().uptimeNanoseconds
-        let watch: Bool = { if case .hid = target { return usesLiveSink && UserPresence.enabled }; return false }()
-        let dragStart = UserPresence.now()
-        var last = first, previous = first
+        var last = first
 
         func paceTick() {
             Self.advanceDeadline(&deadline, byMicros: pacing)
         }
 
         func checkUser() throws {
-            guard watch else { return }
-            if UserPresence.tapHardwarePointer(since: dragStart) {
-                try mouse(t.up, last, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
-                _ = try? modifierEvents(modifiers, down: false, target: target)
-                throw DesktopError.userBusy("the mouse was used during a drag (hardware input detected); it stopped after releasing the button")
-            }
-            guard let c = UserPresence.cursor() else { return }
-            let off = Self.distance(ScreenPoint(x: c.x, y: c.y), previous, last)
-            let typed = UserPresence.foreignKeyPress(since: dragStart)
-            if off > 3 || typed {
-                try mouse(t.up, last, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
-                _ = try? modifierEvents(modifiers, down: false, target: target)
-                throw DesktopError.userBusy(String(format: "the %@ was used during a drag (cursor %.1f pt off the path); it stopped after releasing the button",
-                                                   typed ? "keyboard" : "mouse", off))
-            }
+            guard watch, let reason = interruption(since: dragStart, lateralLimit: 3.0) else { return }
+            try mouse(t.up, last, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
+            _ = try? modifierEvents(modifiers, down: false, target: target)
+            throw DesktopError.userBusy("drag interrupted (\(reason)) after releasing the button")
         }
 
         guard let fb = feedback, pacing > 0, points.count >= 16 else {
@@ -478,10 +481,10 @@ final class EventPoster: @unchecked Sendable {
                 try checkUser()
                 try mouse(t.drag, p, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
                 if let onTipPoint, (idx & 1) == 1 || idx == points.count - 2 { onTipPoint(p) }
-                previous = last
                 last = p
             }
             if pacing > 0 { usleep(UInt32(pacing)) }
+            try checkUser()
             try mouse(t.up, points.last!, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
             _ = try modifierEvents(modifiers, down: false, target: target)
             return
@@ -528,7 +531,6 @@ final class EventPoster: @unchecked Sendable {
                 paceTick()
                 try checkUser()
                 try mouse(t.drag, nudgePt, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
-                previous = last
                 last = nudgePt
                 if !coreDragStarted && dragSessionActive() { coreDragStarted = true }
                 if fb.isBackground && coreDragStarted {
@@ -550,7 +552,6 @@ final class EventPoster: @unchecked Sendable {
             try checkUser()
             try mouse(t.drag, p, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
             if let onTipPoint, (idx & 1) == 1 || idx == hoverStart - 1 { onTipPoint(p) }
-            previous = last
             last = p
         }
 
@@ -592,7 +593,6 @@ final class EventPoster: @unchecked Sendable {
                 paceTick()
                 try checkUser()
                 try mouse(t.drag, approachPt, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
-                previous = last
                 last = approachPt
                 minHoverTicks = min(hoverTicks, max(2, Int((35.0 / tickMs).rounded(.up))))
                 maxHoverTicks = max(minHoverTicks, Int((0.16 / Double(tickUs) * 1_000_000).rounded()))
@@ -601,7 +601,6 @@ final class EventPoster: @unchecked Sendable {
                 paceTick()
                 try checkUser()
                 try mouse(t.drag, endPt, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
-                previous = last
                 last = endPt
                 if reactedAtTick == nil && (fb.uiEventCount() > arriveEvents || fb.frameSequence() > arriveFrames) {
                     reactedAtTick = step
@@ -611,6 +610,7 @@ final class EventPoster: @unchecked Sendable {
         }
 
         if pacing > 0 { usleep(UInt32(pacing)) }
+        try checkUser()
         try mouse(t.up, endPt, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
         _ = try modifierEvents(modifiers, down: false, target: target)
     }
@@ -682,35 +682,16 @@ final class EventPoster: @unchecked Sendable {
         try checkpoint()
         let pts = Self.glidePoints(from: origin, to: dest, seed: seed, targetSize: targetSize, allowOvershoot: allowOvershoot)
         guard !pts.isEmpty else { return false }
-        let watch = usesLiveSink && UserPresence.enabled
-        var beforePrev = origin, previous = origin, last = origin
+        if usesLiveSink, postedCursor.isEmpty { postedCursor.record(origin, at: began) }
         for (i, p) in pts.enumerated() {
-            try checkpoint()
-            if watch {
-                if UserPresence.tapHardwarePointer(since: began) {
-                    releaseHeld()
-                    throw DesktopError.userBusy("the mouse was used while moving the pointer (hardware input detected)")
-                }
-                if let c = UserPresence.cursor() {
-                    let cp = ScreenPoint(x: c.x, y: c.y)
-                    let off = min(Self.distance(cp, previous, last), Self.distance(cp, beforePrev, previous))
-                    let typed = UserPresence.foreignKeyPress(since: began)
-                    if off > 16.0 || typed {
-                        releaseHeld()
-                        throw DesktopError.userBusy(String(format: "the %@ was used while moving the pointer (cursor %.1f pt off the path)",
-                                                           typed ? "keyboard" : "mouse", off))
-                    }
-                }
-            }
+            try checkGlide(since: began)
             try mouse(.mouseMoved, p, .left, clicks: 0, flags: flags, target: target)
             if let onGlidePoint, i % 2 == 1 || i == pts.count - 1 {
                 onGlidePoint(p)
             }
-            beforePrev = previous
-            previous = last
-            last = p
             pace()
         }
+        try checkGlide(since: began)
         return true
     }
 
@@ -739,7 +720,7 @@ final class EventPoster: @unchecked Sendable {
     /// ProMotion, ~17.6 ms on 60 Hz) so macOS never coalesces drag events into coarse polygons or drops corners.
     static var strokePacingMicros: Int { max(8_500, Int(Double(refreshPacingMicros) * 1.05)) }
     /// The shortest time between two points of a stroke; replaced in tests.
-    var strokeFloorMicros: Int = EventPoster.strokePacingMicros
+    lazy var strokeFloorMicros: Int = EventPoster.strokePacingMicros
 
     /// Announces (or withdraws) a pen at the point. Apps accept pen points only from a device that announced itself.
     private func proximity(entering: Bool, at p: ScreenPoint, target: Target, windowId: CGWindowID?, hasRotation: Bool = false) {
@@ -790,6 +771,7 @@ final class EventPoster: @unchecked Sendable {
               feedback: DrawFeedback? = nil, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
               onTipPoint: (@Sendable (ScreenPoint) -> Void)? = nil,
               onStrokeStart: (@Sendable (Stroke) -> Void)? = nil) throws {
+        postedCursor = PostedCursorHistory()
         let strokes = strokes.filter { !$0.points.isEmpty }
         guard let origin = strokes.first?.points.first else { return }
         // A caller's pace is a wish: no faster than the app still receives every point on this display (a 60 Hz display
@@ -797,7 +779,7 @@ final class EventPoster: @unchecked Sendable {
         let floorUs = usesLiveSink ? Self.strokePacingMicros(at: origin) : strokeFloorMicros
         let pacing = UInt64(max(floorUs, pacingMicros ?? 0))
         awaitFreeModifiers(target, upToMicros: 1_500_000)
-        let watch: Bool = { if case .hid = target { return usesLiveSink && UserPresence.enabled }; return false }()
+        let watch: Bool = { if case .hid = target { return usesLiveSink }; return false }()
         let began = UserPresence.now()
         var deadline = DispatchTime.now().uptimeNanoseconds
         func pace() {
@@ -902,6 +884,7 @@ final class EventPoster: @unchecked Sendable {
                 // The pointer arrives and presses in the same breath; only points that could merge with one another are paced.
                 try mouse(.mouseMoved, first, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
             }
+            if watch { try checkBeforePress(since: began) }
             onStrokeStart?(stroke)
             try mouse(.leftMouseDown, first, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                       pressure: pressure(0), tiltX: tiltX(0), tiltY: tiltY(0), rotation: rotation(0))
@@ -913,46 +896,33 @@ final class EventPoster: @unchecked Sendable {
                 deadline = DispatchTime.now().uptimeNanoseconds
             }
             let stroke1StartNs = DispatchTime.now().uptimeNanoseconds
-            var last = first, previous = first, beforePrev = first
+            var last = first, previous = first
             var lastIdx = 0
+            func checkStroke() throws {
+                try checkpoint()
+                guard watch, let reason = interruption(since: began, lateralLimit: 6.0) else { return }
+                try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                          pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
+                releaseHeld()
+                throw DesktopError.userBusy("stroke interrupted (\(reason)) after releasing the button")
+            }
             for (i, p) in stroke.points.enumerated().dropFirst() where p != last {
                 pace()
-                try checkpoint()
-                if watch {
-                    if UserPresence.tapHardwarePointer(since: began) {
-                        try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
-                                  pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
-                        releaseHeld()
-                        throw DesktopError.userBusy("the mouse was used during a stroke (hardware input detected); it stopped after releasing the button")
-                    }
-                    if let c = UserPresence.cursor() {
-                        let cp = ScreenPoint(x: c.x, y: c.y)
-                        let off = min(Self.distance(cp, previous, last), Self.distance(cp, beforePrev, previous))
-                        let typed = UserPresence.foreignKeyPress(since: began)
-                        if off > 6.0 || typed {
-                            try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
-                                      pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
-                            releaseHeld()
-                            throw DesktopError.userBusy(String(format: "the %@ was used during a stroke (cursor %.1f pt off the path); it stopped after releasing the button",
-                                                               typed ? "keyboard" : "mouse", off))
-                        }
-                    }
-                }
+                try checkStroke()
                 try mouse(.leftMouseDragged, p, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                           pressure: pressure(i), tiltX: tiltX(i), tiltY: tiltY(i), rotation: rotation(i))
                 if let onTipPoint, (i & 1) == 1 || i == stroke.points.count - 1 { onTipPoint(p) }
                 // A pen rests at a sharp turn. An app that falls behind merges neighbouring samples; the repeated sample
                 // keeps the corner, where a merged one would cut it off.
-                if Self.turnsSharply(last, p, stroke.points[(i + 1)...].first { $0 != p }) {
-                    pace()
-                    try checkpoint()
-                    try mouse(.leftMouseDragged, p, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
-                              pressure: pressure(i), tiltX: tiltX(i), tiltY: tiltY(i), rotation: rotation(i))
-                }
-                beforePrev = previous
                 previous = last
                 last = p
                 lastIdx = i
+                if Self.turnsSharply(previous, p, stroke.points[(i + 1)...].first { $0 != p }) {
+                    pace()
+                    try checkStroke()
+                    try mouse(.leftMouseDragged, p, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
+                              pressure: pressure(i), tiltX: tiltX(i), tiltY: tiltY(i), rotation: rotation(i))
+                }
                 // Mid-stroke canary for a long Stroke 1 (~250 ms into active dragging): abort before streaming
                 // hundreds of remaining dropped points.
                 if strokeIdx == 0, !canaryVerified, let fb = feedback, fb.midStrokeCheckMs > 0, i + 1 < stroke.points.count {
@@ -973,31 +943,12 @@ final class EventPoster: @unchecked Sendable {
             if stroke.dwellEndTicks > 0 {
                 for _ in 0..<stroke.dwellEndTicks {
                     pace()
-                    try checkpoint()
-                    if watch {
-                        if UserPresence.tapHardwarePointer(since: began) {
-                            try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
-                                      pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
-                            releaseHeld()
-                            throw DesktopError.userBusy("the mouse was used during a stroke (hardware input detected); it stopped after releasing the button")
-                        }
-                        if let c = UserPresence.cursor() {
-                            let cp = ScreenPoint(x: c.x, y: c.y)
-                            let off = min(Self.distance(cp, previous, last), Self.distance(cp, beforePrev, previous))
-                            let typed = UserPresence.foreignKeyPress(since: began)
-                            if off > 6.0 || typed {
-                                try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
-                                          pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
-                                releaseHeld()
-                                throw DesktopError.userBusy(String(format: "the %@ was used during a stroke (cursor %.1f pt off the path); it stopped after releasing the button",
-                                                                   typed ? "keyboard" : "mouse", off))
-                            }
-                        }
-                    }
+                    try checkStroke()
                     try mouse(.leftMouseDragged, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                               pressure: pressure(lastIdx), tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
                 }
             }
+            try checkStroke()
             try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                       pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
             if let onTipPoint { onTipPoint(last) }
@@ -1011,6 +962,7 @@ final class EventPoster: @unchecked Sendable {
                     let ux = tx / tLen, uy = ty / tLen
                     for stepDist in [2.5, 5.0] {
                         pace()
+                        try checkGlide(since: began)
                         let fp = ScreenPoint(x: last.x + ux * stepDist, y: last.y + uy * stepDist)
                         try mouse(.mouseMoved, fp, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
                         liftedAt = fp
@@ -1060,11 +1012,35 @@ final class EventPoster: @unchecked Sendable {
         return (ux * vx + uy * vy) / (lu * lv) < 0.5
     }
 
-    static func distance(_ p: ScreenPoint, _ a: ScreenPoint, _ b: ScreenPoint) -> Double {
-        let dx = b.x - a.x, dy = b.y - a.y
-        let len2 = dx * dx + dy * dy
-        let t = len2 > 0 ? max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0
-        return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+    private func checkGlide(since began: Double) throws {
+        try checkpoint()
+        if usesLiveSink, let reason = interruption(since: began, lateralLimit: 16.0) {
+            releaseHeld()
+            throw DesktopError.userBusy("pointer glide interrupted (\(reason))")
+        }
+    }
+
+    private func checkBeforePress(since began: Double) throws {
+        if let reason = interruption(since: began, lateralLimit: nil) {
+            releaseHeld()
+            throw DesktopError.userBusy("pointer press interrupted (\(reason))")
+        }
+    }
+
+    private func interruption(since began: Double, lateralLimit: Double?) -> String? {
+        let hardware = UserPresence.tapHardwarePointer(since: began)
+        let key = !hardware && UserPresence.foreignKeyPress(since: began)
+        guard hardware || key || (UserPresence.enabled && lateralLimit != nil) else { return nil }
+        let cursor = hardware || key ? nil : currentCursor()
+        switch postedCursor.classify(cursor: cursor, at: UserPresence.now(), lateralLimit: lateralLimit ?? 0,
+                                     tapHardwareDetected: hardware, foreignKeyDetected: key) {
+        case .foreignHardware: return "hardware pointer detected by tap"
+        case .foreignKey: return "foreign key press"
+        case .onPath: return nil
+        case let .diverged(lateral, lag, age):
+            guard lateral.isFinite else { return "cursor position or recent path unavailable" }
+            return String(format: "cursor divergence, lateral %.1f pt, lag %.1f pt, nearest %.1f ms ago", lateral, lag, age)
+        }
     }
 
     /// The largest distance, in pixels, one wheel event carries.
@@ -1115,6 +1091,7 @@ final class EventPoster: @unchecked Sendable {
     /// Addressed to `windowId` when targeting a background process so scroll events reach covered/multi-window apps.
     func scroll(_ p: ScreenPoint, dx: Double, dy: Double, modifiers: Set<Modifier> = [], target: Target,
                 windowId: CGWindowID? = nil, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
+        postedCursor = PostedCursorHistory()
         guard dx.isFinite, dy.isFinite else { throw DesktopError.failed("the scroll distance is not a finite number") }
         let totalY = Self.wheelDelta(-dy)
         let totalX = Self.wheelDelta(-dx)

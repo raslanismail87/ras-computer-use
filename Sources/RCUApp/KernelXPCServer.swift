@@ -443,13 +443,11 @@ final class KernelToolExecutor: @unchecked Sendable {
         return try await lease.run(op) {
             onLeaseAcquired()
             return try await AttentionGate.$current.withValue(scopedGate) {
-                interruptMonitor.setState(foreground ? .foregroundHID : .background)
                 onActivityChanged(appLabel)
-                defer {
-                    interruptMonitor.setState(.idle)
-                    onActivityChanged(nil)
-                }
-                return try await work()
+                defer { onActivityChanged(nil) }
+                return try await interruptMonitor.withOperation(
+                    op, state: foreground ? .foregroundHID : .background, work: work
+                )
             }
         }
     }

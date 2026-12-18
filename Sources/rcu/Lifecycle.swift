@@ -1,6 +1,7 @@
 import Dispatch
 import Foundation
 import RCUCore
+import RCUMac
 import RCUServer
 
 /// What the process does when it is asked to stop. SIGINT and SIGTERM revoke every running operation: nothing of it may
@@ -12,6 +13,8 @@ enum Lifecycle {
 
     /// Shared cross-process desktop lease serializing CLI commands and MCP UI-driving tools.
     static let desktopLease = DesktopLease(systemLock: CrossProcessDesktopLock.shared)
+
+    static let interrupts = InterruptMonitor(enableGlobalHotkey: false)
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var sources: [DispatchSourceSignal] = []
@@ -69,7 +72,9 @@ enum Lifecycle {
         defer { context.signal.revoke("finished") }
         do {
             let result = try await OperationRegistry.shared.track(context) {
-                try await desktopLease.run(context) { try await work() }
+                try await desktopLease.run(context) {
+                    try await interrupts.withOperation(context, state: .background, work: work)
+                }
             }
             await desktop.cleanupAssistiveClients()
             return result

@@ -15,13 +15,15 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
     /// Runs UI-driving work as the one operation that holds the desktop. The operation is registered, so a shutdown
     /// revokes it; the call's time budget counts from the moment it has the desktop.
     private func exclusive<T: Sendable>(_ context: ToolCallContext, attentionGate: AttentionGate? = nil,
-                                        _ work: @Sendable () async throws -> T) async throws -> T {
+                                        foreground: Bool = false, _ work: @Sendable () async throws -> T) async throws -> T {
         if await ui.currentHolder != nil { context.progress("waiting for another call to finish with the desktop") }
         let operation = OperationContext(attention: attentionGate ?? AttentionGate(policy: Models.currentAttentionCeiling))
         return try await OperationRegistry.shared.track(operation) {
             try await ui.run(operation) {
                 context.markStarted()
-                return try await work()
+                return try await Lifecycle.interrupts.withOperation(
+                    operation, state: foreground ? .foregroundHID : .background, work: work
+                )
             }
         }
     }
@@ -165,7 +167,9 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
         Models.keepWarm()
         let result: GoalResult
         do {
-            result = try await exclusive(context, attentionGate: gate) { await engine.run(request) { context.progress($0) } }
+            result = try await exclusive(context, attentionGate: gate, foreground: request.delivery == .foreground) {
+                await engine.run(request) { context.progress($0) }
+            }
         } catch let DesktopError.permissionMissing(detail) {
             return await permissionMissingResult(detail: detail, appQuery: request.app, context: context,
                                                  attention: request.attention, attentionBudget: request.attentionBudget,
@@ -205,7 +209,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
         )
         let outcome: ActOutcome
         do {
-            outcome = try await exclusive(context, attentionGate: gate) {
+            outcome = try await exclusive(context, attentionGate: gate, foreground: call.request.delivery == .foreground) {
                 let leaseStartNs = DispatchTime.now().uptimeNanoseconds
                 let remainingMs: @Sendable () -> Int = {
                     let elapsed = Int((DispatchTime.now().uptimeNanoseconds - leaseStartNs) / 1_000_000)
