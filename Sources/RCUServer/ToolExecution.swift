@@ -89,12 +89,6 @@ public enum SharedPictureCapture {
                 return Outcome()
             }
             let activeCanvas = engine.lastCanvas(target)
-            let windowROI: ScreenRect? = roi.map { spec in
-                if spec.inCanvas, let canvas = activeCanvas {
-                    return clampNormalizedRect(canvas.windowNormalized(fromCanvasRect: spec.rect))
-                }
-                return spec.rect
-            }
             switch mode {
             case .none:
                 return Outcome()
@@ -103,7 +97,19 @@ public enum SharedPictureCapture {
                 return Outcome(image: jpeg, visualDiff: nil)
             case .diff, .canvas, .roi:
                 let afterWindowId = await focusedWindowId(desktop: desktop, app: target) ?? baselineWindowId
-                if let diffOut = try? await captureVisualDiff(target, afterWindowId, activeCanvas, mode, windowROI, 0.8) {
+                // Never crop a newly focused dialog/popup window using the parent window's cached canvas rectangle.
+                let matchingCanvas: CanvasFrame? = activeCanvas.flatMap { cf in
+                    guard let afterWindowId else { return cf }
+                    return cf.windowId == afterWindowId ? cf : nil
+                }
+                let windowROI: ScreenRect? = roi.flatMap { spec in
+                    if spec.inCanvas {
+                        guard let canvas = matchingCanvas else { return nil }
+                        return clampNormalizedRect(canvas.windowNormalized(fromCanvasRect: spec.rect))
+                    }
+                    return spec.rect
+                }
+                if let diffOut = try? await captureVisualDiff(target, afterWindowId, matchingCanvas, mode, windowROI, 0.8) {
                     let summary: VisualDiffSummary? = (mode == .diff) ? diffOut.summary : nil
                     let jpeg: Data? = (summary?.omittedImage == true) ? nil : diffOut.jpeg
                     return Outcome(image: jpeg, visualDiff: summary)

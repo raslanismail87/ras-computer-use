@@ -921,13 +921,28 @@ public enum StrokeGeometry {
                 let vCurv = options.maxSpeed / (1.0 + curvatureDrag * abs(kappa))
                 let clampedV = max(options.maxSpeed * 0.15, vCurv)
                 segMaxStep = min(segMaxStep, max(options.minSpacing, clampedV * options.eventInterval))
-            } else if hasDynamicEnvelope && !isTaper {
-                // Ensure non-taper pressure envelopes (`fade_in`, `fade_out`, `swell`, `curve`) have enough samples to render smoothly.
+            }
+            if hasDynamicEnvelope && !isTaper {
+                // Ensure non-taper pressure envelopes (`fade_in`, `fade_out`, `swell`, `curve`) have enough samples
+                // to render smoothly even under `quality=smooth` on low-curvature or short segments.
                 segMaxStep = min(segMaxStep, max(options.minSpacing, length / 12.0))
             }
             var cuts = [0.0]
             if isTaper {
                 for edge in [ramp, length - ramp] where edge > along[i] + 1e-9 && edge < along[i + 1] - 1e-9 { cuts.append(edge - along[i]) }
+            } else if explicit == nil, length > 0 {
+                switch options.pressure {
+                case .swell:
+                    let mid = 0.5 * length
+                    if mid > along[i] + 1e-9 && mid < along[i + 1] - 1e-9 { cuts.append(mid - along[i]) }
+                case .curve(let pts) where pts.count >= 3:
+                    for k in 1..<(pts.count - 1) {
+                        let knot = length * Double(k) / Double(pts.count - 1)
+                        if knot > along[i] + 1e-9 && knot < along[i + 1] - 1e-9 { cuts.append(knot - along[i]) }
+                    }
+                default:
+                    break
+                }
             }
             if options.quality == .smooth, length > smoothStartAccelLength,
                smoothStartAccelLength > along[i] + 1e-9, smoothStartAccelLength < along[i + 1] - 1e-9 {

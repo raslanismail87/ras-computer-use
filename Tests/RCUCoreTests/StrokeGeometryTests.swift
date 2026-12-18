@@ -380,5 +380,21 @@ extension PlanLanguageSuite {
             let unpaced = try TaskEngine.drawing(defaultStep, resolved: resolved, in: nil, eventInterval: 0.0085)
             #expect(unpaced.options.eventInterval == StrokeGeometry.Options().eventInterval)
         }
+
+        @Test func smoothDynamicPressureEnvelopesHitPeakKnots() throws {
+            let curveOpts = StrokeGeometry.Options(pressure: .curve([0.05, 1.0, 0.05]), maxSpeed: 2400, quality: .smooth)
+            let curveStroke = try #require(StrokeGeometry.strokes("M 0 50 L 100 50", in: Self.unit, options: curveOpts).first)
+            let curvePressures = try #require(curveStroke.pressures)
+            #expect(curvePressures.count >= 13)
+            #expect(curvePressures.contains(where: { abs($0 - 1.0) < 1e-6 }), "curve peak must be sampled directly")
+            #expect(abs((curvePressures.first ?? 0) - 0.05) < 1e-6)
+            #expect(abs((curvePressures.last ?? 0) - 0.05) < 1e-6)
+
+            let swellOpts = StrokeGeometry.Options(pressure: .swell, maxSpeed: 2400, quality: .smooth)
+            let swellStroke = try #require(StrokeGeometry.strokes("M 0 50 L 100 50", in: Self.unit, options: swellOpts).first)
+            let swellPressures = try #require(swellStroke.pressures)
+            #expect(swellPressures.count >= 13)
+            #expect(swellPressures.contains(where: { abs($0 - 1.0) < 1e-6 }), "swell peak must be sampled directly")
+        }
     }
 }

@@ -315,7 +315,7 @@ public enum ToolCatalog {
     type|paste|set|select [T] "text" (\\t=Tab, \\n=Return; paste restores pasteboard; set=popups/sliders)
     key|keydown|keyup <combo> · menu "A › B" [| "C › D"] · drag T T · scroll [T] dy [dx] (dy<0 down, dy>0 up) · scroll_to T [in C] [within DUR]
     wait <ms> · launch "App" · app "App" · activate · read T -> {var} · read color T -> {v} · ensure C : S · fill T="v",.. · scan T -> {v} · adjust T to N · call "skill" · escalate "reason"
-    draw T "<svg|pts|shapes>"|$refN:ink|$refN:layer_k:fill [box=x,y,w,h] [fit=stretch] [fill=w] [pressure=taper|0..1] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
+    draw T "<svg|pts|shapes>"|$refN:ink|$refN:layer_k:fill [box=x,y,w,h] [fit=stretch] [fill=w] [pressure=taper|curve(...)|0..1] [quality=smooth] [speed=pps] (rect|circle|ellipse|line|arrow|poly|star|grid|hatch|spline)
     Targets: e12 · w1 · m1 · canvas · r1@seed · @btn|@field|@chk|@sheet|@Role"label"#id · @"label" · text"OCR" · mark"desc" · T@(0.5,0.5) · (x,y); scopes: `inside`, near|right_of|left_of|below|above, `#1`/`#-1`, `[B2]`, `in "Win"`.
     Conds (`and`/`or`/`!`): exists|gone|focused T · window|gone window "re" · value|contains T "s" · ocr_contains [T] "s" · style [T] "s" bold,!italic,24pt · color|region_color T "#RRGGBB" [tol=dE] · visual_match [T] "p" [min=s] · file "p" [contains "s"] · front "App" · changed [T] · check "q?" · `{=expr}`.
     Save: `key cmd+s -> exists @sheet`, `type "/abs/path.ext"`, `press @btn"Save" -> gone @sheet within 10s`, `done: file "/abs/path.ext"`.

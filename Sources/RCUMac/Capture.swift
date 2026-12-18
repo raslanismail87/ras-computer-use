@@ -313,6 +313,9 @@ enum Capture {
         }
         config.width = max(1, Int((captureWidth * scale).rounded()))
         config.height = max(1, Int((captureHeight * scale).rounded()))
+        // Scale `sourceRect` to fill `width × height` (without this, ScreenCaptureKit pins a `minScale > backingScale`
+        // crop such as `look(zoom: 4)` unscaled in the top-left corner and pads the remaining area with black).
+        config.scalesToFit = true
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
         let baseCG = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: win), configuration: config)

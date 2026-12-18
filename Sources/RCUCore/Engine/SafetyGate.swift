@@ -62,7 +62,7 @@ public struct SafetyGate: Sendable {
     /// "sendToBackButton", "the Send to Back button"), not one that goes on to say where something is sent ("Send to
     /// Back Office", "Send to Front Desk").
     static let harmless = try! NSRegularExpression(
-        pattern: "(?<![\\p{L}\\p{N}])(?:send to back|send to front|send backwards?|إرسال إلى الخلف|إرسال للخلف)"
+        pattern: "(?<![\\p{L}\\p{N}])(?:send to back|send to front|send backwards?|ansicht(?:\\s+nicht)?\\s+teilen|إرسال إلى الخلف|إرسال للخلف)"
             + "(?=\\s*(?:$|[^\\p{L}\\p{N}\\s]|(?:button|btn|item|action|command|control|icon|menu|tool)(?![\\p{L}\\p{N}])))")
 
     /// Commands that open an app's own preferences (changes there persist beyond the task).

@@ -228,5 +228,29 @@ import Testing
             options: makeOpts()
         )
         #expect(!qRes.isError && qRes.text.contains("no model key configured"))
+
+        // Cross-window canvas guard: when a dialog window (id != cached canvas.windowId) is focused,
+        // `captureAfterPicture` must pass `canvasFrame == nil` and not crop the dialog with the parent canvas rect.
+        let parentCanvas = CanvasFrame(kind: .explicit, windowId: 999,
+                                       windowFrame: ScreenRect(x: 0, y: 0, width: 1000, height: 800),
+                                       normalizedRect: ScreenRect(x: 0.25, y: 0.1, width: 0.4, height: 0.8))
+        engine.setCanvas(parentCanvas, for: fake.app)
+        final class CaptureBox: @unchecked Sendable {
+            let lock = NSLock()
+            var receivedCanvas: CanvasFrame?
+            var receivedROI: ScreenRect?
+        }
+        let box = CaptureBox()
+        _ = await SharedPictureCapture.captureAfterPicture(
+            desktop: fake, appName: nil, mode: .roi,
+            roi: ToolCatalog.RegionSpec(rect: ScreenRect(x: 0, y: 0, width: 0.5, height: 0.5), inCanvas: true),
+            baselineWindowId: nil, allowanceMs: 1000, engine: engine,
+            captureVisualDiff: { _, _, cf, _, roi, _ in
+                box.lock.withLock { box.receivedCanvas = cf; box.receivedROI = roi }
+                return (VisualDiffSummary(changedFraction: 1, changedPixels: 100, meanDeltaE: 0), Data([0xFF, 0xD8]))
+            }
+        )
+        #expect(box.lock.withLock { box.receivedCanvas } == nil)
+        #expect(box.lock.withLock { box.receivedROI } == nil)
     }
 }

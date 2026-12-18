@@ -52,9 +52,11 @@ import Testing
                      "Horizontal verteilen", "Verteilen", "Gesendet", "Poster", "Save as PostScript…", "PostScript", "SharePoint", "Payload",
                      "Repayment schedule", "Removable Media", "Trashcan Studio", "Publisher", "Quite Imposing", "Buyer",
                      "Compost", "Outpost", "Undelete", "Einteilen", "Zuteilen", "Vorteilen", "Mitteilungen", "Payment", "Payments", "Postal Code", "PayPal",
-                     "Open in SharePoint", "Sent", "Deleted Items", "postScriptName", "Erases", "Sharing…"] {
+                     "Open in SharePoint", "Sent", "Deleted Items", "postScriptName", "Erases", "Sharing…",
+                     "Ansicht teilen", "Ansicht nicht teilen"] {
             #expect(press(name) == nil, "\(name)")
         }
+        #expect(press("Dokument teilen") == .send)
         #expect(menu("Arrange", "Send to Back") == nil)
         #expect(menu("Arrange", "Send to Back…") == nil)
         #expect(menu("Arrange", "Send Backward") == nil)
