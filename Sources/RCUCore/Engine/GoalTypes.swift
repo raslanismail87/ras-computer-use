@@ -133,9 +133,11 @@ public struct StepRecord: Codable, Sendable {
     public var resolvedVia: String?
     public var ms: Double
     public var effectState: EffectState?
+    /// Exact stroke count recorded for executed `draw` steps so narratives do not count truncated DSL descriptions.
+    public var strokeCount: Int?
 
     public init(id: Int, description: String, outcome: String, mode: DeliveryMode? = nil, resolvedVia: String? = nil,
-                ms: Double, effectState: EffectState? = nil) {
+                ms: Double, effectState: EffectState? = nil, strokeCount: Int? = nil) {
         self.id = id
         self.description = description
         self.outcome = outcome
@@ -143,6 +145,7 @@ public struct StepRecord: Codable, Sendable {
         self.resolvedVia = resolvedVia
         self.ms = ms
         self.effectState = effectState ?? EffectState.infer(fromOutcome: outcome)
+        self.strokeCount = strokeCount
     }
 
     public var resolvedEffectState: EffectState {

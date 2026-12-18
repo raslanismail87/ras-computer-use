@@ -5,7 +5,8 @@ extension TaskEngine {
     /// point inside a container, that container), and every point stays inside it: a stroke never reaches a
     /// neighbouring control.
     static func drawing(_ step: Step, resolved: ResolvedTarget?, in snap: Snapshot?, planning: Snapshot? = nil,
-                        strokes bank: StrokeBank = .shared) throws -> (strokes: [Stroke], options: StrokeGeometry.Options) {
+                        strokes bank: StrokeBank = .shared,
+                        eventInterval: Double? = nil) throws -> (strokes: [Stroke], options: StrokeGeometry.Options) {
         var area = resolved?.frame ?? resolved?.element?.frame
         if let t = step.target, t.relative != nil {
             // The resolver's frame for a point is the small area sampled around it, not the container.
@@ -24,6 +25,8 @@ extension TaskEngine {
             }
             if step.options?["speed"] == nil {
                 options.straightStrideMultiplier = StrokeGeometry.fastStraightStrideMultiplier
+            } else if let eventInterval, eventInterval.isFinite, eventInterval > 0 {
+                options.eventInterval = eventInterval
             }
             let rawData = (step.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if StrokeBank.isStrokeToken(rawData) {

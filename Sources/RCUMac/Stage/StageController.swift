@@ -305,6 +305,9 @@ public final class StageController: NSObject, StageSink {
                 if !hasGhost { spring.snap(to: end); hasGhost = true } else { spring.setTarget(end) }
                 ghostTargetAlpha = 1.0
                 ghostLastActiveAt = now
+            } else {
+                haloPos = end
+                haloExpiresAt = now + 0.65
             }
             ensureDisplayLinkRunning()
 

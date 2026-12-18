@@ -107,6 +107,15 @@ public struct UIElement: Codable, Hashable, Sendable {
         actions.contains { !UIElement.passiveActions.contains($0) } || UIElement.interactiveRoles.contains(role)
     }
 
+    /// Whether this element is a compact interactive unlabeled AX control eligible for an amber `[e#]` overlay badge.
+    public var isCompactUnlabeledControl: Bool {
+        guard !ref.isEmpty, isInteractive, let f = frame,
+              f.width >= 6, f.width <= 260, f.height >= 6, f.height <= 68 else { return false }
+        let hasLabel = !(label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasText = !(visibleText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return !hasLabel && !hasText
+    }
+
     /// Actions nearly every element offers (its context menu, scrolling it into view): they make no control of it.
     public static let passiveActions: Set<String> = ["AXShowMenu", "AXScrollToVisible"]
 

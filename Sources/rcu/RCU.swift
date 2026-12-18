@@ -19,8 +19,7 @@ let desktop = MacDesktop(protectedKeyFilesProvider: { Models.keyFiles() })
 /// The window the app has focused: the sheet, alert or panel in front, which need not be its largest window. Pictures
 /// of "the app" show this one.
 func focusedWindowId(_ app: AppRef) async -> UInt32? {
-    let head = try? await desktop.snapshot(app, options: SnapshotOptions(allWindows: false, maxElements: 0, maxDepth: 0))
-    return (head?.windows.first(where: \.isFocused) ?? head?.windows.first)?.windowId
+    await SharedPictureCapture.focusedWindowId(desktop: desktop, app: app)
 }
 
 func printJSON<T: Encodable>(_ value: T) {
@@ -107,16 +106,40 @@ struct Doctor: AsyncParsableCommand {
             }
         }
         let inception = Secrets.resolveInception()
+        let gemini = Secrets.resolveGemini()
         let mercury = OpenRouterClient.isMercury(ModelPlanner.model)
         let routeLabel = localURL != nil ? "local OpenAI-compatible" : (mercury ? "Inception's API, or OpenRouter where it serves it" : "OpenRouter")
         print("planner model:       \(ModelPlanner.model) (\(routeLabel))")
         print("inception key:       \(inception.key != nil ? "found in \(inception.source ?? "environment")" : "not configured")\(mercury ? "" : " (only a Mercury planner uses it)")")
+        print("gemini key:          \(gemini.key != nil ? "found in \(gemini.source ?? "environment")" : "not configured (optional; powers experimental gemini_4_live pilot)")")
         print("judge models:        \(DecisionJudge.primaryModel), \(DecisionJudge.fallbackModel) (more than \(DecisionJudge.primaryMaxImages) images, or when the first fails)")
+        let env = ProcessInfo.processInfo.environment
+        var mergedEnv = Secrets.loadConfig(environment: env)
+        for (k, v) in env { mergedEnv[k] = v }
+        let kernelPref = mergedEnv["RCU_KERNEL"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "portable"
+        let serverReq = PeerAuthenticator.serverCodeSigningRequirement(environment: mergedEnv)
+        let xpcState: String
+        if let serverReq {
+            let reachable = await XPCKernelBackend.probe(timeoutMs: 150, codeSigningRequirement: serverReq)
+            xpcState = reachable ? "RCU.app/xpc: reachable" : "RCU.app/xpc: unreachable"
+        } else {
+            xpcState = "RCU.app/xpc: disabled (ad-hoc/unsigned)"
+        }
+        let cursorPref = mergedEnv["RCU_CURSOR"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "auto"
+        let isHeadless = mergedEnv["RCU_BENCH"] == "1" || mergedEnv["CI"] != nil
+        let glideState = (isHeadless || mergedEnv["RCU_HUMAN_GLIDE"] == "0") ? "off" : "on"
+        let attention = AttentionPolicy.fromEnvironment(mergedEnv).rawValue
+        let privacy = PrivacyPolicy.fromEnvironment(mergedEnv)
+        let privacyLabel = "\(privacy.inference.rawValue):\(privacy.disclosure.rawValue)"
+        print("kernel:              \(kernelPref) (\(xpcState))")
+        print("cursor / glide:      cursor=\(cursorPref.isEmpty ? "auto" : cursorPref), glide=\(glideState), attention=\(attention), privacy=\(privacyLabel)")
+        print(String(format: "display pacing:      %.0f Hz (%.2f ms/pt)", MacDesktop.displayRefreshRateHz, desktop.preferredStrokeInterval * 1000.0))
         print("skills:              \(SkillMemory.defaultDirectory)")
         print("model log:           \(Telemetry.defaultPath)")
         for g in report.guidance { print("→ \(g)") }
         for w in key.warnings { print("→ \(w)") }
         for w in inception.warnings { print("→ \(w)") }
+        for w in gemini.warnings { print("→ \(w)") }
         if key.key == nil && localURL == nil {
             print("→ Zero-key mode active: `look` (with on-device OCR/marks) and `act` work out of the box.")
             print("→ For optional `do` / remote `ask`, set RCU_LOCAL_BASE_URL in ~/.config/ras-computer-use/config.toml or run `rcu setup --from <path to .env>`.")

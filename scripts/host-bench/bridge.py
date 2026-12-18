@@ -12,6 +12,7 @@ apps showed, the person's own windows included: they are for diagnosis on this M
 """
 import base64
 import json
+import math
 import os
 import re
 import signal
@@ -181,6 +182,9 @@ def call_tool(rpc, req, logs, pictures, last_end=None):
            "status": status_word(text)}
     if engine_ms is not None:
         rec["engine_ms"] = round(float(engine_ms), 1)
+    req_ts = req.get("request_ts")
+    if isinstance(req_ts, (int, float)) and not isinstance(req_ts, bool) and math.isfinite(req_ts):
+        rec["request_ts"] = float(req_ts)
     try:
         with open(os.path.join(logs, "calls.jsonl"), "a") as out:
             out.write(json.dumps(rec) + "\n")

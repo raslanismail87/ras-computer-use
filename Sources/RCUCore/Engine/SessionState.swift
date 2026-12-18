@@ -673,6 +673,8 @@ extension TaskEngine {
         var typingTarget: Fingerprint?
         /// Resolved element label of the last step (used by `changedAfterSave` for ref-targeted buttons like `press e12`).
         var lastResolvedLabel: String?
+        /// Exact stroke count of the current `draw` step (reset before each step).
+        var lastDrawStrokeCount: Int?
         /// The visual judge failed for a reason that is not the screen (rejected key, outage, timeouts): replans avoid it.
         var visualUnavailable = false
         /// The element whose row highlight the last click confirmed.

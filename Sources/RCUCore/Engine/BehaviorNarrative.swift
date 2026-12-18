@@ -28,7 +28,7 @@ public enum BehaviorNarrative: Sendable {
         var items: [String] = []
         items.reserveCapacity(steps.count)
         for (idx, step) in steps.enumerated() {
-            let action = compactAction(step.description)
+            let action = compactAction(step.description, strokeCount: step.strokeCount)
             var effect = compactEffect(step.outcome)
             if let diff = visualDiff, diffStepIndex == idx {
                 let diffText = formatDiff(diff)
@@ -113,7 +113,7 @@ public enum BehaviorNarrative: Sendable {
         return "changed=\(pct)"
     }
 
-    private static func compactAction(_ raw: String) -> String {
+    private static func compactAction(_ raw: String, strokeCount recordedCount: Int? = nil) -> String {
         let singleLine = raw
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\t", with: " ")
@@ -122,7 +122,8 @@ public enum BehaviorNarrative: Sendable {
 
         // Collapse long draw stroke payloads into `draw <target> (N strokes)`.
         if singleLine.lowercased().hasPrefix("draw ") {
-            if let strokeCount = countDrawStrokes(singleLine), strokeCount > 0 {
+            let resolvedCount = (recordedCount.flatMap { $0 > 0 ? $0 : nil }) ?? countDrawStrokes(singleLine)
+            if let strokeCount = resolvedCount, strokeCount > 0 {
                 let parts = singleLine.split(separator: " ", maxSplits: 2)
                 let target = parts.count >= 2 ? String(parts[1]) : "canvas"
                 return "draw \(target) (\(strokeCount) stroke\(strokeCount == 1 ? "" : "s"))"
@@ -133,6 +134,8 @@ public enum BehaviorNarrative: Sendable {
 
     private static func countDrawStrokes(_ s: String) -> Int? {
         // Count SVG `M` move commands or `;`-separated polylines inside quoted draw data.
+        // Never fabricate a count from a truncated `PlanDSL.brief` description when `StepRecord.strokeCount` is absent.
+        if s.contains("…") { return nil }
         guard let firstQuote = s.firstIndex(of: "\""),
               let lastQuote = s.lastIndex(of: "\""),
               firstQuote < lastQuote else { return nil }

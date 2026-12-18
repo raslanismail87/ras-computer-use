@@ -143,15 +143,19 @@ import Testing
         procB.cleanup(idleOnly: false)
         #expect(ax.lock.withLock { ax.values["AXManualAccessibility"] } == false)
 
-        // R25-01 / R26-01 / R26-02: `AXSnapshotter.parentStillMatches` invalidates `fastRefresh` when a shared editor
-        // is reparented between registered controls or windows, or when a focused direct-window child loses its parent.
+        // R25-01 / R26-01 / R26-02 / R27-01: `AXSnapshotter.parentStillMatches` invalidates `fastRefresh` when a
+        // shared editor is reparented between registered controls or windows, or when a focused direct-window child
+        // loses its parent. Build `isKnownNode` via the production `knownNodePredicate` where windows are absent from
+        // `nodeIndex` and recognized solely through `windowRefs` + `registry`.
         let reg = ["w1": "WIN", "w2": "WIN_B", "e1": "COMBO_A", "e2": "COMBO_B", "e3": "EDITOR"]
-        let known = Set(reg.values)
+        let nodeIndex = ["COMBO_A": 0, "COMBO_B": 1, "EDITOR": 2]
+        let isKnown = AXSnapshotter.knownNodePredicate(in: nodeIndex, windowRefs: ["w1", "w2"], registry: reg)
+        #expect(isKnown("WIN") && isKnown("WIN_B") && isKnown("COMBO_A") && !isKnown("ELIDED_GROUP"))
         func check(_ live: String?, parent: String?, focused: Bool) -> Bool {
             AXSnapshotter.parentStillMatches(
                 live: live, recordedParentRef: parent, windowRef: "w1",
                 isFocused: focused, registry: reg,
-                isKnownNode: { known.contains($0) }, equal: ==
+                isKnownNode: isKnown, equal: ==
             )
         }
         #expect(check("COMBO_A", parent: "e1", focused: true))
@@ -163,7 +167,7 @@ import Testing
         #expect(!check("COMBO_B", parent: nil, focused: true))
         #expect(!AXSnapshotter.parentStillMatches(
             live: "WIN", recordedParentRef: nil, windowRef: "w_missing",
-            isFocused: true, registry: reg, isKnownNode: { known.contains($0) }, equal: ==
+            isFocused: true, registry: reg, isKnownNode: isKnown, equal: ==
         ))
         #expect(!check("COMBO_B", parent: "e1", focused: false))
         #expect(!check("WIN", parent: "e1", focused: false))
@@ -203,11 +207,16 @@ import Testing
         poster.currentCursor = { ScreenPoint(x: 10, y: 10) }
         let s1 = Stroke(points: [ScreenPoint(x: 100, y: 100), ScreenPoint(x: 140, y: 100)])
         let s2 = Stroke(points: [ScreenPoint(x: 300, y: 220), ScreenPoint(x: 340, y: 220)])
+        let glidePts = OSAllocatedUnfairLock(initialState: [ScreenPoint]())
         try await poster.run {
-            try $0.draw([s1, s2], pacingMicros: 1, modifiers: [], target: .hid) { s in
+            try $0.draw([s1, s2], pacingMicros: 1, modifiers: [], target: .hid, onGlidePoint: { pt in
+                glidePts.withLock { $0.append(pt) }
+            }, onStrokeStart: { s in
                 log.withLock { $0.append("start:\(Int(s.points[0].x))") }
-            }
+            })
         }
+        let sampledGlides = glidePts.withLock { $0 }
+        #expect(sampledGlides.count >= 2 && sampledGlides.last == s2.points[0])
         let entries = log.withLock { $0 }
         let down = "\(CGEventType.leftMouseDown.rawValue)"
         let up = "\(CGEventType.leftMouseUp.rawValue)"
@@ -228,9 +237,13 @@ import Testing
         bgPoster.strokeFloorMicros = 1
         bgPoster.modifierHeldByPerson = { false }
         bgPoster.currentCursor = { ScreenPoint(x: 10, y: 10) }
+        let bgGlides = OSAllocatedUnfairLock(initialState: 0)
         try await bgPoster.run {
-            try $0.draw([s1, s2], pacingMicros: 1, modifiers: [], target: .process(0))
+            try $0.draw([s1, s2], pacingMicros: 1, modifiers: [], target: .process(0), onGlidePoint: { _ in
+                bgGlides.withLock { $0 += 1 }
+            })
         }
         #expect(bgMoves.withLock { $0 } == EventPoster.arrivalSteps + 2)
+        #expect(bgGlides.withLock { $0 } == 0)
     }
 }

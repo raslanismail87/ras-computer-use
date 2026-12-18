@@ -363,5 +363,22 @@ extension PlanLanguageSuite {
             #expect(throws: StrokeGeometry.GeometryError.self) { try StrokeGeometry.strokes("M0 0 L1 1", in: Self.unit, options: StrokeGeometry.Options(viewBox: ScreenRect(x: 0, y: 0, width: 0, height: 5))) }
             #expect(throws: Never.self) { try StrokeGeometry.validate("M0 0 C 1 1 2 2 3 3 Z") }
         }
+
+        @Test func explicitSpeedUsesProvidedRefreshEventInterval() throws {
+            let canvas = ScreenRect(x: 0, y: 0, width: 1000, height: 1000)
+            let resolved = ResolvedTarget(handle: nil, element: nil, frame: canvas, point: canvas.center, via: "test")
+            let pacedStep = Step(id: 1, action: .draw, text: "M 0 0 L 1000 0", options: ["speed": "1200"])
+            let fast = try TaskEngine.drawing(pacedStep, resolved: resolved, in: nil, eventInterval: 0.0085)
+            let slow = try TaskEngine.drawing(pacedStep, resolved: resolved, in: nil, eventInterval: 0.017)
+            #expect(abs(fast.options.eventInterval - 0.0085) < 1e-9)
+            #expect(abs(slow.options.eventInterval - 0.017) < 1e-9)
+            #expect(fast.strokes[0].points.count > slow.strokes[0].points.count)
+            #expect(fast.strokes[0].points.first == slow.strokes[0].points.first)
+            #expect(fast.strokes[0].points.last == slow.strokes[0].points.last)
+
+            let defaultStep = Step(id: 2, action: .draw, text: "M 0 0 L 1000 0")
+            let unpaced = try TaskEngine.drawing(defaultStep, resolved: resolved, in: nil, eventInterval: 0.0085)
+            #expect(unpaced.options.eventInterval == StrokeGeometry.Options().eventInterval)
+        }
     }
 }

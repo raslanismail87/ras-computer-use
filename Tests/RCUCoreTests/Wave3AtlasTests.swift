@@ -318,6 +318,19 @@ import Testing
         #expect(narrative.contains("outcome=succeeded"))
         #expect(narrative.split(separator: "\n").count <= 5)
 
+        // Truncated DSL descriptions use `strokeCount` when recorded, and never fabricate `(1 stroke)` when absent.
+        let truncatedDesc = "draw canvas \"M 10 10 C 20 20 30 30 40 40 C 50 50 60 60 70 70… (1420 characters)\""
+        let withCount = BehaviorNarrative.distill(
+            steps: [StepRecord(id: 1, description: truncatedDesc, outcome: "ok", ms: 400, strokeCount: 14)],
+            outcome: "completed"
+        )
+        #expect(withCount.contains("1. draw canvas (14 strokes) -> ok"))
+        let withoutCount = BehaviorNarrative.distill(
+            steps: [StepRecord(id: 1, description: truncatedDesc, outcome: "ok", ms: 400)],
+            outcome: "completed"
+        )
+        #expect(!withoutCount.contains("(1 stroke)"))
+
         // Empty steps still produce a crisp outcome line.
         let emptyNarrative = BehaviorNarrative.distill(steps: [], visualDiff: nil, outcome: "completed")
         #expect(emptyNarrative == "outcome=completed")

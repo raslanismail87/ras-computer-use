@@ -39,10 +39,6 @@ final class KernelToolExecutor: @unchecked Sendable {
     private var drainingSessions: [SessionDrainKey: Task<Bool, Never>] = [:]
     private var unquiescedScopes: [SessionDrainKey: Set<String>] = [:]
 
-    private static let unsupportedXPCLLookKeys: [String] = [
-        "find", "query", "compare", "probe", "topology", "region", "zoom", "canvas_rect", "under", "focused_only",
-    ]
-
     init(desktop: MacDesktop = MacDesktop(protectedKeyFilesProvider: { Secrets.keyFiles() }, allowReferenceImageReads: false),
          sessions: SessionManager,
          interruptMonitor: InterruptMonitor,
@@ -259,8 +255,28 @@ final class KernelToolExecutor: @unchecked Sendable {
         _ = lock.withLock { engines.removeValue(forKey: incarnation) }
     }
 
+    private func permissionMissingResult(detail: String) -> ToolResult {
+        let report = Permissions.report()
+        let lower = detail.lowercased()
+        return GoalPresentation.permissionMissing(
+            detail: detail,
+            hostName: report.host,
+            hostBundlePath: Permissions.hostInfo().bundlePath,
+            missingAccessibility: !report.accessibility || lower.contains("accessibility"),
+            missingScreenRecording: !report.screenRecording || lower.contains("screen recording"),
+            openedPane: nil
+        )
+    }
+
+    private static func pictureAllowanceMs(since startNs: UInt64, budgetMs: Int) -> Int {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let elapsedMs = nowNs > startNs ? Int((nowNs - startNs) / 1_000_000) : 0
+        return max(0, min(SharedPictureCapture.defaultTimeoutMs, budgetMs - elapsedMs))
+    }
+
     func call(session: SessionManager.Session, operation op: OperationContext,
               tool: String, arguments a: [String: JSONValue],
+              budgetMs: Int = GoalArguments.maxBudgetMs,
               progress: @escaping @Sendable (String) -> Void) async -> ToolResult {
         guard !session.isClosed, !op.signal.isRevoked else {
             return .text("error: \(op.signal.revocationReason ?? "session closed")", isError: true)
@@ -282,16 +298,35 @@ final class KernelToolExecutor: @unchecked Sendable {
                                               foreground: finalReq.delivery == .foreground,
                                               attention: finalReq.attention, budget: finalReq.attentionBudget,
                                               onLeaseAcquired: { progress(RCUKernelConstants.leaseAcquiredMarker) }) {
+                    let leaseStartNs = DispatchTime.now().uptimeNanoseconds
                     let result = await eng.run(finalReq, progress: progress)
-                    return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
+                    if let detail = SharedPictureCapture.permissionMissingDetail(in: result) {
+                        throw DesktopError.permissionMissing(detail)
+                    }
+                    guard !op.signal.isRevoked, GoalPresentation.wantsScreenshot(result) else {
+                        return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
+                    }
+                    let allowance = Self.pictureAllowanceMs(since: leaseStartNs, budgetMs: budgetMs)
+                    guard allowance > 0 else {
+                        return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
+                    }
+                    let name = GoalPresentation.pictureApp(requested: finalReq.app, result: result)
+                    let pic = await SharedPictureCapture.captureAfterPicture(
+                        desktop: self.desktop, appName: name, mode: .full, roi: nil,
+                        baselineWindowId: nil, allowanceMs: allowance, engine: eng,
+                        captureVisualDiff: { target, windowId, canvasFrame, diffMode, windowROI, quality in
+                            try await self.desktop.captureVisualDiff(
+                                baseline: nil, app: target, windowId: windowId,
+                                canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality
+                            )
+                        }
+                    )
+                    return GoalPresentation.toolResult(result, image: pic.image, visualDiff: pic.visualDiff)
                 }
 
             case "act":
                 if a["program"] == nil, a["program_file"] != nil && a["program_file"] != .null {
                     return .text("error: `program_file` must be read by the bridge process and forwarded as inline `program` text over XPC", isError: true)
-                }
-                if GoalArguments.imageMode(a) != .none {
-                    return .text("error: `act(image:)` is not supported in RCU_KERNEL=app mode; use RCU_KERNEL=portable", isError: true)
                 }
                 let appQuery = a["app"]?.string
                 let targetBundleId = (try? await desktop.resolveApp(appQuery))?.bundleId
@@ -314,14 +349,51 @@ final class KernelToolExecutor: @unchecked Sendable {
                                               foreground: finalParsed.request.delivery == .foreground,
                                               attention: finalParsed.request.attention, budget: finalParsed.request.attentionBudget,
                                               onLeaseAcquired: { progress(RCUKernelConstants.leaseAcquiredMarker) }) {
+                    let leaseStartNs = DispatchTime.now().uptimeNanoseconds
+                    var baseline: VisualDiffBaseline?
+                    if finalParsed.imageMode == .diff,
+                       let preTarget = try? await self.desktop.resolveApp(finalParsed.request.app),
+                       AppAccess.refusal(preTarget, safety: eng.safety) == nil {
+                        do {
+                            baseline = try await self.desktop.captureDiffBaseline(app: preTarget, windowId: nil)
+                        } catch let DesktopError.permissionMissing(detail) {
+                            throw DesktopError.permissionMissing(detail)
+                        } catch {
+                            baseline = nil
+                        }
+                    }
                     let result = await eng.run(program: finalParsed.program, request: finalParsed.request, progress: progress)
-                    return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
+                    if let detail = SharedPictureCapture.permissionMissingDetail(in: result) {
+                        throw DesktopError.permissionMissing(detail)
+                    }
+                    let effectiveMode: ImageMode = finalParsed.imageMode != .none ? finalParsed.imageMode
+                        : (GoalPresentation.wantsScreenshot(result) ? .full : .none)
+                    guard !op.signal.isRevoked, effectiveMode != .none else {
+                        return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
+                    }
+                    let allowance = Self.pictureAllowanceMs(since: leaseStartNs, budgetMs: budgetMs)
+                    guard allowance > 0 else {
+                        return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
+                    }
+                    let capturedBaseline = baseline
+                    let name = GoalPresentation.pictureApp(requested: finalParsed.request.app, result: result)
+                    let pic = await SharedPictureCapture.captureAfterPicture(
+                        desktop: self.desktop, appName: name, mode: effectiveMode, roi: finalParsed.imageROI,
+                        baselineWindowId: capturedBaseline?.windowId, allowanceMs: allowance, engine: eng,
+                        captureVisualDiff: { target, windowId, canvasFrame, diffMode, windowROI, quality in
+                            try await self.desktop.captureVisualDiff(
+                                baseline: capturedBaseline, app: target, windowId: windowId,
+                                canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality
+                            )
+                        }
+                    )
+                    return GoalPresentation.toolResult(result, image: pic.image, visualDiff: pic.visualDiff)
                 }
 
             case "look":
                 try op.signal.check()
                 progress(RCUKernelConstants.leaseAcquiredMarker)
-                return try await runLook(session: session, engine: eng, arguments: a)
+                return try await runLook(engine: eng, privacy: effectivePrivacy, arguments: a)
 
             case "ask":
                 try op.signal.check()
@@ -337,15 +409,7 @@ final class KernelToolExecutor: @unchecked Sendable {
                 return .text("error: unknown tool \(tool)", isError: true)
             }
         } catch let DesktopError.permissionMissing(detail) {
-            let report = Permissions.report()
-            return GoalPresentation.permissionMissing(
-                detail: detail,
-                hostName: report.host,
-                hostBundlePath: Permissions.hostInfo().bundlePath,
-                missingAccessibility: !report.accessibility || detail.lowercased().contains("accessibility"),
-                missingScreenRecording: !report.screenRecording || detail.lowercased().contains("screen recording"),
-                openedPane: nil
-            )
+            return permissionMissingResult(detail: detail)
         } catch {
             return .text("error: \(error)", isError: true)
         }
@@ -374,60 +438,32 @@ final class KernelToolExecutor: @unchecked Sendable {
         }
     }
 
-    private func runLook(session: SessionManager.Session, engine: TaskEngine, arguments a: [String: JSONValue]) async throws -> ToolResult {
-        let unsupported = Self.unsupportedXPCLLookKeys.filter { key in
-            guard let val = a[key], val != .null else { return false }
-            if key == "focused_only", val == .bool(false) { return false }
-            return true
-        }
-        if !unsupported.isEmpty {
-            return .text("error: `look` option(s) \(unsupported.joined(separator: ", ")) are not supported in RCU_KERNEL=app mode; use RCU_KERNEL=portable", isError: true)
-        }
-        let imgMode = GoalArguments.imageMode(a)
-        if imgMode != .none && imgMode != .full {
-            return .text("error: `look` image mode `\(imgMode.rawValue)` is not supported in RCU_KERNEL=app mode; use RCU_KERNEL=portable", isError: true)
-        }
-        if let overlay = a["overlay"]?.string, overlay.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "none" {
-            return .text("error: `look(overlay:)` is not supported in RCU_KERNEL=app mode; use RCU_KERNEL=portable", isError: true)
-        }
-        let need: ObservationRenderer.Projection?
-        if let rawNeed = a["need"]?.string {
-            guard let parsed = ObservationRenderer.parseNeed(rawNeed) else {
-                return .text("error: invalid `need` \"\(rawNeed)\" (use controls, text, windows, menu, all)", isError: true)
-            }
-            need = parsed
-        } else {
-            need = nil
-        }
-        let target = try await desktop.resolveApp(a["app"]?.string)
-        if let refusal = AppAccess.refusal(target, safety: engine.safety) { return refusal }
-        let allWindows = a["all_windows"]?.bool ?? false
-        let budget = max(200, min(12_000, a["budget"]?.int ?? 1_800))
-        let skipTree = need != nil && !(need!.contains(.controls) || need!.contains(.text)) && a["overlay"] == nil && imgMode == .none
-        // Match portable `LookToolHandler`: enumerate all windows by default, deep-walking all only when requested (R3-18).
-        let snapOpts = skipTree
-            ? SnapshotOptions(allWindows: true, maxElements: 0, maxDepth: 0, walkAllWindows: false)
-            : SnapshotOptions(allWindows: true, walkAllWindows: allWindows)
-        let snap = try await desktop.snapshot(target, options: snapOpts)
-        let focusedWin = snap.windows.first(where: \.isFocused) ?? snap.windows.first
-        let includeMenu = ((a["menu"]?.bool ?? false) || (need != nil && need != .all && need!.contains(.menu)))
-            && (need?.contains(.menu) ?? true)
-        let menu = includeMenu ? (try? await desktop.menuIndex(target)) ?? [] : []
-        let wantMarks = a["overlay"]?.string?.lowercased().contains("mark") == true
-        let visual: VisualScene? = wantMarks ? (try? await desktop.visualScene(target, windowId: focusedWin?.windowId, normalizedRect: nil)) : nil
-        let renderer = ObservationRenderer.compact(tokenBudget: budget)
-        let rendered = renderer.rendered(snap, menu: menu, language: TaskEngine.language, visual: visual, need: need)
-        var blocks: [ContentBlock] = [.text(rendered.text)]
-        if imgMode != .none {
-            let cap = try await desktop.capture(.window(target, windowId: focusedWin?.windowId), maxSide: 1600)
-            let jpeg = try desktop.encodeJPEG(cap, maxSide: 1600, quality: 0.85)
-            blocks.append(.image(jpeg, mimeType: "image/jpeg"))
-        }
-        // Record shown refs only after image capture/encoding succeeds, and never persist `maxElements: 0` as the
-        // execution snapshot option (P0-06, P1-07).
-        let executionOpts = SnapshotOptions(allWindows: true, walkAllWindows: allWindows)
-        session.shown.recordShown(snap, refs: rendered.refs, marks: rendered.visualMarks, options: executionOpts)
-        return ToolResult(blocks, isError: false)
+    private func runLook(engine: TaskEngine, privacy: PrivacyPolicy, arguments a: [String: JSONValue]) async throws -> ToolResult {
+        let options = SharedLookExecutor.Options(
+            allowCompare: false,
+            keyFiles: { Secrets.keyFiles() },
+            disclosure: privacy.disclosure,
+            answerQuery: { [self] query, buildObservation in
+                guard privacy.disclosure == .full, let client = self.modelClient(for: privacy) else {
+                    return nil
+                }
+                let full = try await buildObservation()
+                let (answer, _) = try await ModelPlanner(client: client).answer(
+                    question: query, observation: full, sessionId: client.sessionId
+                )
+                return answer
+            },
+            captureRegionZoom: { [self] app, windowId, normalizedRect, zoom, maxSide in
+                try await self.desktop.captureRegionZoom(
+                    app: app, windowId: windowId, normalizedRect: normalizedRect, zoom: zoom, maxSide: maxSide
+                )
+            },
+            permissionMissing: { [self] detail, _ in
+                self.permissionMissingResult(detail: detail)
+            },
+            budgetRange: 200...12_000
+        )
+        return try await SharedLookExecutor.run(desktop: desktop, engine: engine, arguments: a, options: options)
     }
 
     private static func containsVisualMatch(_ condition: Condition) -> Bool {
@@ -454,34 +490,6 @@ final class KernelToolExecutor: @unchecked Sendable {
                 || (s.guardCondition.map(containsVisualMatch) ?? false)
                 || (s.branchSteps.map { containsVisualMatch(Program(steps: $0)) } ?? false)
         }
-    }
-
-    private func runDecompose(session: SessionManager.Session, arguments a: [String: JSONValue]) async throws -> ToolResult {
-        guard let path = a["path"]?.string, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return .text("error: `path` is required", isError: true)
-        }
-        let mode = a["mode"]?.string.flatMap { ReferenceDecomposer.Mode(rawValue: $0.lowercased()) } ?? .lineart
-        let maxColors = a["max_colors"]?.int ?? 10
-        let maxStrokes = a["max_strokes"]?.int ?? 120
-        let minArea = a["min_area"]?.number ?? 0.002
-        let keyFiles = Secrets.keyFiles()
-        let (raw, preview) = try await Task.detached(priority: .userInitiated) {
-            try ReferenceDecomposer.decompose(imagePath: path, mode: mode, maxColors: maxColors,
-                                              maxStrokes: maxStrokes, minArea: minArea, keyFiles: keyFiles)
-        }.value
-        let id = session.strokes.store(raw)
-        let stored = session.strokes.get(id) ?? raw
-        var blocks: [ContentBlock] = [.text(stored.manifest)]
-        if let preview { blocks.append(.image(preview, mimeType: "image/jpeg")) }
-        return ToolResult(blocks, isError: false, structured: [
-            "id": .string(stored.id),
-            "width": .number(Double(stored.width)),
-            "height": .number(Double(stored.height)),
-            "mode": .string(stored.mode),
-            "ink_strokes": .number(Double(stored.inkStrokes.count)),
-            "layers": .number(Double(stored.layers.count)),
-            "manifest": .string(stored.manifest),
-        ])
     }
 }
 
@@ -582,7 +590,7 @@ final class KernelConnectionProxy: NSObject, RCUKernelXPC, @unchecked Sendable {
         nonisolated(unsafe) let safeReply = reply
         Task {
             defer { OperationRegistry.shared.release(op) }
-            let result = await exec.call(session: session, operation: op, tool: tool, arguments: args) { msg in
+            let result = await exec.call(session: session, operation: op, tool: tool, arguments: args, budgetMs: budgetMs) { msg in
                 proxy.sendProgress(msg, callId: callId)
             }
             let wire = ToolResultWire(result: result)

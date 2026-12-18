@@ -24,6 +24,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -376,7 +377,12 @@ def cmd_verify(args):
             results = json.load(f)
     for t in chosen:
         ok, note = t.verify(run)
-        results[t.id] = {"pass": ok, "note": note, "at": datetime.datetime.now().isoformat(timespec="seconds")}
+        results[t.id] = {
+            "pass": ok,
+            "note": note,
+            "at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "verified_at": time.time(),
+        }
         print(f"{t.id:16s} {'PASS' if ok else 'FAIL'}  {note}")
     with open(path, "w") as f:
         json.dump(results, f, indent=1)

@@ -515,6 +515,8 @@ public protocol DesktopIO: Sendable {
     func compareImage(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String]) async throws -> VisualComparison
     /// On-device Vision OCR lookup for an item label inside an open popup window (`windowId`), returning its screen-space center.
     func locatePopupItem(windowId: UInt32, text: String) async -> ScreenPoint?
+    /// Preferred interval (in seconds) between delivered points of a paced `draw` stroke, aligned to display refresh.
+    var preferredStrokeInterval: Double { get }
 }
 
 extension DesktopIO {
@@ -596,6 +598,8 @@ extension DesktopIO {
     }
 
     public func locatePopupItem(windowId: UInt32, text: String) async -> ScreenPoint? { nil }
+
+    public var preferredStrokeInterval: Double { StrokeGeometry.Options().eventInterval }
 
     public func textStyle(_ app: AppRef, element: ElementHandle?, text: String) async throws -> TextStyle {
         throw DesktopError.unsupported("text styles are not available on this desktop")

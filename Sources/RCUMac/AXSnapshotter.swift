@@ -944,7 +944,11 @@ struct AXSnapshotter {
             }
         }
 
-        let knownWindows = Set(prev.snapshot.windows.compactMap { prev.registry[$0.ref] })
+        let isKnownNode = Self.knownNodePredicate(
+            in: prev.nodeIndex,
+            windowRefs: prev.snapshot.windows.map(\.ref),
+            registry: prev.registry
+        )
         func refreshIndices(_ indices: [Int]) -> Bool {
             guard !indices.isEmpty else { return true }
             var nodes: [AXUIElement] = []
@@ -966,7 +970,7 @@ struct AXSnapshotter {
                     windowRef: updatedElements[idx].windowRef,
                     isFocused: refreshed.focused,
                     registry: prev.registry,
-                    isKnownNode: { prev.nodeIndex[$0] != nil || knownWindows.contains($0) },
+                    isKnownNode: isKnownNode,
                     equal: { CFEqual($0, $1) }
                 ) {
                     return false
@@ -1054,6 +1058,17 @@ struct AXSnapshotter {
     /// Returns whether a single-element re-read's live parent still matches the baseline's recorded parent (or
     /// enclosing window when `recordedParentRef` is `nil`), invalidating `fastRefresh` so a full BFS walk rebuilds
     /// `parentRef` on reparenting (R25-01). For the focused element, any mismatch — including `nil` or an
+    /// Builds the `isKnownNode` predicate used by `fastRefresh`: treats both indexed elements (`nodeIndex`) and
+    /// registered window handles (`windowRefs` in `registry`, which are not stored in `nodeIndex`) as known nodes.
+    static func knownNodePredicate<Node: Hashable>(
+        in nodeIndex: [Node: Int],
+        windowRefs: [String],
+        registry: [String: Node]
+    ) -> (Node) -> Bool {
+        let knownWindows = Set(windowRefs.compactMap { registry[$0] })
+        return { node in nodeIndex[node] != nil || knownWindows.contains(node) }
+    }
+
     /// unregistered/elided wrapper — fails closed; for unfocused elements, mismatches to another registered node
     /// (including windows) fail while unchanged elided wrappers retain incremental refresh.
     static func parentStillMatches<Node>(

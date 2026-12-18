@@ -315,18 +315,20 @@ final class EventPoster: @unchecked Sendable {
         return KeyMap.flags(mods)
     }
 
-    func move(_ p: ScreenPoint, target: Target = .hid) throws {
+    func move(_ p: ScreenPoint, target: Target = .hid, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
         if shouldGlide(target), let cur = currentCursor() {
             let stepUs = UInt32(max(1, strokeFloorMicros))
             let began = UserPresence.now()
-            if try glide(from: cur, to: p, flags: [], target: target, seed: 17, began: began, pace: { usleep(stepUs) }) {
+            if try glide(from: cur, to: p, flags: [], target: target, seed: 17, began: began,
+                         onGlidePoint: onGlidePoint, pace: { usleep(stepUs) }) {
                 return
             }
         }
         try mouse(.mouseMoved, p, .left, clicks: 0, flags: [], target: target)
     }
 
-    func click(_ p: ScreenPoint, button: MouseButton, count: Int, modifiers: Set<Modifier>, target: Target, windowId: CGWindowID? = nil) throws {
+    func click(_ p: ScreenPoint, button: MouseButton, count: Int, modifiers: Set<Modifier>, target: Target,
+               windowId: CGWindowID? = nil, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
         let t = Self.types(button)
         awaitFreeModifiers(target, upToMicros: 600_000)
         let flags = try modifierEvents(modifiers, down: true, target: target)
@@ -335,7 +337,8 @@ final class EventPoster: @unchecked Sendable {
         if natural, let cur = currentCursor() {
             let stepUs = UInt32(max(1, strokeFloorMicros))
             let began = UserPresence.now()
-            glided = try glide(from: cur, to: p, flags: flags, target: target, seed: 31, began: began, pace: { usleep(stepUs) })
+            glided = try glide(from: cur, to: p, flags: flags, target: target, seed: 31, began: began,
+                               onGlidePoint: onGlidePoint, pace: { usleep(stepUs) })
         }
         if !glided {
             try mouse(.mouseMoved, p, t.cg, clicks: 0, flags: flags, target: target, windowId: windowId)
@@ -350,10 +353,15 @@ final class EventPoster: @unchecked Sendable {
         _ = try modifierEvents(modifiers, down: false, target: target)
     }
 
+    /// Detected main-display refresh rate in Hz (falls back to 60 Hz when headless/unavailable).
+    static var displayRefreshRateHz: Double {
+        let rate = CGDisplayCopyDisplayMode(CGMainDisplayID())?.refreshRate ?? 0
+        return rate > 0 ? rate : 60.0
+    }
+
     /// macOS coalesces synthetic mouse moves to one per display refresh, so lossless drags send one point per frame.
     static var refreshPacingMicros: Int {
-        let rate = CGDisplayCopyDisplayMode(CGMainDisplayID())?.refreshRate ?? 60
-        return Int(1_000_000 / (rate > 0 ? rate : 60)) + 150
+        Int(1_000_000 / displayRefreshRateHz) + 150
     }
 
     /// Synchronous lock-free feedback hooks for adaptive foreground drag timing and background CoreDrag fail-fast.
@@ -374,7 +382,8 @@ final class EventPoster: @unchecked Sendable {
     /// `NSPasteboard(name: .drag).changeCount`, `AXEventCenter.eventCount`, and `WindowPulse.frameSequence` reads,
     /// failing fast in ~50–100 ms if a background drag triggers a macOS CoreDrag session.
     func drag(_ points: [ScreenPoint], pacingMicros: Int?, button: MouseButton, modifiers: Set<Modifier>, target: Target,
-              windowId: CGWindowID? = nil, feedback: DragFeedback? = nil) throws {
+              windowId: CGWindowID? = nil, feedback: DragFeedback? = nil,
+              onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
         guard let first = points.first else { return }
         let pacing = UInt64(pacingMicros ?? Self.refreshPacingMicros)
         let t = Self.types(button)
@@ -384,7 +393,8 @@ final class EventPoster: @unchecked Sendable {
         if shouldGlide(target), let cur = currentCursor() {
             let stepUs = UInt32(max(1, strokeFloorMicros))
             let began = UserPresence.now()
-            glided = try glide(from: cur, to: first, flags: flags, target: target, seed: 47, began: began, pace: { usleep(stepUs) })
+            glided = try glide(from: cur, to: first, flags: flags, target: target, seed: 47, began: began,
+                               onGlidePoint: onGlidePoint, pace: { usleep(stepUs) })
         }
         if !glided {
             try arrive(at: first, from: points.last ?? first, flags: flags, target: target, windowId: windowId) { if pacing > 0 { usleep(UInt32(pacing)) } }
@@ -596,13 +606,14 @@ final class EventPoster: @unchecked Sendable {
     /// Smoothly moves the foreground pointer from `origin` to `dest` along `glidePoints`, yielding immediately if the
     /// person takes over the mouse/keyboard or the operation is cancelled. Returns true when at least one move was sent.
     private func glide(from origin: ScreenPoint, to dest: ScreenPoint, flags: CGEventFlags, target: Target,
-                       seed: Int, began: Double, pace: () -> Void) throws -> Bool {
+                       seed: Int, began: Double, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
+                       pace: () -> Void) throws -> Bool {
         try checkpoint()
         let pts = Self.glidePoints(from: origin, to: dest, seed: seed)
         guard !pts.isEmpty else { return false }
         let watch = usesLiveSink && UserPresence.enabled
         var beforePrev = origin, previous = origin, last = origin
-        for p in pts {
+        for (i, p) in pts.enumerated() {
             try checkpoint()
             if watch, let c = UserPresence.cursor() {
                 let cp = ScreenPoint(x: c.x, y: c.y)
@@ -615,6 +626,9 @@ final class EventPoster: @unchecked Sendable {
                 }
             }
             try mouse(.mouseMoved, p, .left, clicks: 0, flags: flags, target: target)
+            if let onGlidePoint, i % 2 == 1 || i == pts.count - 1 {
+                onGlidePoint(p)
+            }
             beforePrev = previous
             previous = last
             last = p
@@ -689,7 +703,8 @@ final class EventPoster: @unchecked Sendable {
     /// loses its permission. When `feedback` is supplied for a background batch, checks Stroke 1 for pixel or AX/title
     /// change and fails fast (releasing the button and withdrawing pen proximity) if both remain 0.
     func draw(_ strokes: [Stroke], pacingMicros: Int?, modifiers: Set<Modifier>, target: Target, windowId: CGWindowID? = nil,
-              feedback: DrawFeedback? = nil, onStrokeStart: (@Sendable (Stroke) -> Void)? = nil) throws {
+              feedback: DrawFeedback? = nil, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
+              onStrokeStart: (@Sendable (Stroke) -> Void)? = nil) throws {
         let strokes = strokes.filter { !$0.points.isEmpty }
         guard let origin = strokes.first?.points.first else { return }
         // A caller's pace is a wish: no faster than the app still receives every point on this display (a 60 Hz display
@@ -712,7 +727,7 @@ final class EventPoster: @unchecked Sendable {
         var glidedToOrigin = false
         if natural, let cur = currentCursor() {
             glidedToOrigin = try glide(from: cur, to: origin, flags: flags, target: target, seed: 0, began: began,
-                                       pace: { usleep(glideStepUs) })
+                                       onGlidePoint: onGlidePoint, pace: { usleep(glideStepUs) })
             deadline = DispatchTime.now().uptimeNanoseconds
         }
         if anyStylus {
@@ -792,7 +807,8 @@ final class EventPoster: @unchecked Sendable {
             var arrivedViaGlide = (strokeIdx == 0 && glidedToOrigin)
             if strokeIdx > 0, natural, let prevEnd = previousStrokeEnd {
                 arrivedViaGlide = try glide(from: prevEnd, to: first, flags: flags, target: target,
-                                            seed: strokeIdx, began: began, pace: { usleep(glideStepUs) })
+                                            seed: strokeIdx, began: began, onGlidePoint: onGlidePoint,
+                                            pace: { usleep(glideStepUs) })
                 deadline = DispatchTime.now().uptimeNanoseconds
             }
             if !arrivedViaGlide {

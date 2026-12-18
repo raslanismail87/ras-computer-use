@@ -143,16 +143,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
     }
 
     private func permissionMissingDetail(in result: GoalResult) -> String? {
-        guard result.status == .failed || result.status == .needsHelp else { return nil }
-        if let range = result.summary.range(of: "permission missing:") {
-            return String(result.summary[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-        }
-        for step in result.steps {
-            if let range = step.outcome.range(of: "permission missing:") {
-                return String(step.outcome[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-            }
-        }
-        return nil
+        SharedPictureCapture.permissionMissingDetail(in: result)
     }
 
     private func doGoal(_ a: [String: JSONValue], _ context: ToolCallContext) async -> ToolResult {
@@ -189,11 +180,6 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
 
     private struct ActOutcome: Sendable {
         var result: GoalResult
-        var image: Data?
-        var visualDiff: VisualDiffSummary?
-    }
-
-    private struct PictureOutcome: Sendable {
         var image: Data?
         var visualDiff: VisualDiffSummary?
     }
@@ -263,48 +249,25 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
     }
 
     /// The longest a result waits for its picture.
-    static let pictureMs = 4_000
+    static let pictureMs = SharedPictureCapture.defaultTimeoutMs
 
     private func captureAfterPicture(appName: String?, mode: ImageMode, roi: ToolCatalog.RegionSpec?,
-                                     baseline: VisualDiffBaseline?, allowanceMs: Int, engine: TaskEngine) async -> PictureOutcome {
-        let safety = engine.safety
-        let outcome: PictureOutcome? = await bounded(ms: allowanceMs) {
-            guard let target = try? await desktop.resolveApp(appName),
-                  AppAccess.refusal(target, safety: safety) == nil else {
-                return PictureOutcome(image: nil, visualDiff: nil)
+                                     baseline: VisualDiffBaseline?, allowanceMs: Int, engine: TaskEngine) async -> SharedPictureCapture.Outcome {
+        await SharedPictureCapture.captureAfterPicture(
+            desktop: desktop,
+            appName: appName,
+            mode: mode,
+            roi: roi,
+            baselineWindowId: baseline?.windowId,
+            allowanceMs: allowanceMs,
+            engine: engine,
+            captureVisualDiff: { target, windowId, canvasFrame, diffMode, windowROI, quality in
+                try await desktop.captureVisualDiff(
+                    baseline: baseline, app: target, windowId: windowId,
+                    canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality
+                )
             }
-            let activeCanvas = engine.lastCanvas(target)
-            let windowROI: ScreenRect? = roi.map { spec in
-                if spec.inCanvas, let canvas = activeCanvas {
-                    return Self.clampNormalizedRect(canvas.windowNormalized(fromCanvasRect: spec.rect))
-                }
-                return spec.rect
-            }
-            switch mode {
-            case .none:
-                return PictureOutcome(image: nil, visualDiff: nil)
-            case .full:
-                let jpeg = try? await self.windowJPEG(target)
-                return PictureOutcome(image: jpeg, visualDiff: nil)
-            case .diff, .canvas, .roi:
-                let afterWindowId = await focusedWindowId(target) ?? baseline?.windowId
-                if let diffOut = try? await desktop.captureVisualDiff(
-                    baseline: baseline,
-                    app: target,
-                    windowId: afterWindowId,
-                    canvasFrame: activeCanvas,
-                    mode: mode,
-                    roi: windowROI,
-                    quality: 0.8
-                ) {
-                    let summary: VisualDiffSummary? = (mode == .diff) ? diffOut.summary : nil
-                    let jpeg: Data? = (summary?.omittedImage == true) ? nil : diffOut.jpeg
-                    return PictureOutcome(image: jpeg, visualDiff: summary)
-                }
-                return PictureOutcome(image: nil, visualDiff: nil)
-            }
-        }
-        return outcome ?? PictureOutcome(image: nil, visualDiff: nil)
+        )
     }
 
     /// The result as text and data. A run that stopped short gets a picture of the app's focused window so the host can
@@ -321,15 +284,10 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
 
     /// A JPEG of the app's window (the focused one unless `windowId` names another), at most about 1.2 megapixels.
     func windowJPEG(_ app: AppRef, windowId: UInt32? = nil, maxSide: Int? = nil) async throws -> Data {
-        let id: UInt32?
-        if let windowId { id = windowId } else { id = await focusedWindowId(app) }
-        let cap = try await desktop.capture(.window(app, windowId: id))
-        return try encodeWindowJPEG(cap, maxSide: maxSide)
+        try await SharedPictureCapture.windowJPEG(desktop: desktop, app: app, windowId: windowId, maxSide: maxSide)
     }
 
     func encodeWindowJPEG(_ cap: CapturedImage, maxSide: Int? = nil) throws -> Data {
-        let scale = min(1, (1_200_000 / Double(max(1, cap.width * cap.height))).squareRoot())
-        let side = maxSide ?? Int(Double(max(cap.width, cap.height)) * scale)
-        return try desktop.encodeJPEG(cap, maxSide: side, quality: 0.8)
+        try SharedPictureCapture.encodeWindowJPEG(desktop: desktop, cap: cap, maxSide: maxSide)
     }
 }

@@ -943,13 +943,15 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         }
     }
 
+    /// Detected main-display refresh rate in Hz (falls back to 60 Hz when headless/unavailable).
+    public static var displayRefreshRateHz: Double { EventPoster.displayRefreshRateHz }
+
+    /// Display-refresh-aligned interval between delivered stroke points, in seconds.
+    public var preferredStrokeInterval: Double { Double(EventPoster.strokePacingMicros) / 1_000_000.0 }
+
     /// Whether `el` is a compact interactive unlabeled AX control eligible for an amber `[e#]` overlay badge.
     public static func isCompactUnlabeledControl(_ el: UIElement) -> Bool {
-        guard !el.ref.isEmpty, el.isInteractive, let f = el.frame,
-              f.width >= 6, f.width <= 260, f.height >= 6, f.height <= 68 else { return false }
-        let hasLabel = !(el.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let hasText = !(el.visibleText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        return !hasLabel && !hasText
+        el.isCompactUnlabeledControl
     }
 
     /// AX element frames on `windowRef` that suppress overlapping `m#` marks: only elements carrying a

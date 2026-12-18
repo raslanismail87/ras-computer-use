@@ -112,4 +112,121 @@ import Testing
             _ = try GoalArguments.goal(["goal": .string("x"), "attention": .string("invalid")])
         }
     }
+
+    private final class DummyWatch: RegionWatch {
+        func wait(for signal: RegionSignal, quietMs: Int, timeoutMs: Int) async -> Bool { false }
+        func stop() async {}
+    }
+
+    private final class LookFakeDesktop: DesktopIO, @unchecked Sendable {
+        let app = AppRef(name: "Sketch", bundleId: "com.example.sketch", pid: 42)
+        let snap: Snapshot
+        let lock = NSLock()
+        var lastSnapshotOptions: SnapshotOptions?
+        var captureError: Error?
+
+        init() {
+            let win = WindowInfo(ref: "w1", title: "Artboard", role: "AXWindow",
+                                 frame: ScreenRect(x: 0, y: 0, width: 1000, height: 800),
+                                 isMain: true, isFocused: true, windowId: 7)
+            let btn = UIElement(ref: "e1", role: "AXButton", title: "Brush",
+                                frame: ScreenRect(x: 20, y: 20, width: 60, height: 24),
+                                actions: ["AXPress"], windowRef: "w1")
+            self.snap = Snapshot(id: 1, app: app, windows: [win], elements: [btn], focusedRef: nil, truncated: false, durationMs: 1)
+        }
+
+        func frontmostApp() async -> AppRef? { app }
+        func resolveApp(_ query: String?) async throws -> AppRef { app }
+        func launch(_ query: String) async throws -> AppRef { app }
+        func activate(_ app: AppRef) async throws {}
+        func snapshot(_ app: AppRef, options: SnapshotOptions) async throws -> Snapshot {
+            lock.withLock { lastSnapshotOptions = options }
+            return snap
+        }
+        func menuIndex(_ app: AppRef) async throws -> [MenuCommand] { [] }
+        func capture(_ target: CaptureTarget) async throws -> CapturedImage {
+            if let err = lock.withLock({ captureError }) { throw err }
+            return CapturedImage(width: 10, height: 10, pixels: [], origin: ScreenPoint(x: 0, y: 0), scale: 1.0)
+        }
+        func encodeJPEG(_ image: CapturedImage, maxSide: Int, quality: Double) throws -> Data { Data([0xFF, 0xD8]) }
+        func ocr(_ region: ScreenRect, in app: AppRef?) async throws -> [TextBox] { [] }
+        func events(for app: AppRef) async -> AsyncStream<UIEvent> { AsyncStream { $0.finish() } }
+        func watchRegion(_ rect: ScreenRect) async throws -> any RegionWatch { DummyWatch() }
+        func perform(_ action: PrimitiveAction, on app: AppRef, preference: DeliveryPreference) async throws -> ActionOutcome {
+            ActionOutcome(mode: .accessibility, durationMs: 1)
+        }
+        func fileExists(_ path: String) -> Bool { false }
+    }
+
+    @Test func sharedLookExecutorEnforcesCompareExclusionAndDefersNoteShown() async throws {
+        let fake = LookFakeDesktop()
+        let shown = TaskEngine.ShownStates()
+        let engine = TaskEngine(desktop: fake, planner: nil, shown: shown)
+
+        func makeOpts(disclosure: DisclosurePolicy = .full) -> SharedLookExecutor.Options {
+            SharedLookExecutor.Options(
+                allowCompare: false,
+                keyFiles: { [] },
+                disclosure: disclosure,
+                answerQuery: { _, _ in nil },
+                captureRegionZoom: { _, _, rect, _, _ in
+                    (CapturedImage(width: 10, height: 10, pixels: [], origin: ScreenPoint(x: 0, y: 0), scale: 1.0),
+                     ScreenRect(x: 0, y: 0, width: 1000, height: 800), rect)
+                },
+                permissionMissing: { detail, _ in .text("missing: \(detail)", isError: true) },
+                budgetRange: 200...12_000
+            )
+        }
+
+        // Host-scoped file exclusion rejects `compare` when `allowCompare == false`.
+        let cmpRes = try await SharedLookExecutor.run(
+            desktop: fake, engine: engine,
+            arguments: ["compare": .string("/tmp/ref.png")],
+            options: makeOpts()
+        )
+        #expect(cmpRes.isError && cmpRes.text.contains("host-scoped file exclusion"))
+        #expect(shown.lastRecord(for: fake.app.pid) == nil)
+
+        // Structural disclosure rejects `look(query:)`.
+        let structRes = try await SharedLookExecutor.run(
+            desktop: fake, engine: engine,
+            arguments: ["query": .string("what tool is selected?")],
+            options: makeOpts(disclosure: .structural)
+        )
+        #expect(structRes.isError && structRes.text.contains("structural"))
+        #expect(shown.lastRecord(for: fake.app.pid) == nil)
+
+        // P0-06: Explicit `image: true` failing with `permissionMissing` must NOT advance `ShownStates`.
+        fake.lock.withLock { fake.captureError = DesktopError.permissionMissing("screen recording") }
+        await #expect(throws: DesktopError.self) {
+            _ = try await SharedLookExecutor.run(
+                desktop: fake, engine: engine,
+                arguments: ["image": .bool(true)],
+                options: makeOpts()
+            )
+        }
+        #expect(shown.lastRecord(for: fake.app.pid) == nil)
+
+        // Implicit image (`region`) absorbs `permissionMissing` into `(no picture:` and records shown state,
+        // while `focused_only: true` propagates `allWindows: false`.
+        let regRes = try await SharedLookExecutor.run(
+            desktop: fake, engine: engine,
+            arguments: ["region": .string("0,0,0.5,0.5"), "focused_only": .bool(true), "find": .string("Brush")],
+            options: makeOpts()
+        )
+        #expect(!regRes.isError)
+        #expect(regRes.text.contains("Brush") && regRes.text.contains("(no picture:"))
+        #expect(fake.lock.withLock { fake.lastSnapshotOptions }?.allWindows == false)
+        let rec = try #require(shown.lastRecord(for: fake.app.pid))
+        #expect(rec.refs.contains("e1") && rec.options.allWindows == false)
+
+        // `query` zero-key fallback returns the observation cleanly when `answerQuery` returns `nil`.
+        fake.lock.withLock { fake.captureError = nil }
+        let qRes = try await SharedLookExecutor.run(
+            desktop: fake, engine: engine,
+            arguments: ["query": .string("find brush"), "need": .string("controls")],
+            options: makeOpts()
+        )
+        #expect(!qRes.isError && qRes.text.contains("no model key configured"))
+    }
 }

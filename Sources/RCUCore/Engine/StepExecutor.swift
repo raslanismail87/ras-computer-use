@@ -71,6 +71,7 @@ extension TaskEngine {
         run.stepBackgroundKinds = []
         run.stepEffectShown = false
         run.lastResolvedLabel = nil
+        run.lastDrawStrokeCount = nil
         let t0 = DispatchTime.now()
         var resolved: ResolvedTarget?
         var destination: ResolvedTarget?
@@ -181,7 +182,8 @@ extension TaskEngine {
         func record(_ outcome: String, _ mode: DeliveryMode?, effectState: EffectState? = nil) {
             let finalOutcome = healAuditNote.map { "\(outcome) (\($0))" } ?? outcome
             run.records.append(StepRecord(id: step.id, description: PlanDSL_describe(step), outcome: finalOutcome, mode: mode,
-                                          resolvedVia: resolved?.via, ms: ms(t0), effectState: effectState))
+                                          resolvedVia: resolved?.via, ms: ms(t0), effectState: effectState,
+                                          strokeCount: step.action == .draw ? run.lastDrawStrokeCount : nil))
             run.comparables[run.records.count - 1] = Self.comparable(step, target: actedOn(step.target, resolved), destination: actedOn(step.to, destination))
         }
         /// What a step's target resolved to on the screen it acted on.
@@ -1890,7 +1892,9 @@ extension TaskEngine {
             run.stale = true
             return .accessibility
         case .draw:
-            let (clamped, options) = try Self.drawing(step, resolved: resolved, in: run.snapshot, planning: run.planningSnapshot, strokes: strokes)
+            let (clamped, options) = try Self.drawing(step, resolved: resolved, in: run.snapshot, planning: run.planningSnapshot,
+                                                      strokes: strokes, eventInterval: desktop.preferredStrokeInterval)
+            run.lastDrawStrokeCount = clamped.count
             // When caller leaves `speed` at default, pass `pacingMicros: nil` so the display's native refresh pacing
             // (`EventPoster.strokePacingMicros`, ~8.9 ms @ 120 Hz ProMotion) governs instead of a 12 ms clamp.
             let pacingMicros: Int? = step.options?["speed"] != nil ? Int((options.eventInterval * 1_000_000).rounded()) : nil

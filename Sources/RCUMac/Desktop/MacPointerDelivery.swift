@@ -548,9 +548,11 @@ extension MacDesktop {
         }
         defer { StageHub.shared.finishForegroundGesture() }
         let onStrokeStart = Self.stageStrokeEmitter(for: action, background: false, windowId: shownWindow)
+        let onGlidePoint = Self.stageGlideEmitter(windowId: shownWindow)
         Self.emitStagePointer(action, background: false, windowId: shownWindow, emitDraw: onStrokeStart == nil)
         try await EventPoster.shared.run(validate: { try Self.validatePointer(points, app: app, window: window) }) { poster in
-            try Self.deliver(action, poster: poster, target: .hid, windowId: nil, dragFeedback: dragFeedback, onStrokeStart: onStrokeStart)
+            try Self.deliver(action, poster: poster, target: .hid, windowId: nil, dragFeedback: dragFeedback,
+                             onGlidePoint: onGlidePoint, onStrokeStart: onStrokeStart)
         }
         return ActionOutcome(mode: .foreground, durationMs: elapsed())
     }
@@ -563,6 +565,13 @@ extension MacDesktop {
             if p.y < minY { minY = p.y }; if p.y > maxY { maxY = p.y }
         }
         return ScreenRect(x: minX - pad, y: minY - pad, width: max(2, maxX - minX + pad * 2), height: max(2, maxY - minY + pad * 2))
+    }
+
+    private static func stageGlideEmitter(windowId: CGWindowID?) -> (@Sendable (ScreenPoint) -> Void)? {
+        guard StageHub.shared.hasSink, let gen = OperationContext.current?.generation else { return nil }
+        return { pt in
+            StageHub.shared.emit(.pointerMove(opGen: gen, point: pt, background: false, windowId: windowId))
+        }
     }
 
     private static func stageStrokeEmitter(for action: PrimitiveAction, background: Bool, windowId: CGWindowID?) -> (@Sendable (Stroke) -> Void)? {
@@ -823,16 +832,17 @@ extension MacDesktop {
     private static func deliver(_ action: PrimitiveAction, poster: EventPoster, target: EventPoster.Target, windowId: CGWindowID?,
                                 dragFeedback: EventPoster.DragFeedback? = nil,
                                 drawFeedback: EventPoster.DrawFeedback? = nil,
+                                onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
                                 onStrokeStart: (@Sendable (Stroke) -> Void)? = nil) throws {
         switch action {
         case .click(let p, let button, let count, let mods):
-            try poster.click(p, button: button, count: count, modifiers: Set(mods), target: target, windowId: windowId)
+            try poster.click(p, button: button, count: count, modifiers: Set(mods), target: target, windowId: windowId, onGlidePoint: onGlidePoint)
         case .drag(let points, let pacing, let button, let mods):
-            try poster.drag(points, pacingMicros: pacing, button: button, modifiers: Set(mods), target: target, windowId: windowId, feedback: dragFeedback)
+            try poster.drag(points, pacingMicros: pacing, button: button, modifiers: Set(mods), target: target, windowId: windowId, feedback: dragFeedback, onGlidePoint: onGlidePoint)
         case .draw(let strokes, let pacing, let mods):
-            try poster.draw(strokes, pacingMicros: pacing, modifiers: Set(mods), target: target, windowId: windowId, feedback: drawFeedback, onStrokeStart: onStrokeStart)
+            try poster.draw(strokes, pacingMicros: pacing, modifiers: Set(mods), target: target, windowId: windowId, feedback: drawFeedback, onGlidePoint: onGlidePoint, onStrokeStart: onStrokeStart)
         case .hover(let p, let dwell):
-            try poster.move(p, target: target)
+            try poster.move(p, target: target, onGlidePoint: onGlidePoint)
             if dwell > 0 { usleep(UInt32(dwell) * 1000) }
         case .scroll(let p, let dx, let dy, let mods):
             try poster.scroll(p, dx: dx, dy: dy, modifiers: Set(mods), target: target, windowId: windowId)
