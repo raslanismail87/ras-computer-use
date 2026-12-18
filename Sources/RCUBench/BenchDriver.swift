@@ -4,6 +4,24 @@ import RCUCore
 /// What `rcu` is given for a task: the goal for `do`, or the program for `act` that knows the task's geometry and so
 /// sees perfectly. The oracle shows what input delivery and timing alone allow.
 public enum BenchDriver {
+    public struct PredictiveOracle: Sendable {
+        public private(set) var lagSec: Double
+
+        public init(estimatedLagSec: Double = 0.05) {
+            lagSec = max(0, estimatedLagSec)
+        }
+
+        public mutating func observe(plannedAt: Double, downAt: Double) {
+            let lag = downAt - plannedAt
+            guard lag.isFinite, lag >= 0 else { return }
+            lagSec += 0.35 * (lag - lagSec)
+        }
+
+        public func click(_ chase: BenchTask.Chase, at time: Double) -> Program {
+            BenchDriver.click(at: chase.position(at: time + lagSec))
+        }
+    }
+
     public static let canvasTarget = "@AXGroup\"Canvas\""
 
     public struct Program: Sendable, Hashable {

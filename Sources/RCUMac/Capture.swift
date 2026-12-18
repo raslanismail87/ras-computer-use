@@ -901,7 +901,8 @@ public enum VisualDiffEngine {
         canvasFrame: CanvasFrame?,
         mode: ImageMode,
         roi: ScreenRect? = nil,
-        quality: Double = 0.8
+        quality: Double = 0.8,
+        measurement: ActCapture.StrokeMeasurement? = nil
     ) throws -> (summary: VisualDiffSummary, jpeg: Data?) {
         let w = before.width
         let h = before.height
@@ -913,6 +914,16 @@ public enum VisualDiffEngine {
         let afterMatched: CapturedImage = (after.width == w && after.height == h)
             ? after
             : scaleRGBA(after, toWidth: w, height: h)
+
+        if let measurement {
+            var aligned = afterMatched
+            if abs(aligned.scale - before.scale) < 1e-9 { aligned.scale = before.scale }
+            if let rect = canvasFrame?.normalizedRect {
+                measurement.record(before: cropNormalized(before, rect: rect), after: cropNormalized(aligned, rect: rect))
+            } else {
+                measurement.record(before: before, after: aligned)
+            }
+        }
 
         let totalPixels = w * h
         var diffMask = [UInt8](repeating: 0, count: totalPixels)

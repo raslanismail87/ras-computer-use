@@ -1,5 +1,21 @@
 import Foundation
 
+struct BenchConfiguration: Codable {
+    let bench: String
+    let glideEnabled: Bool
+    let kernel: String
+
+    init(environment: [String: String] = ProcessInfo.processInfo.environment) {
+        bench = environment["RCU_BENCH"] ?? "unset"
+        glideEnabled = bench != "1" && environment["CI"] == nil && environment["RCU_HUMAN_GLIDE"] != "0"
+        kernel = environment["RCU_KERNEL"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "portable"
+    }
+
+    var header: String {
+        "RCU_BENCH=\(bench) glide=\(glideEnabled ? "enabled" : "disabled") RCU_KERNEL=\(kernel)"
+    }
+}
+
 /// A long-lived `rcu mcp`, called the way a host calls it: one server for the whole run, so its warm state (the model
 /// connection, a window's capture stream, the app it keeps key) carries from one call to the next.
 final class MCPClient: @unchecked Sendable {

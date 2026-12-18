@@ -40,7 +40,8 @@ extension MacDesktop {
             }
             guard let f = AX.frame(el) else { throw DesktopError.unsupported("element has no press action and no frame") }
             return try await pointer(.click(f.center, button: .left, count: 1, modifiers: []), app: app, preference: preference,
-                                     window: window ?? AX.element(el, kAXWindowAttribute).flatMap { AX.windowId($0) }, start: start)
+                                     window: window ?? AX.element(el, kAXWindowAttribute).flatMap { AX.windowId($0) }, start: start,
+                                     targetSize: min(f.width, f.height))
         case .setValue(let h, let value) where (try? element(h)).flatMap({ AX.string($0, kAXRoleAttribute) }) == "AXPopUpButton":
             let el = try element(h)
             return try await choosePopupItem(value, in: el, app: app, preference: preference, window: window, start: start)
@@ -295,7 +296,7 @@ extension MacDesktop {
             }
             return done(frontmost ? .accessibility : .foreground, note: note + " (revalidated by opening the menu)")
         case .click, .drag, .draw, .hover, .scroll:
-            return try await pointer(action, app: app, preference: preference, window: window, start: start)
+            return try await pointer(action, app: app, preference: preference, window: window, start: start, targetSize: DeliveryHints.targetSize)
         case .paste(let text):
             let pasteFocusedEl = AX.element(AX.app(app.pid), kAXFocusedUIElementAttribute)
             if let pasteFocusedEl, Self.isSecureField(pasteFocusedEl) { throw DesktopError.refused("will not paste into a secure (password) field") }
@@ -494,7 +495,7 @@ extension MacDesktop {
     }
 
     func pointer(_ action: PrimitiveAction, app: AppRef, preference: DeliveryPreference, window: UInt32?,
-                         start: DispatchTime) async throws -> ActionOutcome {
+                 start: DispatchTime, targetSize: Double? = nil) async throws -> ActionOutcome {
         func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6 }
         let points = Self.points(of: action)
         let kind = Self.pointerKind(action)
@@ -519,10 +520,10 @@ extension MacDesktop {
                 drawFeedback = nil
             }
             let unaddressedBefore = Background.unaddressedPosts
-            let onStrokeStart = Self.stageStrokeEmitter(for: action, background: true, windowId: target)
-            Self.emitStagePointer(action, background: true, windowId: target, emitDraw: onStrokeStart == nil)
+            let stage = PointerStage(background: true, windowId: target)
+            Self.emitStagePointer(action, background: true, windowId: target)
             let seen = try await inBackground(app, window: target, around: Self.sample(points), activate: makeKey, knownBounds: targetBounds) { poster, _ in
-                try Self.deliver(action, poster: poster, target: .process(app.pid), windowId: target, dragFeedback: dragFeedback, drawFeedback: drawFeedback, onStrokeStart: onStrokeStart)
+                try Self.deliver(action, poster: poster, target: .process(app.pid), windowId: target, dragFeedback: dragFeedback, drawFeedback: drawFeedback, stage: stage, targetSize: targetSize)
             }
             let unaddressed = Self.unaddressedNote(Background.unaddressedPosts - unaddressedBefore)
             if let unaddressed { Diagnostics.write("rcu: \(unaddressed) (\(app.name))\n") }
@@ -559,14 +560,13 @@ extension MacDesktop {
             await StageHub.shared.prepareForegroundGesture(env)
         }
         defer { StageHub.shared.finishForegroundGesture() }
-        let onStrokeStart = Self.stageStrokeEmitter(for: action, background: false, windowId: shownWindow)
+        let stage = PointerStage(background: false, windowId: shownWindow)
         let onGlidePoint = Self.stageGlideEmitter(windowId: shownWindow)
-        let onTipPoint = Self.stageGlideEmitter(windowId: shownWindow)
-        Self.emitStagePointer(action, background: false, windowId: shownWindow, emitDraw: onStrokeStart == nil)
+        Self.emitStagePointer(action, background: false, windowId: shownWindow)
         try await EventPoster.shared.run(validate: { try Self.validatePointer(points, app: app, window: window) }) { poster in
             try Self.deliver(action, poster: poster, target: .hid, windowId: nil, warmForeground: wasInFront,
-                             dragFeedback: dragFeedback, onGlidePoint: onGlidePoint, onTipPoint: onTipPoint,
-                             onStrokeStart: onStrokeStart)
+                             dragFeedback: dragFeedback, onGlidePoint: onGlidePoint,
+                             stage: stage, targetSize: targetSize)
         }
         return ActionOutcome(mode: .foreground, durationMs: elapsed())
     }
@@ -588,26 +588,27 @@ extension MacDesktop {
         }
     }
 
-    private static func stageStrokeEmitter(for action: PrimitiveAction, background: Bool, windowId: CGWindowID?) -> (@Sendable (Stroke) -> Void)? {
-        guard case .draw = action, StageHub.shared.hasSink, let gen = OperationContext.current?.generation else { return nil }
-        return { s in
-            guard !s.points.isEmpty else { return }
-            StageHub.shared.emit(.pointerDraw(opGen: gen, points: s.points, pressures: s.pressures, background: background, windowId: windowId))
+    private struct PointerStage: Sendable {
+        let generation: UInt64
+        let background: Bool
+        let windowId: CGWindowID?
+
+        init?(background: Bool, windowId: CGWindowID?) {
+            guard StageHub.shared.hasSink, let gen = OperationContext.current?.generation else { return nil }
+            self.generation = gen
+            self.background = background
+            self.windowId = windowId
+        }
+
+        func stroke(_ phase: StageEvent.StrokePhase, _ point: ScreenPoint, _ pressure: Double?) {
+            StageHub.shared.emit(.pointerDraw(opGen: generation, phase: phase, point: point, pressure: pressure,
+                                              background: background, windowId: windowId))
         }
     }
 
-    private static func emitStagePointer(_ action: PrimitiveAction, background: Bool, windowId: CGWindowID?, emitDraw: Bool = true) {
+    private static func emitStagePointer(_ action: PrimitiveAction, background: Bool, windowId: CGWindowID?) {
         guard StageHub.shared.hasSink, let gen = OperationContext.current?.generation else { return }
         switch action {
-        case .click(let pt, let button, let count, _):
-            StageHub.shared.emit(.pointerClick(opGen: gen, point: pt, button: button, count: count, background: background, windowId: windowId))
-        case .drag(let pts, _, _, _):
-            if !pts.isEmpty { StageHub.shared.emit(.pointerDrag(opGen: gen, points: pts, background: background, windowId: windowId)) }
-        case .draw(let strokes, _, _):
-            guard emitDraw else { return }
-            for s in strokes where !s.points.isEmpty {
-                StageHub.shared.emit(.pointerDraw(opGen: gen, points: s.points, pressures: s.pressures, background: background, windowId: windowId))
-            }
         case .hover(let pt, _):
             StageHub.shared.emit(.pointerMove(opGen: gen, point: pt, background: background, windowId: windowId))
         case .scroll(let pt, let dx, let dy, _):
@@ -864,15 +865,19 @@ extension MacDesktop {
                                 dragFeedback: EventPoster.DragFeedback? = nil,
                                 drawFeedback: EventPoster.DrawFeedback? = nil,
                                 onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
-                                onTipPoint: (@Sendable (ScreenPoint) -> Void)? = nil,
-                                onStrokeStart: (@Sendable (Stroke) -> Void)? = nil) throws {
+                                stage: PointerStage?, targetSize: Double?) throws {
         switch action {
         case .click(let p, let button, let count, let mods):
-            try poster.click(p, button: button, count: count, modifiers: Set(mods), target: target, windowId: windowId, onGlidePoint: onGlidePoint)
+            try poster.click(p, button: button, count: count, modifiers: Set(mods), target: target, windowId: windowId,
+                             targetSize: targetSize, onDown: {
+                guard let stage else { return }
+                StageHub.shared.emit(.pointerClick(opGen: stage.generation, point: p, button: button, count: count,
+                                                   background: stage.background, windowId: stage.windowId))
+            }, onGlidePoint: onGlidePoint)
         case .drag(let points, let pacing, let button, let mods):
-            try poster.drag(points, pacingMicros: pacing, button: button, modifiers: Set(mods), target: target, windowId: windowId, feedback: dragFeedback, onGlidePoint: onGlidePoint, onTipPoint: onTipPoint)
+            try poster.drag(points, pacingMicros: pacing, button: button, modifiers: Set(mods), target: target, windowId: windowId, feedback: dragFeedback, onGlidePoint: onGlidePoint, onStrokeEvent: stage?.stroke)
         case .draw(let strokes, let pacing, let mods):
-            try poster.draw(strokes, pacingMicros: pacing, modifiers: Set(mods), target: target, windowId: windowId, warmForeground: warmForeground, feedback: drawFeedback, onGlidePoint: onGlidePoint, onTipPoint: onTipPoint, onStrokeStart: onStrokeStart)
+            try poster.draw(strokes, pacingMicros: pacing, modifiers: Set(mods), target: target, windowId: windowId, warmForeground: warmForeground, feedback: drawFeedback, onGlidePoint: onGlidePoint, onStrokeEvent: stage?.stroke)
         case .hover(let p, let dwell):
             try poster.move(p, target: target, onGlidePoint: onGlidePoint)
             if dwell > 0 { usleep(UInt32(dwell) * 1000) }

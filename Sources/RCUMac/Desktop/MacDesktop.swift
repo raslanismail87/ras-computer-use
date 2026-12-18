@@ -827,13 +827,27 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
     }
 
     public func compareImage(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String]) async throws -> VisualComparison {
+        try await compare(windowId: windowId, normalizedRect: normalizedRect, referencePath: referencePath, keyFiles: keyFiles,
+                          referenceROI: nil, preview: false, grid: false, flipHorizontal: false).comparison
+    }
+
+    public func comparePreview(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String],
+                               referenceROI: ScreenRect?, grid: Bool, flipHorizontal: Bool) async throws -> (comparison: VisualComparison, jpeg: Data?) {
+        try await compare(windowId: windowId, normalizedRect: normalizedRect, referencePath: referencePath, keyFiles: keyFiles,
+                          referenceROI: referenceROI, preview: true, grid: grid, flipHorizontal: flipHorizontal)
+    }
+
+    private func compare(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String],
+                         referenceROI: ScreenRect?, preview: Bool, grid: Bool, flipHorizontal: Bool) async throws -> (comparison: VisualComparison, jpeg: Data?) {
         guard allowReferenceImageReads else {
             throw DesktopError.refused("reference-image comparisons (`visual_match`) are disabled on this kernel boundary; use RCU_KERNEL=portable")
         }
         try ensureScreenRecording()
         let effectiveKeyFiles = keyFiles + (protectedKeyFilesProvider?() ?? [])
         return try await bounded(ms: 4000, "visual image comparison") {
-            try await VisionPerception.compareImage(windowId: windowId, normalizedRect: normalizedRect, referencePath: referencePath, keyFiles: effectiveKeyFiles)
+            try await VisionPerception.compareCapture(windowId: windowId, normalizedRect: normalizedRect, referencePath: referencePath,
+                                                       keyFiles: effectiveKeyFiles, referenceROI: referenceROI, preview: preview,
+                                                       grid: grid, flipHorizontal: flipHorizontal)
         }
     }
 
@@ -863,7 +877,8 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
         mode: ImageMode,
         roi: ScreenRect? = nil,
         quality: Double = 0.8,
-        cursorPoint: ScreenPoint? = nil
+        cursorPoint: ScreenPoint? = nil,
+        measurement: ActCapture.StrokeMeasurement? = nil
     ) async throws -> (summary: VisualDiffSummary, jpeg: Data?) {
         if mode == .none {
             return (VisualDiffSummary(changedFraction: 0, changedPixels: 0, meanDeltaE: 0, omittedImage: true, cropped: false), nil)
@@ -900,7 +915,8 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             if let base = baseline {
                 return try VisualDiffEngine.computeVisualDiff(
                     before: base.image, after: after, windowFrame: winRect,
-                    canvasFrame: canvasFrame, mode: mode, roi: roi, quality: quality
+                    canvasFrame: canvasFrame, mode: mode, roi: roi, quality: quality,
+                    measurement: native.windowId == base.windowId && winRect == base.windowFrame ? measurement : nil
                 )
             }
             // No baseline available (e.g. mode == .canvas/.roi/.full or newly opened window): encode directly.

@@ -79,6 +79,15 @@ Codex caches plugin files. After rebuilding, remove and add the plugin again to 
 | `decompose_image` | On-demand. Deterministically decompose a local reference image into `$ref` SVG/polyline strokes and perceptual color layers with interior fill seeds (`lineart`, `contours`) via Apple Vision with no API key. |
 | `job` | On-demand. Wait for, inspect, or cancel long-running work. |
 
+On the portable backend, `look(compare: "/absolute/reference.png")` returns scores and one JPEG with the reference
+on the left and the live canvas on the right. A `canvas:` region crops both images to the same fractions.
+`flip_h` mirrors each view for display. Scores and coordinates stay unflipped.
+
+After a single stroke, `act(image: "diff")` or a critic with a clean image pair can report a `mark:` line.
+The signed endpoint offset points from the nearest deposited pixel toward the intended endpoint, in screen points.
+Coverage and spill use a 6 pt corridor. These measurements never trigger undo. Text-only results also expose
+`stroke_residual` in structured content. Stage shows the posted stroke as it grows and fades it after lift.
+
 ### The host's loop
 
 ```

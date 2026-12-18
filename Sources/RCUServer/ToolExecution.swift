@@ -469,18 +469,27 @@ public enum SharedLookExecutor {
             canvasScene = nil
         }
 
+        var attachedJPEG: Data?
         var probeLines: [String] = []
         if let comparePath = lookOpts.compare {
             if let focusedId = focused {
                 let compareNorm = windowRegionRect ?? activeCanvas?.normalizedRect
                 do {
-                    let cmp = try await desktop.compareImage(
+                    let cmp = try await desktop.comparePreview(
                         windowId: focusedId,
                         normalizedRect: compareNorm,
                         referencePath: comparePath,
-                        keyFiles: execOpts.keyFiles()
+                        keyFiles: execOpts.keyFiles(), referenceROI: canvasRegionRect,
+                        grid: overlay == .canvasAndGrid || lookOpts.region != nil, flipHorizontal: lookOpts.flipHorizontal
                     )
-                    probeLines.append(GoalPresentation.compareLine(cmp))
+                    probeLines.append(GoalPresentation.compareLine(cmp.comparison))
+                    attachedJPEG = cmp.jpeg
+                    if attachedJPEG != nil {
+                        probeLines.append("REF | LIVE" + (lookOpts.flipHorizontal ? " (both flipped horizontally, coordinates unchanged)" : ""))
+                        if let windowRegionRect {
+                            probeLines.append(GoalPresentation.zoomRegionHeader(windowRect: windowRegionRect, canvasRect: canvasRegionRect, zoom: nil))
+                        }
+                    }
                 } catch let DesktopError.permissionMissing(detail) {
                     throw DesktopError.permissionMissing(detail)
                 } catch {
@@ -596,8 +605,7 @@ public enum SharedLookExecutor {
         // `overlay: "canvas"`, `probe`, `canvas_rect`, and `topology` stay text-only unless the caller asks for
         // `image: true`, `region`, `zoom`, or a drawn overlay (`grid`, `marks`, `canvas+grid`).
         let wantImage = a["image"]?.bool ?? (windowRegionRect != nil || lookOpts.zoom != nil || lookOpts.flipHorizontal || (overlay.map { $0 != .none && $0 != .canvas } ?? false))
-        var attachedJPEG: Data?
-        if wantImage {
+        if wantImage && attachedJPEG == nil {
             let effectiveOverlay: VisualOverlay = overlay ?? (!drawn.isEmpty ? .grid : .none)
             do {
                 var cap: CapturedImage

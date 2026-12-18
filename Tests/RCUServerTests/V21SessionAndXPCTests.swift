@@ -144,6 +144,14 @@ import Testing
             return snap
         }
         func menuIndex(_ app: AppRef) async throws -> [MenuCommand] { [] }
+        func comparePreview(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String],
+                            referenceROI: ScreenRect?, grid: Bool, flipHorizontal: Bool) async throws -> (comparison: VisualComparison, jpeg: Data?) {
+            #expect(windowId == 7)
+            #expect(normalizedRect == ScreenRect(x: 0.5, y: 0.25, width: 0.25, height: 0.25))
+            #expect(referenceROI == ScreenRect(x: 0.5, y: 0, width: 0.5, height: 0.5))
+            #expect(grid && flipHorizontal)
+            return (VisualComparison(score: 1, ssim: 1, edgeF1: 1, meanDeltaE: 0), Data([1, 2, 3]))
+        }
         func capture(_ target: CaptureTarget) async throws -> CapturedImage {
             if let err = lock.withLock({ captureError }) { throw err }
             return CapturedImage(width: 10, height: 10, pixels: [], origin: ScreenPoint(x: 0, y: 0), scale: 1.0)
@@ -156,6 +164,28 @@ import Testing
             ActionOutcome(mode: .accessibility, durationMs: 1)
         }
         func fileExists(_ path: String) -> Bool { false }
+    }
+
+    @Test func matchedVisualComparisonReturnsOnlyOneImage() async throws {
+        let fake = LookFakeDesktop()
+        let shown = TaskEngine.ShownStates()
+        let engine = TaskEngine(desktop: fake, planner: nil, shown: shown)
+        let canvas = CanvasFrame(kind: .explicit, windowId: 7, windowFrame: try #require(fake.snap.windows.first?.frame),
+                                 normalizedRect: ScreenRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5))
+        shown.recordShown(fake.snap, refs: [], canvas: canvas)
+        let options = SharedLookExecutor.Options(
+            allowCompare: true, keyFiles: { [] }, disclosure: .full,
+            captureRegionZoom: { _, _, _, _, _ in throw DesktopError.failed("unexpected second capture") },
+            permissionMissing: { _, _ in .text("missing", isError: true) }
+        )
+        let report = try await SharedLookExecutor.run(
+            desktop: fake, engine: engine,
+            arguments: ["compare": "/tmp/synthetic.png", "region": "canvas:0.5,0,0.5,0.5", "flip_h": true],
+            options: options
+        )
+        #expect(report.text.contains("REF | LIVE"))
+        #expect(report.content.count == 2)
+        #expect(report.content.last == .image(Data([1, 2, 3]), mimeType: "image/jpeg"))
     }
 
     @Test func sharedLookExecutorEnforcesCompareExclusionAndDefersNoteShown() async throws {

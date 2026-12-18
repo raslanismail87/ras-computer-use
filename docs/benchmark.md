@@ -37,6 +37,7 @@ instruction and the chase's hit count ("Hits: 2 of 5") are labels.
 | Mode | Drives `rcu` with | Measures |
 |---|---|---|
 | `oracle` (default) | `act` programs written from the task's geometry: a `draw` of the outline, a `drag` from handle to ring, and for the chase one `click` per call at the dot's position when the program is written. | Input delivery and latency, with perfect perception. The chase reports the click lag: the time from writing a click to the window handling it. |
+| `predictive-oracle` | Chase only. Aim at the exact bouncing trajectory one estimated click lag ahead. The estimate starts at 50 ms and updates after each observed down with an exponentially weighted moving average (35% new sample). | Compensated targeting with the same hit criteria. The final estimate and observed median use separate predictive metrics. |
 | `do` | `rcu do` on the command line, with the goal in words. | The whole engine: perception, planning, input and verification. Uses model calls. |
 
 Oracle calls go to one `rcu mcp` server for the whole run, as a host's calls do, so what the server keeps warm (a
@@ -44,6 +45,10 @@ window's capture stream, the app it keeps key) carries from one call to the next
 pays for starting that window's capture stream, and so does a click after the stream stopped for being idle.
 
 ## Output
+
+Run `rcu-bench run --mode predictive-oracle --tasks chase` to measure compensated targeting.
+The header and each trial record include the inherited `RCU_BENCH` setting, foreground glide setting and requested
+`RCU_KERNEL` mode. Background delivery never glides. The server log identifies the actual backend after any fallback.
 
 Each run writes to `~/Library/Logs/ras-computer-use/bench/<time>/` (or `--out`):
 

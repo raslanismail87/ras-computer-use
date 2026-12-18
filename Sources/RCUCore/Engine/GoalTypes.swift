@@ -223,6 +223,7 @@ public enum Verification: String, Codable, Sendable {
 
 public struct ActionExecution: Codable, Sendable {
     public var lastStrokeBounds: ScreenRect?
+    public var lastDrawIntendedPoints: [ScreenPoint]?
     public var executedDrawStrokeCount = 0
     public var executedOtherMutatingCount = 0
     public var lastDrawWindowId: UInt32?
@@ -256,6 +257,8 @@ public struct GoalResult: Codable, Sendable {
     /// Union bounding box (screen points) of `.draw` / `.drag` strokes only, so `act(image: "fovea")` focuses on painted work rather than toolbar clicks.
     public var strokeBounds: ScreenRect?
     public var execution: ActionExecution?
+    public var strokeResidual: StrokeResidual?
+    public var lastDrawIntendedPoints: [ScreenPoint]? { execution?.lastDrawIntendedPoints }
     public var lastStrokeBounds: ScreenRect? { execution?.lastStrokeBounds }
     public var executedDrawStrokeCount: Int { execution?.executedDrawStrokeCount ?? 0 }
     public var executedOtherMutatingCount: Int { execution?.executedOtherMutatingCount ?? 0 }

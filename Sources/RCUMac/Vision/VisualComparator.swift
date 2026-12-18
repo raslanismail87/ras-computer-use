@@ -12,13 +12,63 @@ extension VisionPerception {
     /// Captures `windowId` (cropped to `normalizedRect` when given), safely loads `referencePath`,
     /// and returns structural/perceptual similarity telemetry (`score`, `ssim`, `edgeF1`, `meanDeltaE`, `worstRegions`).
     static func compareImage(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String]) async throws -> VisualComparison {
+        try await compareCapture(windowId: windowId, normalizedRect: normalizedRect, referencePath: referencePath,
+                                 keyFiles: keyFiles, referenceROI: nil, preview: false, grid: false, flipHorizontal: false).comparison
+    }
+
+    static func compareCapture(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String],
+                               referenceROI: ScreenRect?, preview: Bool, grid: Bool, flipHorizontal: Bool) async throws -> (comparison: VisualComparison, jpeg: Data?) {
         let refData = try ReferenceDecomposer.loadSafeImageData(at: referencePath, keyFiles: keyFiles)
         guard let src = CGImageSourceCreateWithData(refData as CFData, nil),
               let refCG = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
             throw DesktopError.failed("compare: could not decode reference image at \(referencePath)")
         }
         let live = try await Capture.windowCGImage(windowId: windowId, maxSide: 1024, normalizedRect: normalizedRect)
-        return compareImages(live: live.cgImage, reference: refCG)
+        return try compareMatched(live: live.cgImage, reference: refCG, referenceROI: referenceROI,
+                                  preview: preview, grid: grid, flipHorizontal: flipHorizontal)
+    }
+
+    static func compareMatched(live: CGImage, reference: CGImage, referenceROI: ScreenRect?,
+                               preview: Bool = true, grid: Bool = false, flipHorizontal: Bool = false) throws -> (comparison: VisualComparison, jpeg: Data?) {
+        let ref: CGImage
+        if let roi = referenceROI {
+            let w = Double(reference.width), h = Double(reference.height)
+            let rect = CGRect(x: roi.x * w, y: roi.y * h, width: roi.width * w, height: roi.height * h)
+            guard let crop = reference.cropping(to: rect.integral) else { throw DesktopError.failed("invalid reference region") }
+            ref = crop
+        } else {
+            ref = reference
+        }
+        let metrics = compareImages(live: live, reference: ref)
+        guard preview else { return (metrics, nil) }
+        let factor = min(1.0, 511.0 / Double(live.width), 1024.0 / Double(live.height))
+        let w = max(1, Int((Double(live.width) * factor).rounded()))
+        let h = max(1, Int((Double(live.height) * factor).rounded()))
+        guard let ctx = CGContext(data: nil, width: 2 * w + 2, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { throw DesktopError.failed("could not create comparison preview") }
+        ctx.interpolationQuality = .high
+        ctx.setFillColor(gray: 0.5, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: ctx.width, height: h))
+        for (index, image) in [ref, live].enumerated() {
+            ctx.saveGState()
+            ctx.translateBy(x: CGFloat(index * (w + 2)), y: 0)
+            if flipHorizontal {
+                ctx.translateBy(x: CGFloat(w), y: 0)
+                ctx.scaleBy(x: -1, y: 1)
+            }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            if grid {
+                ctx.setFillColor(gray: 0.5, alpha: 0.35)
+                for i in 1...2 {
+                    ctx.fill(CGRect(x: w * i / 3, y: 0, width: 1, height: h))
+                    ctx.fill(CGRect(x: 0, y: h * i / 3, width: w, height: 1))
+                }
+            }
+            ctx.restoreGState()
+        }
+        guard let strip = ctx.makeImage() else { throw DesktopError.failed("could not render comparison preview") }
+        return (metrics, try Capture.jpeg(from: strip, quality: 0.92))
     }
 
     /// Deterministic pure-CoreGraphics structural and perceptual comparison between two `CGImage`s (`128×128` grid).

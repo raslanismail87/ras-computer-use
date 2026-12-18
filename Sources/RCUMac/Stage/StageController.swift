@@ -60,12 +60,39 @@ public final class StageController: NSObject, StageSink {
         var style: StageRenderSnapshot.RippleStyle
         var isBackground: Bool
     }
-    private struct ActiveTrail {
+    struct ActiveTrail {
         var points: [CGPoint]
         var pressures: [CGFloat]?
         var startedAt: CFTimeInterval
         var duration: CFTimeInterval
         var isBackground: Bool
+        var liveGeneration: UInt64?
+
+        static func update(_ trails: inout [Self], generation: UInt64, phase: StageEvent.StrokePhase,
+                           point: CGPoint, pressure: Double?, background: Bool, now: CFTimeInterval) {
+            if phase == .down {
+                trails.append(Self(points: [], pressures: pressure == nil ? nil : [], startedAt: now,
+                                   duration: 0.85, isBackground: background, liveGeneration: generation))
+            }
+            guard let i = trails.indices.last, trails[i].liveGeneration == generation else { return }
+            if phase == .up {
+                trails[i].liveGeneration = nil
+                trails[i].startedAt = now
+            } else if trails[i].points.last != point {
+                trails[i].points.append(point)
+                trails[i].pressures?.append(CGFloat(pressure ?? 1))
+            }
+        }
+
+        func snapshot(at now: CFTimeInterval) -> StageRenderSnapshot.Trail {
+            let alpha = liveGeneration == nil ? max(0, 1 - (now - startedAt) / duration) : 1
+            if points.count <= 96 {
+                return .init(points: points, pressures: pressures, alpha: alpha, isBackground: isBackground)
+            }
+            let indices = (0..<96).map { $0 * (points.count - 1) / 95 }
+            return .init(points: indices.map { points[$0] }, pressures: pressures.map { p in indices.map { p[$0] } },
+                         alpha: alpha, isBackground: isBackground)
+        }
     }
     private struct ActiveBracket {
         var rect: CGRect
@@ -124,7 +151,7 @@ public final class StageController: NSObject, StageSink {
     // MARK: - StageSink (callable from any thread/actor)
 
     nonisolated public func handle(_ event: StageEvent) {
-        Task { @MainActor [weak self] in
+        DispatchQueue.main.async { [weak self] in
             self?.process(event)
         }
     }
@@ -219,6 +246,10 @@ public final class StageController: NSObject, StageSink {
 
         case .operationEnded(let opGen):
             maxRetiredGen = max(maxRetiredGen, opGen)
+            for i in trails.indices where trails[i].liveGeneration == opGen {
+                trails[i].liveGeneration = nil
+                trails[i].startedAt = now
+            }
             if opGen >= activeOpGen {
                 isOperationActive = false
                 pendingPillShow = false
@@ -286,33 +317,20 @@ public final class StageController: NSObject, StageSink {
             }
             ensureDisplayLinkRunning()
 
-        case .pointerDraw(_, let pts, let pressures, let bg, let wid):
+        case .pointerDraw(let generation, let phase, let point, let pressure, let bg, let wid):
+            let tip = StageCoords.quartzToAppKit(point: point, primaryHeight: primaryH)
+            ActiveTrail.update(&trails, generation: generation, phase: phase, point: tip,
+                               pressure: pressure, background: bg, now: now)
             lastDeliveryWasBackground = bg
-            guard let first = pts.first, let last = pts.last else { return }
-            // Cap rendered polyline vertices for 120 Hz smoothness.
-            let strideStep = max(1, pts.count / 96)
-            var sampled: [CGPoint] = []
-            var sampledP: [CGFloat]? = pressures != nil ? [] : nil
-            for i in stride(from: 0, to: pts.count, by: strideStep) {
-                sampled.append(StageCoords.quartzToAppKit(point: pts[i], primaryHeight: primaryH))
-                if let pressures, i < pressures.count { sampledP?.append(CGFloat(pressures[i])) }
-            }
-            if let lastPt = pts.last {
-                let end = StageCoords.quartzToAppKit(point: lastPt, primaryHeight: primaryH)
-                if sampled.last != end { sampled.append(end) }
-            }
             ensureSurfacesVisible()
-            trails.append(ActiveTrail(points: sampled, pressures: sampledP, startedAt: now, duration: 0.85, isBackground: bg))
-            let start = StageCoords.quartzToAppKit(point: first, primaryHeight: primaryH)
-            let end = StageCoords.quartzToAppKit(point: last, primaryHeight: primaryH)
             if bg {
                 setGhostTargetWindow(wid)
-                if !hasGhost { spring.snap(to: start); hasGhost = true } else { spring.setTarget(end) }
+                spring.snap(to: tip)
+                hasGhost = true
                 ghostTargetAlpha = 1.0
                 ghostLastActiveAt = now
             } else {
-                // Anchor halo at stroke start so live tip updates track the real brush head instead of snapping to the end.
-                haloPos = start
+                haloPos = tip
                 haloExpiresAt = now + 0.65
             }
             ensureDisplayLinkRunning()
@@ -568,11 +586,8 @@ public final class StageController: NSObject, StageSink {
             StageRenderSnapshot.Ripple(center: $0.center, progress: CGFloat((now - $0.startedAt) / $0.duration), style: $0.style, isBackground: $0.isBackground)
         }
 
-        trails.removeAll { now - $0.startedAt >= $0.duration }
-        snap.trails = trails.map {
-            let p = CGFloat((now - $0.startedAt) / $0.duration)
-            return StageRenderSnapshot.Trail(points: $0.points, pressures: $0.pressures, alpha: max(0, 1.0 - p), isBackground: $0.isBackground)
-        }
+        trails.removeAll { $0.liveGeneration == nil && now - $0.startedAt >= $0.duration }
+        snap.trails = trails.map { $0.snapshot(at: now) }
 
         brackets.removeAll { now - $0.startedAt >= $0.duration }
         snap.brackets = brackets.map {

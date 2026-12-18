@@ -6,6 +6,7 @@ import RCUCore
 enum BenchMode: String, ExpressibleByArgument, Codable, CaseIterable {
     /// `rcu act` with programs that know the task's geometry: perfect, instant perception.
     case oracle
+    case predictiveOracle = "predictive-oracle"
     /// `rcu do` with the goal in words: the engine has to find everything on the screen.
     case goal = "do"
 }
@@ -26,6 +27,7 @@ struct TrialRecord: Codable {
     var level: Int
     var seed: UInt64
     var mode: BenchMode
+    var configuration: BenchConfiguration
     var passed: Bool
     var headline: String
     var metrics: [String: Double]
@@ -37,10 +39,10 @@ struct TrialRecord: Codable {
 
 struct Run: AsyncParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Run tasks against rcu and score what the task window received.")
-    @Option(help: "Tasks, comma separated: trace, drag, chase, scene, regions.") var tasks = "trace,drag,chase"
+    @Option(help: "Tasks, comma separated: trace, drag, chase, scene, regions.") var tasks: String?
     @Option(help: "Levels, comma separated (default: every level of each task).") var levels: String?
     @Option(help: "Seeds, comma separated.") var seeds = "1"
-    @Option(help: "oracle (act with the task's geometry) or do (the goal in words).") var mode: BenchMode = .oracle
+    @Option(help: "oracle (default), predictive-oracle (chase only), or do (the goal in words).") var mode: BenchMode = .oracle
     @Option(help: "Path of the rcu binary (default: the one built beside rcu-bench).") var rcu: String?
     @Option(help: "Directory for results and event logs (default: ~/Library/Logs/ras-computer-use/bench/<time>).") var out: String?
     @Option(help: "Time each trial may take, in milliseconds.") var budgetMs = 60_000
@@ -48,9 +50,13 @@ struct Run: AsyncParsableCommand {
 
     func run() async throws {
         let rcuPath = try Self.rcuBinary(rcu)
-        let kinds = try tasks.split(separator: ",").map { part in
+        let selection = tasks ?? (mode == .predictiveOracle ? "chase" : "trace,drag,chase")
+        let kinds = try selection.split(separator: ",").map { part in
             guard let k = BenchKind(rawValue: part.trimmingCharacters(in: .whitespaces)) else { throw ValidationError("unknown task '\(part)'") }
             return k
+        }
+        if mode == .predictiveOracle, kinds.contains(where: { $0 != .chase }) {
+            throw ValidationError("predictive-oracle supports only --tasks chase")
         }
         let seedList = try seeds.split(separator: ",").map { s in
             guard let v = UInt64(s.trimmingCharacters(in: .whitespaces)) else { throw ValidationError("bad seed '\(s)'") }
@@ -65,7 +71,9 @@ struct Run: AsyncParsableCommand {
         let results = dir.appendingPathComponent("results.jsonl")
         FileManager.default.createFile(atPath: results.path, contents: nil)
         let log = try FileHandle(forWritingTo: results)
-        let server = mode == .oracle ? try await MCPClient(rcu: rcuPath, log: dir.appendingPathComponent("rcu-mcp.log")) : nil
+        let config = BenchConfiguration()
+        print("mode=\(mode.rawValue) \(config.header)")
+        let server = mode != .goal ? try await MCPClient(rcu: rcuPath, log: dir.appendingPathComponent("rcu-mcp.log")) : nil
         defer { server?.close() }
 
         var records: [TrialRecord] = []
@@ -75,7 +83,7 @@ struct Run: AsyncParsableCommand {
                     let task = try BenchTask(kind: kind, level: level, seed: seed)
                     diagnostic("▸ \(task.name) (\(mode.rawValue))")
                     let record = try await Trial(task: task, mode: mode, rcu: rcuPath, server: server, dir: dir, budgetMs: budgetMs,
-                                                 foreground: foreground).run()
+                                                 foreground: foreground, configuration: config).run()
                     records.append(record)
                     log.write(try Self.line(record))
                     diagnostic("  \(record.passed ? "pass" : "FAIL")  \(record.headline)")
@@ -131,6 +139,7 @@ struct Trial {
     let dir: URL
     let budgetMs: Int
     let foreground: Bool
+    let configuration: BenchConfiguration
 
     func run() async throws -> TrialRecord {
         let surface = try SurfaceProcess(task: task)
@@ -150,6 +159,9 @@ struct Trial {
             let rcuLog = dir.appendingPathComponent("\(task.name)-\(mode.rawValue).rcu.log")
             FileManager.default.createFile(atPath: rcuLog.path, contents: nil)
             calls.append(try await call(args, log: try FileHandle(forWritingTo: rcuLog)))
+        case .predictiveOracle:
+            guard let chase = task.chase, let t0 = ready.uptime else { throw ValidationError("missing chase start time") }
+            extra = try await predictiveChase(chase, t0: t0, pid: pid, surface: surface, calls: &calls)
         case .oracle:
             if let program = BenchDriver.oracle(task) {
                 calls.append(try await act(program, pid: pid, budgetMs: budgetMs))
@@ -165,10 +177,11 @@ struct Trial {
         var score = BenchScoring.score(task, events: events)
         score.metrics.merge(extra) { a, _ in a }
         if let lag = extra["medianLagMs"] { score.headline += String(format: ", click lag %.0f ms", lag) }
+        if let lead = extra["predictiveLagEWMAMs"] { score.headline += String(format: ", final EWMA lag %.0f ms", lead) }
         let realPointer = BenchScoring.foregroundCalls(calls.map(\.modes))
         score.metrics["foregroundCalls"] = Double(realPointer)
-        if let note = BenchScoring.foregroundNote(realPointer, oracle: mode == .oracle, asked: foreground) { score.headline += note }
-        return TrialRecord(task: task.name, kind: task.kind, level: task.level, seed: task.seed, mode: mode, passed: score.passed,
+        if let note = BenchScoring.foregroundNote(realPointer, oracle: mode != .goal, asked: foreground) { score.headline += note }
+        return TrialRecord(task: task.name, kind: task.kind, level: task.level, seed: task.seed, mode: mode, configuration: configuration, passed: score.passed,
                            headline: score.headline, metrics: score.metrics, calls: calls, wallMs: wallMs,
                            date: ISO8601DateFormatter().string(from: Date()), events: eventsFile.path)
     }
@@ -204,6 +217,32 @@ struct Trial {
         let downs = surface.events.filter { $0.kind == .down }.map(\.t)
         let lags = zip(planned, downs).map { ($1 - $0) * 1000 }.sorted()
         return lags.isEmpty ? [:] : ["medianLagMs": lags[lags.count / 2]]
+    }
+
+    func predictiveChase(_ chase: BenchTask.Chase, t0: Double, pid: Int32, surface: SurfaceProcess,
+                         calls: inout [CallRecord]) async throws -> [String: Double] {
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(budgetMs) / 1000
+        var predictor = BenchDriver.PredictiveOracle()
+        var lags: [Double] = []
+        while calls.count < chase.hitsWanted * 3, ProcessInfo.processInfo.systemUptime < deadline {
+            let events = surface.events
+            var state = ChaseState(chase)
+            for event in events { state.apply(event) }
+            if state.hits >= chase.hitsWanted { break }
+            let downs = events.filter { $0.kind == .down }.count
+            let remaining = max(1000, Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000))
+            let t = ProcessInfo.processInfo.systemUptime - t0
+            calls.append(try await act(predictor.click(chase, at: t), pid: pid, budgetMs: min(remaining, 10_000)))
+            await surface.settle(untilDowns: downs + 1, maxMs: 500)
+            let arrivals = surface.events.dropFirst(events.count).filter { $0.kind == .down && $0.t >= t }
+            if arrivals.count == 1, let down = arrivals.first {
+                predictor.observe(plannedAt: t, downAt: down.t)
+                lags.append((down.t - t) * 1000)
+            }
+        }
+        var metrics = ["predictiveLagEWMAMs": predictor.lagSec * 1000]
+        if !lags.isEmpty { metrics["predictiveMedianLagMs"] = lags.sorted()[lags.count / 2] }
+        return metrics
     }
 
     func call(_ args: [String], log: FileHandle) async throws -> CallRecord {

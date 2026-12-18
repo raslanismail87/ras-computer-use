@@ -10,6 +10,10 @@ public enum GoalPresentation {
     public static func note(_ r: GoalResult) -> String? { r.status == .completed ? completedNote : nil }
 
     public static func text(_ r: GoalResult) -> String {
+        statusText(r) + (r.strokeResidual.map { "\n" + $0.summaryLine } ?? "")
+    }
+
+    private static func statusText(_ r: GoalResult) -> String {
         if r.reportsAfter == true {
             if isCleanAfterReport(r) {
                 let count = r.steps.count
@@ -86,6 +90,20 @@ public enum GoalPresentation {
         if !failures.isEmpty { timing["request_failures"] = .object(failures.mapValues { .number(Double($0)) }) }
         o["timing"] = .object(timing)
         if let obs = r.observation { o["observation"] = .string(obs) }
+        if let mark = r.strokeResidual {
+            var fields: [String: JSONValue] = [
+                "status": .string(mark.status.rawValue), "changed_pixels": .number(Double(mark.changedPixels)),
+                "coverage": finite(mark.coverage), "overspill": finite(mark.overspill), "confidence": finite(mark.confidence),
+            ]
+            fields["start_error_pt"] = mark.startErrorPt.map(finite)
+            fields["end_error_pt"] = mark.endErrorPt.map(finite)
+            if let d = mark.endDelta { fields["end_delta"] = ["dx": finite(d.x), "dy": finite(d.y)] }
+            fields["median_cross_track_pt"] = mark.medianCrossTrackPt.map(finite)
+            fields["p95_cross_track_pt"] = mark.p95CrossTrackPt.map(finite)
+            fields["observed_width_pt"] = mark.observedWidthPt.map(finite)
+            fields["expected_width_pt"] = mark.expectedWidthPt.map(finite)
+            o["stroke_residual"] = .object(fields)
+        }
         if let diff = visualDiff {
             var d: [String: JSONValue] = [
                 "measured": .bool(diff.measured),

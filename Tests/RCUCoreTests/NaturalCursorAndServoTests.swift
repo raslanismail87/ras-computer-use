@@ -6,6 +6,23 @@ import Testing
 struct NaturalCursorAndServoTests {
     private static let frame = ScreenRect(x: 0, y: 0, width: 400, height: 400)
 
+    @Test func clickTargetSizeIsScopedToResolvedElement() async {
+        let desktop = FakeDesktop()
+        let frame = ScreenRect(x: 100, y: 80, width: 40, height: 12)
+        desktop.mutate { $0.elements = [el("e1", "AXButton", "Brush", frame: frame)] }
+        let sizes = Box<[Double?]>([])
+        desktop.onPerform = { action in
+            if case .click = action { sizes.update { $0.append(DeliveryHints.targetSize) } }
+        }
+        let program = Program(steps: [
+            Step(id: 1, action: .click, target: Target(ref: "e1")),
+            Step(id: 2, action: .click, target: Target(point: frame.center)),
+        ])
+        let request = GoalRequest(app: "Fake", goal: "act", delivery: .foreground, explicit: true)
+        let result = await TaskEngine(desktop: desktop, planner: nil).run(program: program, request: request)
+        #expect(sizes.value == [12, nil], "\(result.compactText)")
+    }
+
     @Test func pressureGammaAndHandFeelOptions() throws {
         let gammaOpts = try StrokeGeometry.options([
             "box": "0,0,400,400", "pressure": "0.25", "pressure_gamma": "0.5",

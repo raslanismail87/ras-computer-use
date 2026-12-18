@@ -34,7 +34,8 @@ public enum StageEvent: Sendable, Equatable {
     case pointerMove(opGen: UInt64, point: ScreenPoint, background: Bool, windowId: UInt32?)
     case pointerClick(opGen: UInt64, point: ScreenPoint, button: MouseButton, count: Int, background: Bool, windowId: UInt32?)
     case pointerDrag(opGen: UInt64, points: [ScreenPoint], background: Bool, windowId: UInt32?)
-    case pointerDraw(opGen: UInt64, points: [ScreenPoint], pressures: [Double]?, background: Bool, windowId: UInt32?)
+    public enum StrokePhase: Sendable { case down, drag, up }
+    case pointerDraw(opGen: UInt64, phase: StrokePhase, point: ScreenPoint, pressure: Double?, background: Bool, windowId: UInt32?)
     case pointerScroll(opGen: UInt64, point: ScreenPoint, dx: Double, dy: Double, background: Bool, windowId: UInt32?)
     case axPress(opGen: UInt64, frame: ScreenRect, windowId: UInt32?)
     /// Subtle editor-border highlight for `type`/`paste` — intentionally carries NO text content.
@@ -56,7 +57,7 @@ public enum StageEvent: Sendable, Equatable {
              .pointerMove(let g, _, _, _),
              .pointerClick(let g, _, _, _, _, _),
              .pointerDrag(let g, _, _, _),
-             .pointerDraw(let g, _, _, _, _),
+             .pointerDraw(let g, _, _, _, _, _),
              .pointerScroll(let g, _, _, _, _, _),
              .axPress(let g, _, _),
              .textEdit(let g, _, _),

@@ -240,19 +240,22 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                     return ActOutcome(result: result, image: nil, visualDiff: nil)
                 }
                 let name = GoalPresentation.pictureApp(requested: call.request.app, result: result)
+                let measurement = capture?.measurement(for: result)
                 var pic = await self.captureAfterPicture(appName: name, mode: effectiveMode, roi: call.imageROI,
                                                          baseline: baseline, allowanceMs: allowance, engine: engine,
-                                                         actionBounds: result.lastStrokeBounds ?? result.strokeBounds ?? result.pointerBounds, cursorPoint: result.lastPointerPoint)
+                                                         actionBounds: result.lastStrokeBounds ?? result.strokeBounds ?? result.pointerBounds, cursorPoint: result.lastPointerPoint,
+                                                         measurement: measurement)
                 if let intent = call.critic {
                     let roi = SharedPictureCapture.criticROI(result: result, picture: pic, windowFrame: capture?.baseline?.windowFrame)
                     let evaluation = await ActionCritic.evaluateAfterAct(
-                        intent: intent, result: result, capture: roi.flatMap { capture?.criticCapture(roi: $0) },
+                        intent: intent, result: result, capture: roi.flatMap { capture?.criticCapture(roi: $0, measurement: measurement) },
                         appName: name, delivery: call.request.delivery, privacy: call.request.privacy,
                         noRemoteImages: noRemoteImages, judge: criticJudge, desktop: desktop, safety: engine.safety,
                         sessionId: "act.critic", remainingMs: remainingMs
                     )
                     evaluation.apply(to: &result, engine: engine, image: &pic.image, diff: &pic.visualDiff)
                 }
+                result.strokeResidual = measurement?.residual
                 return ActOutcome(result: result, image: pic.image, visualDiff: pic.visualDiff)
             }
         } catch let DesktopError.permissionMissing(detail) {
@@ -275,7 +278,8 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
 
     private func captureAfterPicture(appName: String?, mode: ImageMode, roi: ToolCatalog.RegionSpec?,
                                      baseline: VisualDiffBaseline?, allowanceMs: Int, engine: TaskEngine,
-                                     actionBounds: ScreenRect? = nil, cursorPoint: ScreenPoint? = nil) async -> SharedPictureCapture.Outcome {
+                                     actionBounds: ScreenRect? = nil, cursorPoint: ScreenPoint? = nil,
+                                     measurement: ActCapture.StrokeMeasurement? = nil) async -> SharedPictureCapture.Outcome {
         await SharedPictureCapture.captureAfterPicture(
             desktop: desktop,
             appName: appName,
@@ -289,7 +293,7 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                 try await desktop.captureVisualDiff(
                     baseline: baseline, app: target, windowId: windowId,
                     canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality,
-                    cursorPoint: cursorPoint
+                    cursorPoint: cursorPoint, measurement: measurement
                 )
             }
         )

@@ -868,18 +868,26 @@ extension TaskEngine {
             // Input of a kind this run proved the app does not take in the background goes as real input.
             let sent: DeliveryPreference = pref == .backgroundFirst && kind.map { run.realInputKinds[app.pid]?.contains($0) == true } == true ? .foreground : pref
             do {
+                let targetSize: Double?
+                if case .click(let point, _, _, _) = a, let frame = resolved?.element?.frame,
+                   frame.contains(point), targetWindow == nil || targetWindow == window {
+                    targetSize = min(frame.width, frame.height)
+                } else {
+                    targetSize = nil
+                }
                 let o = try await DeliveryHints.$effectEvidence.withValue(!ownEvidence) {
-                    try await desktop.perform(a, on: app, preference: sent, window: targetWindow ?? window)
+                    try await DeliveryHints.$targetSize.withValue(targetSize) {
+                        try await desktop.perform(a, on: app, preference: sent, window: targetWindow ?? window)
+                    }
                 }
                 if o.mode == .background, let kind { run.stepBackgroundKinds.insert(kind) }
                 if o.receipt != nil { run.lastReceipt = o.receipt }
                 switch a {
                 case .draw(let strokes, _, _):
-                    run.execution.executedDrawStrokeCount += strokes.count
+                    run.recordDraw(strokes)
                     run.execution.lastDrawAppPid = app.pid
                     run.execution.lastDrawWindowId = targetWindow ?? window
                     run.execution.lastDrawCanvasFrame = resolved?.canvasFrame ?? run.activeCanvas
-                    for stroke in strokes { run.recordPointer(stroke.points, stroke: true) }
                 case .hover(let p, _):
                     run.recordPointer([p])
                 case .click(let p, _, _, _), .scroll(let p, _, _, _):

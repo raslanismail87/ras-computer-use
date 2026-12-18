@@ -812,6 +812,17 @@ extension TaskEngine {
             }
         }
 
+        func recordDraw(_ strokes: [Stroke]) {
+            execution.executedDrawStrokeCount += strokes.count
+            for stroke in strokes { recordPointer(stroke.points, stroke: true) }
+            guard strokes.count == 1, let points = strokes.first?.points, !points.isEmpty else {
+                execution.lastDrawIntendedPoints = nil
+                return
+            }
+            execution.lastDrawIntendedPoints = points.count <= 128 ? points
+                : (0..<128).map { points[$0 * (points.count - 1) / 127] }
+        }
+
         func recordPointer(_ points: [ScreenPoint], stroke: Bool = false) {
             guard let first = points.first else { return }
             var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y

@@ -185,7 +185,8 @@ public struct VisualServoController: Sendable {
         public var usedROI: Bool
     }
 
-    public let tracker: ColorTargetTracker
+    public let tracker: any VisualTargetTracker
+    public private(set) var frameAgeSec = 0.0
     public private(set) var filter: AlphaBetaFilter2D
     public private(set) var missedFrames: Int = 0
     public private(set) var lastRadius: Double?
@@ -193,6 +194,12 @@ public struct VisualServoController: Sendable {
     public let minObservationsForVelocity: Int
 
     public init(tracker: ColorTargetTracker, alpha: Double = 0.75, beta: Double = 0.5,
+                maxMissedFrames: Int = 12, minObservationsForVelocity: Int = 2) {
+        self.init(tracker: tracker as any VisualTargetTracker, alpha: alpha, beta: beta,
+                  maxMissedFrames: maxMissedFrames, minObservationsForVelocity: minObservationsForVelocity)
+    }
+
+    public init(tracker: any VisualTargetTracker, alpha: Double = 0.75, beta: Double = 0.5,
                 maxMissedFrames: Int = 12, minObservationsForVelocity: Int = 2) {
         self.tracker = tracker
         self.filter = AlphaBetaFilter2D(alpha: alpha, beta: beta)
@@ -207,12 +214,13 @@ public struct VisualServoController: Sendable {
         filter.reset()
         missedFrames = 0
         lastRadius = nil
+        frameAgeSec = 0
     }
 
     /// Processes one live frame, searching a tight ROI around the predicted position first and falling back to full frame.
     @discardableResult
     public mutating func observe(image: CapturedImage, at timeSec: Double,
-                                 roiRadiusPt: Double = 72.0, fullFrameStride: Int = 2) -> Observation? {
+                                 roiRadiusPt: Double = 72.0, fullFrameStride: Int = 2, frameAgeSec: Double = 0) -> Observation? {
         var usedROI = false
         var detection: ColorTargetTracker.Detection?
 
@@ -229,13 +237,7 @@ public struct VisualServoController: Sendable {
         }
 
         if detection == nil {
-            if let coarse = tracker.detect(in: image, roi: nil, stride: fullFrameStride) {
-                // Refine centroid at stride 1 inside the coarse bounding box for sub-pixel accuracy.
-                let pad = max(4.0, coarse.estimatedRadius)
-                let refineROI = ScreenRect(x: coarse.boundingBox.minX - pad, y: coarse.boundingBox.minY - pad,
-                                           width: coarse.boundingBox.width + pad * 2, height: coarse.boundingBox.height + pad * 2)
-                detection = tracker.detect(in: image, roi: refineROI, stride: 1) ?? coarse
-            }
+            detection = tracker.acquire(in: image, stride: fullFrameStride)
         }
 
         guard let det = detection else {
@@ -248,7 +250,7 @@ public struct VisualServoController: Sendable {
 
         missedFrames = 0
         lastRadius = det.estimatedRadius
-        filter.update(position: det.center, at: timeSec)
+        update(position: det.center, at: timeSec, frameAgeSec: frameAgeSec)
         return Observation(
             detection: det,
             filteredPosition: filter.position ?? det.center,
@@ -258,11 +260,22 @@ public struct VisualServoController: Sendable {
         )
     }
 
-    /// Predicts where the target will be `leadTimeSec` seconds after the latest observation,
+    public mutating func update(position: ScreenPoint, at timeSec: Double, frameAgeSec: Double = 0) {
+        guard timeSec.isFinite, filter.lastTimeSec.map({ timeSec - $0 > 1e-6 }) ?? true else { return }
+        filter.update(position: position, at: timeSec)
+        self.frameAgeSec = frameAgeSec.isFinite ? max(0, frameAgeSec) : 0
+        missedFrames = 0
+    }
+
+    public func interceptPoint(leadTimeSec: Double, bounds: ScreenRect? = nil, radius: Double? = nil) -> ScreenPoint? {
+        predictIntercept(leadTimeSec: leadTimeSec, bounds: bounds, radius: radius)
+    }
+
+    /// Predicts where the target will be after the frame age and requested lead time,
     /// accounting for exact elastic wall reflections inside `bounds` inset by `radius`.
     public func predictIntercept(leadTimeSec: Double, bounds: ScreenRect? = nil, radius: Double? = nil) -> ScreenPoint? {
         guard let pos = filter.position, leadTimeSec.isFinite else { return nil }
-        let dt = max(0.0, leadTimeSec)
+        let dt = frameAgeSec + max(0.0, leadTimeSec)
         let rawX = pos.x + filter.velocity.x * dt
         let rawY = pos.y + filter.velocity.y * dt
         guard let bounds else { return ScreenPoint(x: rawX, y: rawY) }
@@ -289,9 +302,22 @@ public struct VisualServoController: Sendable {
 /// Unified pixel-only local target tracker contract for closed-loop 120 Hz visual servoing.
 public protocol VisualTargetTracker: Sendable {
     func detect(in image: CapturedImage, roi: ScreenRect?, stride step: Int) -> ColorTargetTracker.Detection?
+    func acquire(in image: CapturedImage, stride: Int) -> ColorTargetTracker.Detection?
 }
 
-extension ColorTargetTracker: VisualTargetTracker {}
+extension VisualTargetTracker {
+    public func acquire(in image: CapturedImage, stride: Int) -> ColorTargetTracker.Detection? {
+        detect(in: image, roi: nil, stride: 1)
+    }
+}
+
+extension ColorTargetTracker: VisualTargetTracker {
+    public func acquire(in image: CapturedImage, stride: Int) -> Detection? {
+        guard let coarse = detect(in: image, roi: nil, stride: stride) else { return nil }
+        let pad = max(4.0, coarse.estimatedRadius)
+        return detect(in: image, roi: coarse.boundingBox.insetBy(-pad), stride: 1) ?? coarse
+    }
+}
 
 /// Illumination-invariant grayscale patch tracker (zero-mean normalized cross-correlation, ZNCC).
 /// Tracks arbitrary textured UI landmarks (slider thumbs, Bezier handles, icons, playheads) without knowing a flat color.
@@ -301,8 +327,9 @@ public struct PatchTargetTracker: VisualTargetTracker, Equatable, Sendable {
     /// Zero-mean, unit-norm grayscale template (`width * height` values).
     public let normalizedTemplate: [Double]
     public let minCorrelation: Double
+    public var minPeakMargin: Double
 
-    public init?(width: Int, height: Int, luma: [Double], minCorrelation: Double = 0.72) {
+    public init?(width: Int, height: Int, luma: [Double], minCorrelation: Double = 0.72, minPeakMargin: Double = 0.08) {
         guard width >= 3, height >= 3, luma.count == width * height else { return nil }
         let n = Double(luma.count)
         let mean = luma.reduce(0, +) / n
@@ -319,11 +346,12 @@ public struct PatchTargetTracker: VisualTargetTracker, Equatable, Sendable {
         self.height = height
         self.normalizedTemplate = centered.map { $0 / norm }
         self.minCorrelation = max(-1.0, min(1.0, minCorrelation))
+        self.minPeakMargin = max(0, minPeakMargin)
     }
 
     /// Captures a square `(2*radiusPx + 1)` grayscale template centered on screen point `center`.
     public static func capture(from image: CapturedImage, center: ScreenPoint, radiusPx: Int = 6,
-                               minCorrelation: Double = 0.72) -> PatchTargetTracker? {
+                               minCorrelation: Double = 0.72, minPeakMargin: Double = 0.08) -> PatchTargetTracker? {
         let r = max(2, min(24, radiusPx))
         let side = r * 2 + 1
         let (fx, fy) = image.pixel(of: center)
@@ -339,7 +367,7 @@ public struct PatchTargetTracker: VisualTargetTracker, Equatable, Sendable {
                     0.299 * Double(image.pixels[i]) + 0.587 * Double(image.pixels[i + 1]) + 0.114 * Double(image.pixels[i + 2])
             }
         }
-        return PatchTargetTracker(width: side, height: side, luma: luma, minCorrelation: minCorrelation)
+        return PatchTargetTracker(width: side, height: side, luma: luma, minCorrelation: minCorrelation, minPeakMargin: minPeakMargin)
     }
 
     public func detect(in image: CapturedImage, roi: ScreenRect? = nil, stride step: Int = 1) -> ColorTargetTracker.Detection? {
@@ -364,6 +392,8 @@ public struct PatchTargetTracker: VisualTargetTracker, Equatable, Sendable {
         let count = Double(width * height)
         var bestScore = minCorrelation
         var bestX = -1, bestY = -1
+        let separation = max(3, min(width, height) / 2)
+        var candidates: [(x: Int, y: Int, score: Double)] = []
 
         image.pixels.withUnsafeBufferPointer { buf in
             normalizedTemplate.withUnsafeBufferPointer { tpl in
@@ -389,6 +419,9 @@ public struct PatchTargetTracker: VisualTargetTracker, Equatable, Sendable {
                         if variance > 1e-4 {
                             // `tp` already has zero mean and unit norm, so dot(v - mean, tp) == dot(v, tp).
                             let score = dot / sqrt(variance)
+                            if minPeakMargin > 0, score > bestScore - minPeakMargin {
+                                candidates.append((cx, cy, score))
+                            }
                             if score >= bestScore {
                                 bestScore = score
                                 bestX = cx
@@ -403,6 +436,14 @@ public struct PatchTargetTracker: VisualTargetTracker, Equatable, Sendable {
         }
 
         guard bestX >= 0, bestY >= 0 else { return nil }
+        var secondScore = -Double.infinity
+        for candidate in candidates {
+            let dx = candidate.x - bestX, dy = candidate.y - bestY
+            if dx * dx + dy * dy >= separation * separation {
+                secondScore = max(secondScore, candidate.score)
+            }
+        }
+        guard secondScore <= bestScore - minPeakMargin else { return nil }
         let center = ScreenPoint(x: image.origin.x + (Double(bestX) + 0.5) / scale,
                                  y: image.origin.y + (Double(bestY) + 0.5) / scale)
         let bw = Double(width) / scale, bh = Double(height) / scale

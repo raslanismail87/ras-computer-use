@@ -23,6 +23,8 @@ final class EventPoster: @unchecked Sendable {
     private let sink: Sink
     private let usesLiveSink: Bool
     // State of the batch being run; touched only on `queue`.
+    typealias StrokeObserver = @Sendable (StageEvent.StrokePhase, ScreenPoint, Double?) -> Void
+    private var strokeObserver: StrokeObserver?
     private var signal: OperationSignal?
     private var heldButtons: [UInt32: (type: CGEventType, button: CGMouseButton, point: ScreenPoint, target: Target, window: CGWindowID?)] = [:]
     private var heldKeys: [CGKeyCode: Target] = [:]
@@ -136,6 +138,7 @@ final class EventPoster: @unchecked Sendable {
                 }
                 // A batch that stops early releases all currently held buttons and keys so nothing sticks down.
                 if case .failure = r { self.releaseHeld() }
+                self.strokeObserver = nil
                 self.lastMousePoint = nil
                 self.postedCursor = PostedCursorHistory()
                 self.signal = nil
@@ -269,6 +272,18 @@ final class EventPoster: @unchecked Sendable {
         default: break
         }
         sink(e, target)
+        if let strokeObserver {
+            switch type {
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                strokeObserver(.down, p, pressure.map { min(1, max(0, $0)) })
+            case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+                strokeObserver(.drag, p, pressure.map { min(1, max(0, $0)) })
+            case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+                strokeObserver(.up, p, pressure)
+                self.strokeObserver = nil
+            default: break
+            }
+        }
         if case .hid = target, usesLiveSink { postedCursor.record(p, at: UserPresence.now()) }
     }
 
@@ -344,6 +359,7 @@ final class EventPoster: @unchecked Sendable {
 
     func click(_ p: ScreenPoint, button: MouseButton, count: Int, modifiers: Set<Modifier>, target: Target,
                windowId: CGWindowID? = nil, targetSize: Double? = nil,
+               onDown: (@Sendable () -> Void)? = nil,
                onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
         postedCursor = PostedCursorHistory()
         let t = Self.types(button)
@@ -366,6 +382,7 @@ final class EventPoster: @unchecked Sendable {
         let holdUs: UInt32 = natural ? 10_000 : 1_000
         for n in 1...max(1, count) {
             try mouse(t.down, p, t.cg, clicks: Int64(n), flags: flags, target: target, windowId: windowId)
+            if n == 1, heldButtons[t.cg.rawValue] != nil { onDown?() }
             usleep(holdUs)
             try mouse(t.up, p, t.cg, clicks: Int64(n), flags: flags, target: target, windowId: windowId)
             if n < count { usleep(30_000) }
@@ -438,7 +455,8 @@ final class EventPoster: @unchecked Sendable {
     func drag(_ points: [ScreenPoint], pacingMicros: Int?, button: MouseButton, modifiers: Set<Modifier>, target: Target,
               windowId: CGWindowID? = nil, feedback: DragFeedback? = nil,
               onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
-              onTipPoint: (@Sendable (ScreenPoint) -> Void)? = nil) throws {
+              onTipPoint: (@Sendable (ScreenPoint) -> Void)? = nil,
+              onStrokeEvent: StrokeObserver? = nil) throws {
         postedCursor = PostedCursorHistory()
         guard let first = points.first else { return }
         let pacing = UInt64(pacingMicros ?? Self.refreshPacingMicros)
@@ -460,6 +478,7 @@ final class EventPoster: @unchecked Sendable {
         }
         let watch: Bool = { if case .hid = target { return usesLiveSink }; return false }()
         if watch { try checkBeforePress(since: dragStart) }
+        strokeObserver = onStrokeEvent
         try mouse(t.down, first, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
         var deadline = DispatchTime.now().uptimeNanoseconds
         var last = first
@@ -770,7 +789,8 @@ final class EventPoster: @unchecked Sendable {
               warmForeground: Bool = false,
               feedback: DrawFeedback? = nil, onGlidePoint: (@Sendable (ScreenPoint) -> Void)? = nil,
               onTipPoint: (@Sendable (ScreenPoint) -> Void)? = nil,
-              onStrokeStart: (@Sendable (Stroke) -> Void)? = nil) throws {
+              onStrokeStart: (@Sendable (Stroke) -> Void)? = nil,
+              onStrokeEvent: StrokeObserver? = nil) throws {
         postedCursor = PostedCursorHistory()
         let strokes = strokes.filter { !$0.points.isEmpty }
         guard let origin = strokes.first?.points.first else { return }
@@ -886,6 +906,7 @@ final class EventPoster: @unchecked Sendable {
             }
             if watch { try checkBeforePress(since: began) }
             onStrokeStart?(stroke)
+            strokeObserver = onStrokeEvent
             try mouse(.leftMouseDown, first, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                       pressure: pressure(0), tiltX: tiltX(0), tiltY: tiltY(0), rotation: rotation(0))
             let isHID: Bool = { if case .hid = target { return true }; return false }()
@@ -911,7 +932,7 @@ final class EventPoster: @unchecked Sendable {
                 try checkStroke()
                 try mouse(.leftMouseDragged, p, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                           pressure: pressure(i), tiltX: tiltX(i), tiltY: tiltY(i), rotation: rotation(i))
-                if let onTipPoint, (i & 1) == 1 || i == stroke.points.count - 1 { onTipPoint(p) }
+                onTipPoint?(p)
                 // A pen rests at a sharp turn. An app that falls behind merges neighbouring samples; the repeated sample
                 // keeps the corner, where a merged one would cut it off.
                 previous = last
@@ -951,7 +972,6 @@ final class EventPoster: @unchecked Sendable {
             try checkStroke()
             try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                       pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
-            if let onTipPoint { onTipPoint(last) }
             // Airborne tangential follow-through after a tapered pen lift-off so flicks lift cleanly instead of stopping dead.
             var liftedAt = last
             if natural, isPenStroke, stroke.dwellEndTicks == 0, (pressure(lastIdx) ?? 1.0) <= 0.25,

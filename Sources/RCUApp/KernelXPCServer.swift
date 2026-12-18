@@ -379,6 +379,7 @@ final class KernelToolExecutor: @unchecked Sendable {
                         if finalParsed.critic != nil { result.criticNote = "critic: skipped (image budget exhausted)" }
                         return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
                     }
+                    let measurement = capture?.measurement(for: result)
                     let lastPointer = result.lastPointerPoint
                     let name = GoalPresentation.pictureApp(requested: finalParsed.request.app, result: result)
                     var pic = await SharedPictureCapture.captureAfterPicture(
@@ -389,20 +390,21 @@ final class KernelToolExecutor: @unchecked Sendable {
                             try await self.desktop.captureVisualDiff(
                                 baseline: baseline, app: target, windowId: windowId,
                                 canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality,
-                                cursorPoint: lastPointer
+                                cursorPoint: lastPointer, measurement: measurement
                             )
                         }
                     )
                     if let intent = finalParsed.critic {
                         let roi = SharedPictureCapture.criticROI(result: result, picture: pic, windowFrame: capture?.baseline?.windowFrame)
                         let evaluation = await ActionCritic.evaluateAfterAct(
-                            intent: intent, result: result, capture: roi.flatMap { capture?.criticCapture(roi: $0) },
+                            intent: intent, result: result, capture: roi.flatMap { capture?.criticCapture(roi: $0, measurement: measurement) },
                             appName: name, delivery: finalParsed.request.delivery, privacy: finalParsed.request.privacy,
                             noRemoteImages: noRemoteImages, judge: criticJudge, desktop: self.desktop, safety: eng.safety,
                             sessionId: "act.critic.\(session.sessionId)", remainingMs: remainingMs
                         )
                         evaluation.apply(to: &result, engine: eng, image: &pic.image, diff: &pic.visualDiff)
                     }
+                    result.strokeResidual = measurement?.residual
                     return GoalPresentation.toolResult(result, image: pic.image, visualDiff: pic.visualDiff)
                 }
 

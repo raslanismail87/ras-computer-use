@@ -316,6 +316,7 @@ public enum DeliveryMode: String, Codable, Sendable {
 /// for by the engine anyway: the desktop then sends its input without first watching for a sign of it, which costs a
 /// window capture stream and up to a few hundred milliseconds per action.
 public enum DeliveryHints {
+    @TaskLocal public static var targetSize: Double?
     @TaskLocal public static var effectEvidence: Bool = true
     @TaskLocal public static var rollbackGuard: (@Sendable () throws -> Void)?
 }
@@ -566,6 +567,8 @@ public protocol DesktopIO: Sendable {
     func analyzeCanvasTopology(windowId: UInt32, frame: CanvasFrame, gapPx: Int, previewFill: ScreenPoint?) async throws -> CanvasTopologyResult?
     /// Zero-key structural and perceptual comparison of `windowId` (or `normalizedRect`) against a local reference image.
     func compareImage(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String]) async throws -> VisualComparison
+    func comparePreview(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String],
+                        referenceROI: ScreenRect?, grid: Bool, flipHorizontal: Bool) async throws -> (comparison: VisualComparison, jpeg: Data?)
     /// On-device Vision OCR lookup for an item label inside an open popup window (`windowId`), returning its screen-space center.
     func locatePopupItem(windowId: UInt32, text: String) async -> ScreenPoint?
     /// Preferred interval (in seconds) between delivered points of a paced `draw` stroke, aligned to display refresh.
@@ -654,6 +657,12 @@ extension DesktopIO {
 
     public func compareImage(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String]) async throws -> VisualComparison {
         throw DesktopError.unsupported("visual image comparison is not available on this desktop")
+    }
+
+    public func comparePreview(windowId: UInt32, normalizedRect: ScreenRect?, referencePath: String, keyFiles: [String],
+                               referenceROI: ScreenRect?, grid: Bool, flipHorizontal: Bool) async throws -> (comparison: VisualComparison, jpeg: Data?) {
+        guard referenceROI == nil else { throw DesktopError.unsupported("matched reference crops are unavailable") }
+        return (try await compareImage(windowId: windowId, normalizedRect: normalizedRect, referencePath: referencePath, keyFiles: keyFiles), nil)
     }
 
     public func locatePopupItem(windowId: UInt32, text: String) async -> ScreenPoint? { nil }
