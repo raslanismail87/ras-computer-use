@@ -170,7 +170,7 @@ struct NaturalCursorAndServoTests {
     private static let testApp = AppRef(name: "Canvas", bundleId: "com.example.canvas", pid: 42)
     private static let usage = PilotUsage(model: "test", latencyMs: 5)
 
-    @Test func microSteerRunnerHandlesUndoCropAndDone() async {
+    @Test func microSteerRunnerNeverUndoesHoverAndLabelsUnverifiedDone() async {
         let undos = CounterBox()
         let crops = CounterBox()
         let execs = CounterBox()
@@ -187,9 +187,9 @@ struct NaturalCursorAndServoTests {
                 if crop != nil { crops.increment() }
                 return ObservationBundle(obsSeq: seq, baselineGen: seq, intentRevision: rev, app: Self.testApp, goal: "align", semanticDiff: "", lastFeedback: fb)
             },
-            execute: { _ in
+            execute: { _, _ in
                 _ = execs.increment()
-                return (true, false, "ok", Data([0xFF, 0xD8]))
+                return .init(succeeded: true, summary: "ok", afterJPEG: Data([0xFF, 0xD8]))
             },
             critique: { _, _ in
                 if execs.value == 1 {
@@ -201,10 +201,12 @@ struct NaturalCursorAndServoTests {
         )
         #expect(outcome.reason == .done)
         #expect(crops.value == 1)
-        #expect(undos.value == 1)
-        #expect(outcome.undoCount == 1)
+        #expect(!outcome.verified)
+        #expect(outcome.summary.contains("unverified"))
+        #expect(undos.value == 0)
+        #expect(outcome.undoCount == 0)
         #expect(outcome.turns.count == 4)
-        #expect(outcome.turns[1].undone == true)
+        #expect(outcome.turns[1].undone == false)
         #expect(outcome.turns[2].undone == false)
     }
 
@@ -215,23 +217,215 @@ struct NaturalCursorAndServoTests {
         let safetyOut = await MicroSteerRunner(maxTurns: 4).run(
             goal: "test", app: Self.testApp, session: safetySession,
             observe: { s, r, _, _ in ObservationBundle(obsSeq: s, baselineGen: s, intentRevision: r, app: Self.testApp, goal: "test", semanticDiff: "") },
-            execute: { _ in (false, true, "needs confirmation", nil) },
+            execute: { _, _ in .init(succeeded: false, safetyBlocked: true, summary: "needs confirmation") },
             undo: {}
         )
         #expect(safetyOut.reason == .circuitBreaker)
 
         let undos = CounterBox()
         let repeatSession = ScriptedPilotSession((0..<4).map { i in
-            { (s: UInt64, r: UInt64) in .planChunk(dsl: "1 hover cursor+(1,0) 0", obsSeq: s, intentRevision: r, isComplete: true, hasNextBoundary: false, toolCallId: "u\(i)", usage: Self.usage) }
+            { (s: UInt64, r: UInt64) in .planChunk(dsl: Self.draw, obsSeq: s, intentRevision: r, isComplete: true, hasNextBoundary: false, toolCallId: "u\(i)", usage: Self.usage) }
         })
         let capOut = await MicroSteerRunner(maxTurns: 4, bounds: MicroSteerBounds(maxConsecutiveUndos: 2)).run(
             goal: "test", app: Self.testApp, session: repeatSession,
             observe: { s, r, _, _ in ObservationBundle(obsSeq: s, baselineGen: s, intentRevision: r, app: Self.testApp, goal: "test", semanticDiff: "") },
-            execute: { _ in (true, false, "ok", Data([1])) },
+            execute: { _, _ in .init(succeeded: true, summary: "ok", afterJPEG: Data([1]), executedDrawStrokeCount: 1) },
             critique: { _, _ in .init(shouldUndo: true, summary: "bad", recommendation: "undo_and_retry") },
             undo: { undos.increment() }
         )
         #expect(capOut.reason == .maxTurns)
         #expect(undos.value == 2)
+        #expect(capOut.undoCount == 2)
+        #expect(capOut.turns.map(\.undone) == [true, true, false, false])
+    }
+
+    private static let draw = #"draw canvas "M 1 1 L 5 5""#
+    private static let observe: @Sendable (UInt64, UInt64, String?, ScreenRect?) -> ObservationBundle = { s, r, feedback, _ in
+        ObservationBundle(obsSeq: s, baselineGen: s, intentRevision: r, app: testApp, goal: "test",
+                          semanticDiff: "", lastFeedback: feedback)
+    }
+
+    private static func chunk(_ dsl: String) -> (UInt64, UInt64) -> PilotResponse {
+        { s, r in .planChunk(dsl: dsl, obsSeq: s, intentRevision: r, isComplete: true,
+                              hasNextBoundary: false, toolCallId: nil, usage: usage) }
+    }
+
+    @Test func microSteerUsesInsetCanvasCoordinates() throws {
+        let canvas = ScreenRect(x: 55, y: 80, width: 260, height: 190)
+        let plan = MicroSteerPlan(verbs: [.strokeSeg(points: [.init(x: 0, y: 0), .init(x: 10, y: 20)])])
+        let dsl = try plan.toPlanDSL(origin: .init(x: 100, y: 100), windowFrame: Self.frame, canvasFrame: canvas)
+        #expect(dsl.contains("spline 45,20 55,40"))
+        #expect(dsl.contains("box=0,0,260,190"))
+    }
+
+    @Test(arguments: [
+        "hover cursor+(999,0) 0", "hover cursor+(180,180) 0", "open \"/tmp/synthetic.txt\"",
+        "key cmd+s", "key cmd+z\nkey cmd+z", "wait 1\nwait 1\nwait 1",
+        #"draw canvas "M 1 1 L 5 5 M 6 6 L 7 7""#, #"draw canvas "arrow 1 1 9 9""#,
+        #"draw canvas "M 1 1 L 2 2 L 3 3""#, #"draw canvas "rect 1 1 8 8" fill=1"#
+    ])
+    func microSteerRejectsBeforeExecution(_ dsl: String) async {
+        let runner = MicroSteerRunner(maxTurns: 1, bounds: .init(maxVerbsPerTurn: 2, maxSegmentPoints: 2, maxConsecutiveUndos: 1),
+                                      chunkBounds: .init(maxNativeMutations: 1))
+        let outcome = await runner.run(goal: "test", app: Self.testApp,
+                                       session: ScriptedPilotSession([Self.chunk(dsl)]), observe: Self.observe,
+                                       execute: { _, _ in
+                                           Issue.record("executed rejected program")
+                                           return .init(succeeded: true, summary: "unexpected")
+                                       })
+        #expect(outcome.turns.map(\.status) == ["rejected"])
+    }
+
+    @Test func microSteerAdmittedSourceAndUndoStreak() async throws {
+        let bounds = MicroSteerBounds(maxConsecutiveUndos: 1)
+        let program = try PlanDSL.parse("1 wait 1\n2 key cmd+z")
+        #expect(throws: MicroSteerError.tooManyConsecutiveUndos(2, limit: 1)) {
+            try MicroSteerPlan.validateAdmittedProgram(program, bounds: bounds, priorConsecutiveUndos: 1)
+        }
+
+        let session = ScriptedPilotSession([Self.chunk("param stroke = \"M 1 1 L 5 5\"\ndraw canvas \"{stroke}\""),
+                                            Self.chunk("key cmd+z"), Self.chunk("key cmd+z")])
+        let result = await MicroSteerRunner(maxTurns: 3, bounds: bounds).run(
+            goal: "test", app: Self.testApp, session: session,
+            observe: { s, r, fb, crop in
+                var bundle = Self.observe(s, r, fb, crop)
+                bundle.images = [.init(kind: .keyframe, data: Data([1]), windowId: 7)]
+                return bundle
+            },
+            execute: { program, _ in
+                if program.steps.first?.action == .draw {
+                    #expect(program.params["stroke"] == "M 1 1 L 5 5")
+                    #expect(program.steps.first?.text == "{stroke}")
+                    return .init(succeeded: true, summary: "ok", executedDrawStrokeCount: 1, lastDrawWindowId: 7)
+                }
+                #expect(program.steps.map(\.action) == [.key])
+                #expect(program.steps.first?.text == "cmd+z")
+                return .init(succeeded: true, summary: "ok", executedOtherMutatingCount: 1)
+            })
+        #expect(result.turns.map(\.status) == ["ok", "ok", "rejected"])
+    }
+
+    @Test func microSteerRequiresObservedWindowAndBoundCanvas() throws {
+        let window = WindowInfo(ref: "w7", title: "", role: "AXWindow", frame: Self.frame, isFocused: true, windowId: 7)
+        let canvas = CanvasFrame(kind: .explicit, windowId: 7, windowFrame: Self.frame,
+                                 normalizedRect: .init(x: 0.1, y: 0.2, width: 0.6, height: 0.5))
+        let draw = try PlanDSL.parse("1 " + Self.draw)
+        try MicroSteerPlan.validateObservation(draw, window: window, canvas: canvas)
+        #expect(throws: MicroSteerError.self) {
+            try MicroSteerPlan.validateObservation(draw, window: window, canvas: nil)
+        }
+        var stale = canvas
+        stale.windowId = 8
+        #expect(throws: MicroSteerError.self) {
+            try MicroSteerPlan.validateObservation(draw, window: window, canvas: stale)
+        }
+        let bound = try PlanDSL.parse("1 frame canvas = w7@(0.1,0.2,0.6,0.5)\n2 " + Self.draw)
+        try MicroSteerPlan.validateObservation(bound, window: window, canvas: nil)
+        let unseen = try PlanDSL.parse("1 click e8")
+        #expect(throws: MicroSteerError.self) {
+            try MicroSteerPlan.validateObservation(unseen, window: window, canvas: canvas)
+        }
+    }
+
+    @Test func microSteerCountsExpandedPathsAndValidatesResolvedParameters() throws {
+        var coordinator = PilotCoordinator()
+        let seq = coordinator.nextObservationSeq()
+        let admitted = try coordinator.admitChunk(
+            dsl: "param path = \"arrow 1 1 9 9; M 0 0 L 1 2\"\ndraw canvas \"{path}\"",
+            obsSeq: seq, intentRevision: coordinator.intentRevision, isComplete: true,
+            hasNextBoundary: false, usage: Self.usage
+        ).get()
+        #expect(admitted.estimatedMutations == 3)
+        #expect(throws: MicroSteerError.self) {
+            try MicroSteerPlan.validateAdmittedProgram(admitted.plan.source, bounds: .init(maxSegmentPoints: 2))
+        }
+    }
+
+    @Test(arguments: [0, 1, 2])
+    func microSteerDisallowsMixedMultiStrokeAndUncertainUndo(_ scenario: Int) async {
+        let result = await MicroSteerRunner(maxTurns: 1).run(
+            goal: "test", app: Self.testApp, session: ScriptedPilotSession([Self.chunk(Self.draw)]), observe: Self.observe,
+            execute: { _, _ in
+                .init(succeeded: true, summary: "ok", afterJPEG: Data([1]), executedDrawStrokeCount: scenario == 0 ? 2 : 1,
+                      executedOtherMutatingCount: scenario == 1 ? 1 : 0, hasUncertainReceipt: scenario == 2)
+            },
+            critique: { _, _ in .init(shouldUndo: true, summary: "miss", recommendation: "retry") },
+            undo: { Issue.record("unsafe undo") })
+        #expect(result.undoCount == 0)
+        #expect(result.turns.map(\.undone) == [false])
+    }
+
+    @Test func microSteerUndoFailureIsReportedAndRecovered() async {
+        let attempts = CounterBox()
+        let result = await MicroSteerRunner(maxTurns: 2, bounds: .init(maxConsecutiveUndos: 1)).run(
+            goal: "test", app: Self.testApp, session: ScriptedPilotSession([Self.chunk(Self.draw), Self.chunk(Self.draw)]),
+            observe: { s, r, fb, crop in
+                if s == 2 { #expect(fb?.contains("undo_failed") == true) }
+                return Self.observe(s, r, fb, crop)
+            },
+            execute: { _, allowed in
+                #expect(allowed)
+                return .init(succeeded: true, summary: "ok", afterJPEG: Data([1]), executedDrawStrokeCount: 1)
+            },
+            critique: { _, _ in .init(shouldUndo: true, summary: "miss", recommendation: "retry") },
+            undo: {
+                if attempts.increment() == 1 { throw DesktopError.failed("undo refused") }
+            })
+        #expect(result.turns.map(\.status) == ["undo_failed", "undone"])
+        #expect(result.turns.map(\.undone) == [false, true])
+        #expect(result.undoCount == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func microSteerCountsOnlyVerifiedSharedRollback(_ verified: Bool) async {
+        let result = await MicroSteerRunner(maxTurns: 1).run(
+            goal: "test", app: Self.testApp, session: ScriptedPilotSession([Self.chunk(Self.draw)]), observe: Self.observe,
+            execute: { _, _ in
+                .init(succeeded: true, summary: "ok", executedDrawStrokeCount: 1, criticNote: verified ? "verified" : "undo_unverified",
+                      attemptedUndo: true, verifiedUndo: verified)
+            }, undo: { Issue.record("duplicate undo") })
+        #expect(result.turns.map(\.undone) == [verified])
+        #expect(result.undoCount == (verified ? 1 : 0))
+        #expect(result.turns.first?.status == (verified ? "undone" : "undo_failed"))
+    }
+
+    @Test(arguments: [0, 1, 2, 3])
+    func microSteerRejectsStaleFinishAndCrop(_ scenario: Int) async {
+        let session = ScriptedPilotSession([
+            { s, r in
+                let seq = scenario.isMultiple(of: 2) ? s - 1 : s
+                let rev = scenario.isMultiple(of: 2) ? r : r + 1
+                if scenario < 2 {
+                    return .done(summary: "stale", obsSeq: seq, intentRevision: rev, toolCallId: nil, usage: Self.usage)
+                }
+                return .requestCrop(windowId: nil, normalizedRect: Self.frame, reason: "stale", obsSeq: seq,
+                                    intentRevision: rev, toolCallId: nil)
+            },
+        ])
+        let result = await MicroSteerRunner(maxTurns: 2).run(
+            goal: "test", app: Self.testApp, session: session,
+            observe: { s, r, fb, crop in
+                #expect(crop == nil)
+                if s == 2 { #expect(fb?.contains("stale") == true) }
+                return Self.observe(s, r, fb, crop)
+            },
+            execute: { _, _ in throw DesktopError.failed("unexpected") },
+            verifyDone: { summary, _ in
+                #expect(summary == "exhausted")
+                return (true, "confirmed")
+            })
+        #expect(result.verified)
+        #expect(result.turns.map(\.status) == ["rejected", "done"])
+    }
+
+    @Test func microSteerRejectedVerificationTripsBreaker() async {
+        let result = await MicroSteerRunner(maxTurns: 3).run(
+            goal: "test", app: Self.testApp, session: ScriptedPilotSession([]), observe: Self.observe,
+            execute: { _, _ in throw DesktopError.failed("unexpected") },
+            verifyDone: { _, _ in (false, "goal not visible") })
+        #expect(!result.verified)
+        #expect(result.reason == .circuitBreaker)
+        #expect(result.turns.map(\.status) == ["unverified", "unverified"])
+        #expect(result.summary.contains("goal not visible"))
     }
 }

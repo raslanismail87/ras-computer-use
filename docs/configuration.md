@@ -125,6 +125,21 @@ rcu doctor
 A call is normally answered when its run ends, at most about 3 s after its `time_budget_ms`. `RCU_HANDOFF_MS` only
 matters for runs with a longer budget than the host waits for, and for calls that wait for another call to finish.
 
+### Visual steering
+
+Enable `rcu steer` with `RCU_PILOT_MODE=explicit`. For drawing, pass `--canvas-rect x,y,w,h` in normalized
+window coordinates or let the pilot bind the observed window with `frame canvas = w1@(x,y,w,h)`.
+Each turn allows eight steps, 240 points per relative cursor move, 24 waypoints per stroke and 40 native
+mutations. Each draw subpath counts separately. Fills and stroke bank references are unavailable in steering.
+
+Automatic rollback requires a single certain draw with no other mutations and a clean before/after comparison.
+Only verified restorations count toward `undoCount`. A pilot-requested `key cmd+z` must run alone after a single
+certain draw in the same window. Steering limits consecutive undos to three.
+
+A judge checks the original visual goal against a fresh window image. A rejected finish returns feedback to
+the pilot. Without a judge, including with `--no-critic`, a finish is labeled `unverified`. The JSON report
+includes `verified`, and only verified completion exits with code 0.
+
 ## Diagnostics
 
 Each of these prints extra detail to stderr when set. Stdout of `rcu mcp` carries only MCP messages.

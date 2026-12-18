@@ -165,10 +165,14 @@ struct Steer: AsyncParsableCommand {
     @Option(help: "Maximum steering turns (1..32, default 8).") var maxTurns = 8
     @Option(help: "Total budget in milliseconds (2000..180000, default 30000).") var budgetMs = 30_000
     @Flag(help: "Use foreground real pointer and keyboard input.") var foreground = false
-    @Flag(help: "Disable post-action ActionCritic visual checks and auto-undo.") var noCritic = false
+    @Option(help: "Bind a canvas rectangle in normalized window coordinates x,y,w,h.") var canvasRect: String?
+    @Flag(help: "Disable visual checks and auto-undo. Completion will be unverified.") var noCritic = false
     @Flag var json = false
 
     func validate() throws {
+        if let canvasRect, ToolCatalog.parseNormalizedRegion(canvasRect)?.isEmpty != false {
+            throw ValidationError("--canvas-rect must be normalized x,y,w,h with positive size inside the window")
+        }
         guard (1...32).contains(maxTurns) else { throw ValidationError("--max-turns must be between 1 and 32") }
         guard (2_000...180_000).contains(budgetMs) else { throw ValidationError("--budget-ms must be between 2000 and 180000") }
     }
@@ -183,6 +187,7 @@ struct Steer: AsyncParsableCommand {
             var undone: Bool
         }
         var reason: String
+        var verified: Bool
         var summary: String
         var undoCount: Int
         var turns: [Turn]
@@ -193,24 +198,43 @@ struct Steer: AsyncParsableCommand {
     Emit concise 1-4 step PlanDSL chunks using relative cursor or canvas steps:
       hover cursor+(dx,dy) 0
       click cursor
-      draw canvas "M x y ..." box=0,0,1000,1250 pressure=taper hand=natural
-      key cmd+z
+      frame canvas = w1@(x,y,w,h)  (use the observed window ref and normalized rectangle if unbound)
+      draw canvas "M x y L x y" pressure=taper hand=natural
+      key cmd+z  (alone, only after a single certain draw in this window)
+    Use at most 240 pt per cursor move and 24 waypoints per stroke. Use the reported canvas units.
     Inspect the attached frame (full window on turn 1, fovea crop near the cursor or requested crop afterward).
     When the goal is achieved, stop and finish with a short summary.
     """
 
     private static func captureObservation(
-        target: AppRef, goal: String, obsSeq: UInt64, intentRev: UInt64,
+        engine: TaskEngine, canvasRect: ScreenRect?, target: AppRef, goal: String, obsSeq: UInt64, intentRev: UInt64,
         feedback: String?, crop: ScreenRect?, allowImages: Bool,
         ceiling: PrivacyPolicy, attention: AttentionPolicy, deadlineNs: UInt64
     ) async throws -> ObservationBundle {
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        guard deadlineNs > nowNs else { throw CancellationError() }
-        let remainingMs = Int((deadlineNs - nowNs) / 1_000_000)
+        guard deadlineNs > DispatchTime.now().uptimeNanoseconds else { throw CancellationError() }
         let cursor = await desktop.cursorPosition()
-        let wid = await focusedWindowId(target)
+        let options = SnapshotOptions(allWindows: false, maxElements: 0, maxDepth: 0)
+        let snapshot = try await desktop.snapshot(target, options: options)
+        guard let window = snapshot.windows.first(where: \.isFocused) ?? snapshot.windows.first,
+              let wid = window.windowId, wid != 0 else {
+            throw DesktopError.failed("no focused window for steering")
+        }
+        var canvas = engine.lastCanvas(target)
+        if let previous = canvas, previous.windowId != wid {
+            engine.setCanvas(nil, for: target)
+            canvas = nil
+        }
+        if let canvasRect {
+            canvas = try await desktop.detectCanvasFrame(windowId: wid, axFrames: [], explicitRect: canvasRect)
+            guard canvas?.windowId == wid else { throw DesktopError.failed("could not bind --canvas-rect") }
+        }
         var attachments: [ImageAttachment] = []
-        var note = "app=\(target.name)"
+        var note = "app=\(target.name) windowRef=\(window.ref)"
+        if let canvas {
+            note += " canvas=\(canvas.normalizedRect) units=\(canvas.unitsWidth)x\(canvas.unitsHeight)"
+        } else {
+            note += " canvas=unbound"
+        }
         if let cursor {
             note += String(format: " cursor=(%.1f,%.1f)", cursor.x, cursor.y)
         }
@@ -245,6 +269,10 @@ struct Steer: AsyncParsableCommand {
                 note += String(format: " window=(%.0f,%.0f,%.0f,%.0f) keyframe", winImg.frame.x, winImg.frame.y, winImg.frame.width, winImg.frame.height)
             }
         }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        guard deadlineNs > nowNs else { throw CancellationError() }
+        let remainingMs = Int((deadlineNs - nowNs) / 1_000_000)
+        engine.noteShown(snapshot, refs: [window.ref], options: options, canvas: canvas)
         return ObservationBundle(
             obsSeq: obsSeq, baselineGen: obsSeq, intentRevision: intentRev,
             app: target, goal: goal, semanticDiff: note,
@@ -275,66 +303,101 @@ struct Steer: AsyncParsableCommand {
         let attention: AttentionPolicy = foreground ? .foreground : .backgroundFirst
         let allowImages = !DecisionScreenChecker.remoteImagesDisabled
         let engine = EngineFactory.make()
-        let judge: (any Judge)? = {
-            guard !noCritic else { return nil }
-            if ceiling.allowsRemoteInference {
-                return JudgeFactory.makeConfiguredJudge(remoteClient: Models.clientOrNil())
-            }
-            return LocalFoundationJudge.isAvailable ? LocalFoundationJudge() : nil
-        }()
-        let critic = judge.map { ActionCritic(judge: $0) }
+        let judge = noCritic ? nil : ActionCritic.configuredJudge(
+            privacy: ceiling, noRemoteImages: !allowImages, remoteClient: Models.clientOrNil()
+        )
+        let rect = canvasRect.flatMap(ToolCatalog.parseNormalizedRegion)
         let runner = MicroSteerRunner(maxTurns: maxTurns, privacy: ceiling, attention: attention)
         let goalText = goal
         let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(budgetMs) * 1_000_000
 
+        let remainingMs: @Sendable () -> Int = {
+            let now = DispatchTime.now().uptimeNanoseconds
+            return now < deadlineNs ? Int((deadlineNs - now) / 1_000_000) : 0
+        }
         let observeFn: @Sendable (UInt64, UInt64, String?, ScreenRect?) async throws -> ObservationBundle = { obsSeq, intentRev, feedback, crop in
             try await Self.captureObservation(
-                target: target, goal: goalText, obsSeq: obsSeq, intentRev: intentRev,
+                engine: engine, canvasRect: rect, target: target, goal: goalText, obsSeq: obsSeq, intentRev: intentRev,
                 feedback: feedback, crop: crop, allowImages: allowImages,
                 ceiling: ceiling, attention: attention, deadlineNs: deadlineNs
             )
         }
-        let hasCritic = critic != nil
-        let executeFn: @Sendable (String) async throws -> (succeeded: Bool, safetyBlocked: Bool, summary: String, afterJPEG: Data?) = { dsl in
-            let nowNs = DispatchTime.now().uptimeNanoseconds
-            guard deadlineNs > nowNs else { throw CancellationError() }
-            let rem = max(1_000, min(15_000, Int((deadlineNs - nowNs) / 1_000_000)))
-            var call = try GoalArguments.act(
-                program: dsl, app: target.name, timeBudgetMs: rem, maxSteps: 16,
-                delivery: delivery, after: .none, refsNeedObservation: false
+        let observedWindow: @Sendable () async throws -> WindowInfo = {
+            try OperationContext.checkLive()
+            guard remainingMs() > 0 else { throw CancellationError() }
+            guard let shown = engine.lastShown(target),
+                  let window = shown.windows.first(where: \.isFocused) ?? shown.windows.first,
+                  let id = window.windowId, await focusedWindowId(target) == id else {
+                throw DesktopError.destinationChanged("the observed window changed")
+            }
+            return window
+        }
+        let executeFn: @Sendable (Program, Bool) async throws -> MicroSteerRunner.ExecutionResult = { program, allowAutoUndo in
+            let window = try await observedWindow()
+            let canvas = engine.lastCanvas(target)
+            try MicroSteerPlan.validateObservation(program, window: window, canvas: canvas)
+            if let canvas, program.steps.contains(where: { $0.target?.canvasTarget != nil }),
+               !(await desktop.verifyCanvasBorder(windowId: canvas.windowId, frame: canvas)) {
+                engine.setCanvas(nil, for: target)
+                throw DesktopError.destinationChanged("canvas changed; bind it again before drawing")
+            }
+            var request = GoalRequest(
+                app: String(target.pid), goal: goalText, timeBudgetMs: remainingMs(), maxSteps: runner.bounds.maxVerbsPerTurn,
+                delivery: delivery, explicit: false, refsNeedObservation: true, attention: attention, privacy: ceiling
             )
-            call.request.privacy = ceiling
-            let res = await engine.run(program: call.program, request: call.request, progress: printProgress)
-            let ok = res.status == .completed || res.status == .succeeded
-            var afterJPEG: Data?
-            if ok && hasCritic && allowImages {
-                let lastPtr = res.lastPointerPoint
-                let pic = await SharedPictureCapture.captureAfterPicture(
-                    desktop: desktop, appName: target.name, mode: .fovea, roi: nil,
-                    baselineWindowId: nil, allowanceMs: min(2_000, rem), engine: engine,
-                    actionBounds: res.strokeBounds ?? res.pointerBounds,
-                    captureVisualDiff: { t, w, cf, m, r, q in
-                        try await desktop.captureVisualDiff(baseline: nil, app: t, windowId: w, canvasFrame: cf, mode: m, roi: r, quality: q, cursorPoint: lastPtr)
+            let capture = judge != nil && allowAutoUndo ? try await ActCapture(
+                desktop: desktop, request: request, safety: engine.safety, allowanceMs: remainingMs()
+            ) : nil
+            if let baseline = capture?.baseline, baseline.windowId != window.windowId {
+                throw DesktopError.destinationChanged("critic baseline belongs to another window")
+            }
+            request.timeBudgetMs = min(runner.chunkBounds.maxElapsedMs, remainingMs())
+            guard request.timeBudgetMs > 0 else { throw CancellationError() }
+            try OperationContext.checkLive()
+            let result = await engine.run(program: program, request: request, progress: printProgress)
+            var exec = MicroSteerRunner.ExecutionResult(
+                succeeded: result.status == .completed || result.status == .succeeded,
+                safetyBlocked: result.status == .needsConfirmation, summary: result.summary,
+                executedDrawStrokeCount: result.executedDrawStrokeCount,
+                executedOtherMutatingCount: result.executedOtherMutatingCount,
+                lastDrawWindowId: result.lastDrawWindowId, hasUncertainReceipt: result.hasUncertainReceipt
+            )
+            if let judge, allowAutoUndo {
+                let roi = SharedPictureCapture.criticROI(
+                    result: result, picture: .init(), windowFrame: capture?.baseline?.windowFrame
+                )
+                let evaluation = await ActionCritic.evaluateAfterAct(
+                    intent: goalText, result: result, capture: roi.flatMap { capture?.criticCapture(roi: $0) },
+                    appName: request.app, delivery: delivery, privacy: ceiling, noRemoteImages: !allowImages,
+                    judge: judge, desktop: desktop, safety: engine.safety, sessionId: "rcu.steer", remainingMs: remainingMs
+                )
+                if evaluation.attemptedUndo { engine.invalidateShown(pid: target.pid) }
+                exec.criticNote = evaluation.note
+                exec.attemptedUndo = evaluation.attemptedUndo
+                exec.verifiedUndo = evaluation.verifiedUndo
+            }
+            return exec
+        }
+        let verifyDone: (@Sendable (String, [MicroSteerRunner.TurnRecord]) async throws -> (verified: Bool, reason: String))? = judge.map { judge in
+            { @Sendable _, _ in
+                let window = try await observedWindow()
+                guard GoalContract.derive(goal: goalText, criterion: nil).descriptions.isEmpty else {
+                    return (false, "the goal has obligations a screenshot alone cannot verify")
+                }
+                return try await Deadline.raceThrowing(nanoseconds: Deadline.clampedNanoseconds(ms: remainingMs()),
+                                                       timeoutError: CancellationError()) {
+                    let jpeg = try await SharedPictureCapture.windowJPEG(desktop: desktop, app: target, windowId: window.windowId)
+                    let verdict = try await judge.decide(
+                        state: [.text("Goal: \(goalText)"), .jpeg(jpeg)],
+                        questions: [.yesNo("done", "Does this fresh window image clearly demonstrate the complete goal? Answer no if the result is not visible.")],
+                        sessionId: "rcu.steer.done"
+                    )
+                    guard case .yesNo(let p) = verdict.answers["done"], (ReactionPolicy.acceptAbove...1).contains(p) else {
+                        return (false, "the judge could not confirm the goal on screen")
                     }
-                )
-                afterJPEG = pic.image
+                    return (true, "goal visible")
+                }
             }
-            return (succeeded: ok, safetyBlocked: res.status == .needsConfirmation, summary: res.summary, afterJPEG: afterJPEG)
-        }
-        let critiqueFn: (@Sendable (Data, String) async throws -> MicroSteerRunner.CriticVerdict?)? = critic.map { activeCritic in
-            { @Sendable jpeg, intent in
-                let verdict = try await activeCritic.evaluate(after: jpeg, intent: intent, sessionId: "rcu.steer")
-                return MicroSteerRunner.CriticVerdict(
-                    shouldUndo: verdict.shouldUndo,
-                    summary: verdict.summaryLine(undone: false),
-                    recommendation: verdict.recommendation.rawValue
-                )
-            }
-        }
-        let undoFn: @Sendable () async throws -> Void = {
-            guard OperationContext.current?.signal.isRevoked != true, !Task.isCancelled else { return }
-            _ = try? await desktop.perform(.key(KeyCombo(key: "z", modifiers: [.command])),
-                                           on: target, preference: delivery, window: nil)
         }
 
         let outcome: MicroSteerRunner.Outcome = try await Lifecycle.operation {
@@ -344,7 +407,7 @@ struct Steer: AsyncParsableCommand {
             )
             let result = await runner.run(
                 goal: goalText, app: target, session: session,
-                observe: observeFn, execute: executeFn, critique: critiqueFn, undo: undoFn
+                observe: observeFn, execute: executeFn, verifyDone: verifyDone
             )
             await session.close()
             return result
@@ -353,6 +416,7 @@ struct Steer: AsyncParsableCommand {
         if json {
             let report = JSONReport(
                 reason: outcome.reason.rawValue,
+                verified: outcome.verified,
                 summary: outcome.summary,
                 undoCount: outcome.undoCount,
                 turns: outcome.turns.map {
@@ -368,7 +432,7 @@ struct Steer: AsyncParsableCommand {
             }
             print("steer \(outcome.reason.rawValue): \(outcome.summary) (\(outcome.turns.count) turn(s), \(outcome.undoCount) undo(s))")
         }
-        if outcome.reason != .done { throw ExitCode(2) }
+        if outcome.reason != .done || !outcome.verified { throw ExitCode(2) }
     }
 }
 

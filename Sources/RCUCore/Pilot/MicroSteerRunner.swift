@@ -17,6 +17,41 @@ public struct MicroSteerRunner: Sendable {
         }
     }
 
+    public struct ExecutionResult: Sendable {
+        public var succeeded: Bool
+        public var safetyBlocked: Bool
+        public var summary: String
+        public var afterJPEG: Data?
+        public var executedDrawStrokeCount: Int
+        public var executedOtherMutatingCount: Int
+        public var lastDrawWindowId: UInt32?
+        public var hasUncertainReceipt: Bool
+        public var criticNote: String?
+        public var attemptedUndo: Bool
+        public var verifiedUndo: Bool
+
+        public init(succeeded: Bool, safetyBlocked: Bool = false, summary: String, afterJPEG: Data? = nil,
+                    executedDrawStrokeCount: Int = 0, executedOtherMutatingCount: Int = 0,
+                    lastDrawWindowId: UInt32? = nil, hasUncertainReceipt: Bool = false, criticNote: String? = nil,
+                    attemptedUndo: Bool = false, verifiedUndo: Bool = false) {
+            self.succeeded = succeeded
+            self.safetyBlocked = safetyBlocked
+            self.summary = summary
+            self.afterJPEG = afterJPEG
+            self.executedDrawStrokeCount = executedDrawStrokeCount
+            self.executedOtherMutatingCount = executedOtherMutatingCount
+            self.lastDrawWindowId = lastDrawWindowId
+            self.hasUncertainReceipt = hasUncertainReceipt
+            self.criticNote = criticNote
+            self.attemptedUndo = attemptedUndo
+            self.verifiedUndo = verifiedUndo
+        }
+
+        var singleCertainDraw: Bool {
+            executedDrawStrokeCount == 1 && executedOtherMutatingCount == 0 && !hasUncertainReceipt
+        }
+    }
+
     public struct TurnRecord: Equatable, Sendable {
         public var turn: Int
         public var obsSeq: UInt64
@@ -39,6 +74,7 @@ public struct MicroSteerRunner: Sendable {
         public var summary: String
         public var turns: [TurnRecord]
         public var undoCount: Int
+        public var verified: Bool = false
     }
 
     public let maxTurns: Int
@@ -62,9 +98,10 @@ public struct MicroSteerRunner: Sendable {
         app: AppRef,
         session: any PilotSession,
         observe: @Sendable (_ obsSeq: UInt64, _ intentRev: UInt64, _ feedback: String?, _ crop: ScreenRect?) async throws -> ObservationBundle,
-        execute: @Sendable (_ dsl: String) async throws -> (succeeded: Bool, safetyBlocked: Bool, summary: String, afterJPEG: Data?),
+        execute: @Sendable (_ program: Program, _ allowAutoUndo: Bool) async throws -> ExecutionResult,
         critique: (@Sendable (_ afterJPEG: Data, _ intent: String) async throws -> CriticVerdict?)? = nil,
-        undo: @Sendable () async throws -> Void
+        undo: (@Sendable () async throws -> Void)? = nil,
+        verifyDone: (@Sendable (_ summary: String, _ turns: [TurnRecord]) async throws -> (verified: Bool, reason: String))? = nil
     ) async -> Outcome {
         var coordinator = PilotCoordinator(bounds: chunkBounds, maxConsecutiveRecoveries: 2)
         var records: [TurnRecord] = []
@@ -72,126 +109,157 @@ public struct MicroSteerRunner: Sendable {
         var pendingCrop: ScreenRect?
         var consecutiveUndos = 0
         var totalUndos = 0
+        var undoableWindow: UInt32?
+
+        func outcome(_ reason: Outcome.Reason, _ summary: String, verified: Bool = false) -> Outcome {
+            Outcome(reason: reason, summary: summary, turns: records, undoCount: totalUndos, verified: verified)
+        }
 
         for turn in 1...maxTurns {
-            if Task.isCancelled || OperationContext.current?.signal.isRevoked == true {
-                return Outcome(reason: .cancelled, summary: "cancelled before turn \(turn)", turns: records, undoCount: totalUndos)
-            }
             let seq = coordinator.nextObservationSeq()
             let intentRev = coordinator.intentRevision
-            let bundle: ObservationBundle
+            var record = TurnRecord(turn: turn, obsSeq: seq, status: "observe_error", undone: false)
+            var tool: (id: String?, name: String)?
+            func acknowledge(_ status: String, error: String? = nil) async {
+                guard let tool, let id = tool.id else { return }
+                var response = ["status": status]
+                response["error_code"] = error
+                try? await session.ackToolCall(id: id, name: tool.name, outcome: response)
+            }
+
             do {
-                bundle = try await observe(seq, intentRev, feedback, pendingCrop)
+                try OperationContext.checkLive()
+                let bundle = try await observe(seq, intentRev, feedback, pendingCrop)
                 pendingCrop = nil
-            } catch is CancellationError {
-                return Outcome(reason: .cancelled, summary: "cancelled while observing", turns: records, undoCount: totalUndos)
-            } catch {
-                if coordinator.circuitBreaker.recordRecovery(reason: "observe failed: \(error)") {
-                    return Outcome(reason: .circuitBreaker, summary: coordinator.circuitBreaker.trippedReason ?? "\(error)", turns: records, undoCount: totalUndos)
-                }
-                feedback = "observation error: \(error)"
-                records.append(TurnRecord(turn: turn, obsSeq: seq, status: "observe_error", dsl: nil, criticSummary: nil, undone: false))
-                continue
-            }
-
-            let response: PilotResponse
-            do {
-                response = try await session.step(bundle: bundle)
-            } catch is CancellationError {
-                return Outcome(reason: .cancelled, summary: "cancelled waiting for pilot", turns: records, undoCount: totalUndos)
-            } catch {
-                if coordinator.circuitBreaker.recordRecovery(reason: "pilot error: \(error)") {
-                    return Outcome(reason: .circuitBreaker, summary: coordinator.circuitBreaker.trippedReason ?? "\(error)", turns: records, undoCount: totalUndos)
-                }
-                feedback = "pilot error: \(error)"
-                records.append(TurnRecord(turn: turn, obsSeq: seq, status: "pilot_error", dsl: nil, criticSummary: nil, undone: false))
-                continue
-            }
-
-            switch response {
-            case .done(let summary, _, _, let callId, _):
-                if let callId { try? await session.ackToolCall(id: callId, name: "finish_task", outcome: ["status": "ok"]) }
-                records.append(TurnRecord(turn: turn, obsSeq: seq, status: "done", dsl: nil, criticSummary: nil, undone: false))
-                return Outcome(reason: .done, summary: summary, turns: records, undoCount: totalUndos)
-
-            case .escalate(let reason, _, _, let callId):
-                if let callId { try? await session.ackToolCall(id: callId, name: "escalate", outcome: ["status": "ok"]) }
-                records.append(TurnRecord(turn: turn, obsSeq: seq, status: "escalated", dsl: nil, criticSummary: nil, undone: false))
-                return Outcome(reason: .escalated, summary: reason, turns: records, undoCount: totalUndos)
-
-            case .requestCrop(_, let rect, let reason, _, _, let callId):
-                pendingCrop = rect
-                feedback = "provided requested crop (\(reason))"
-                if let callId { try? await session.ackToolCall(id: callId, name: "request_crop", outcome: ["status": "ok"]) }
-                records.append(TurnRecord(turn: turn, obsSeq: seq, status: "crop", dsl: nil, criticSummary: nil, undone: false))
-
-            case .planChunk(let dsl, let gotSeq, let gotIntent, let isComplete, let hasNext, let callId, let usage):
-                switch coordinator.admitChunk(dsl: dsl, obsSeq: gotSeq, intentRevision: gotIntent,
-                                              isComplete: isComplete, hasNextBoundary: hasNext,
-                                              usage: usage, privacy: privacy, attention: attention) {
-                case .failure(let rej):
-                    if let callId { try? await session.ackToolCall(id: callId, name: "run_plan", outcome: ["status": "rejected", "error_code": "invalid_argument"]) }
-                    if coordinator.circuitBreaker.recordRecovery(reason: rej.description) {
-                        return Outcome(reason: .circuitBreaker, summary: coordinator.circuitBreaker.trippedReason ?? rej.description, turns: records, undoCount: totalUndos)
+                record.status = "pilot_error"
+                let response = try await session.step(bundle: bundle)
+                try OperationContext.checkLive()
+                record.status = "rejected"
+                switch response {
+                case .done(let summary, let s, let r, let id, _):
+                    tool = (id, "finish_task")
+                    try coordinator.validateStamp(obsSeq: s, intentRevision: r)
+                    guard let verifyDone else {
+                        record.status = "unverified"
+                        records.append(record)
+                        await acknowledge("unverified")
+                        return outcome(.done, "unverified: \(summary)")
                     }
-                    feedback = "chunk rejected: \(rej.description)"
-                    records.append(TurnRecord(turn: turn, obsSeq: seq, status: "rejected", dsl: dsl, criticSummary: nil, undone: false))
+                    record.status = "unverified"
+                    let verdict = try await verifyDone(summary, records)
+                    try OperationContext.checkLive()
+                    guard verdict.verified else { throw PilotRejection.rejectedEarly(verdict.reason) }
+                    record.status = "done"
+                    records.append(record)
+                    await acknowledge("ok")
+                    return outcome(.done, summary, verified: true)
 
-                case .success:
-                    do {
-                        let exec = try await execute(dsl)
-                        if exec.safetyBlocked {
-                            coordinator.circuitBreaker.recordSafetyBlock(reason: exec.summary)
-                            if let callId { try? await session.ackToolCall(id: callId, name: "run_plan", outcome: ["status": "rejected", "error_code": "policy_blocked"]) }
-                            records.append(TurnRecord(turn: turn, obsSeq: seq, status: "safety_blocked", dsl: dsl, criticSummary: nil, undone: false))
-                            return Outcome(reason: .circuitBreaker, summary: coordinator.circuitBreaker.trippedReason ?? exec.summary, turns: records, undoCount: totalUndos)
+                case .escalate(let reason, let s, let r, let id):
+                    tool = (id, "escalate")
+                    try coordinator.validateStamp(obsSeq: s, intentRevision: r)
+                    record.status = "escalated"
+                    records.append(record)
+                    await acknowledge("ok")
+                    return outcome(.escalated, reason)
+
+                case .requestCrop(_, let rect, let reason, let s, let r, let id):
+                    tool = (id, "request_crop")
+                    try coordinator.validateStamp(obsSeq: s, intentRevision: r)
+                    pendingCrop = rect
+                    feedback = "provided requested crop (\(reason))"
+                    record.status = "crop"
+
+                case .planChunk(let dsl, let gotSeq, let gotIntent, let isComplete, let hasNext, let id, let usage):
+                    tool = (id, "run_plan")
+                    record.dsl = dsl
+                    let admitted = try coordinator.admitChunk(
+                        dsl: dsl, obsSeq: gotSeq, intentRevision: gotIntent, isComplete: isComplete,
+                        hasNextBoundary: hasNext, usage: usage, privacy: privacy, attention: attention
+                    ).get()
+                    let program = admitted.plan.source
+                    let streak = try MicroSteerPlan.validateAdmittedProgram(
+                        program, bounds: bounds, priorConsecutiveUndos: consecutiveUndos
+                    )
+                    let hasDraw = program.steps.contains { $0.action == .draw }
+                    let allowsUndo = consecutiveUndos < bounds.maxConsecutiveUndos && hasDraw
+                    if program.steps.contains(where: { $0.action == .key }) {
+                        guard program.steps.count == 1, let id = undoableWindow,
+                              bundle.images.first?.windowId == id else {
+                            throw PilotRejection.rejectedEarly("cmd+z requires a preceding single, certain draw in this window")
                         }
-                        if !exec.succeeded {
-                            if let callId { try? await session.ackToolCall(id: callId, name: "run_plan", outcome: ["status": "failed"]) }
-                            if coordinator.circuitBreaker.recordRecovery(reason: exec.summary) {
-                                return Outcome(reason: .circuitBreaker, summary: coordinator.circuitBreaker.trippedReason ?? exec.summary, turns: records, undoCount: totalUndos)
-                            }
-                            feedback = "execution failed: \(exec.summary)"
-                            records.append(TurnRecord(turn: turn, obsSeq: seq, status: "failed", dsl: dsl, criticSummary: nil, undone: false))
-                            continue
-                        }
-                        var undone = false
-                        var criticLine: String?
-                        if let critique, let jpeg = exec.afterJPEG, let verdict = try? await critique(jpeg, goal) {
-                            criticLine = verdict.summary
-                            if verdict.shouldUndo && consecutiveUndos < bounds.maxConsecutiveUndos {
-                                if !Task.isCancelled && OperationContext.current?.signal.isRevoked != true {
-                                    try? await undo()
-                                    undone = true
-                                    consecutiveUndos += 1
-                                    totalUndos += 1
-                                }
-                            } else if !verdict.shouldUndo {
-                                consecutiveUndos = 0
-                            }
-                            feedback = undone
-                                ? "critic recommended undo (\(verdict.recommendation)); undid previous chunk — adjust and retry"
-                                : "ok; \(verdict.summary)"
-                        } else {
-                            consecutiveUndos = 0
-                            feedback = "ok: \(exec.summary)"
-                        }
-                        coordinator.circuitBreaker.recordSuccess()
-                        if let callId { try? await session.ackToolCall(id: callId, name: "run_plan", outcome: ["status": "ok"]) }
-                        records.append(TurnRecord(turn: turn, obsSeq: seq, status: undone ? "undone" : "ok",
-                                                  dsl: dsl, criticSummary: criticLine, undone: undone))
-                    } catch is CancellationError {
-                        return Outcome(reason: .cancelled, summary: "cancelled during execution", turns: records, undoCount: totalUndos)
-                    } catch {
-                        if coordinator.circuitBreaker.recordRecovery(reason: "execute error: \(error)") {
-                            return Outcome(reason: .circuitBreaker, summary: coordinator.circuitBreaker.trippedReason ?? "\(error)", turns: records, undoCount: totalUndos)
-                        }
-                        feedback = "execute error: \(error)"
-                        records.append(TurnRecord(turn: turn, obsSeq: seq, status: "error", dsl: dsl, criticSummary: nil, undone: false))
                     }
+                    undoableWindow = nil
+                    record.status = "error"
+                    try OperationContext.checkLive()
+                    let exec = try await execute(program, allowsUndo)
+                    record.criticSummary = exec.criticNote
+                    if exec.safetyBlocked {
+                        coordinator.circuitBreaker.recordSafetyBlock(reason: exec.summary)
+                        record.status = "safety_blocked"
+                        records.append(record)
+                        await acknowledge("rejected", error: "policy_blocked")
+                        return outcome(.circuitBreaker, coordinator.circuitBreaker.trippedReason ?? exec.summary)
+                    }
+                    guard exec.succeeded else {
+                        record.status = "failed"
+                        throw PilotRejection.rejectedEarly(exec.summary)
+                    }
+                    let eligible = allowsUndo && exec.singleCertainDraw
+                    if exec.attemptedUndo {
+                        guard eligible && exec.verifiedUndo else {
+                            record.status = "undo_failed"
+                            throw PilotRejection.rejectedEarly(exec.criticNote ?? "undo could not be verified")
+                        }
+                        record.undone = true
+                    } else if eligible, let critique, let jpeg = exec.afterJPEG,
+                              let verdict = try await critique(jpeg, goal) {
+                        record.criticSummary = verdict.summary
+                        if verdict.shouldUndo, let undo {
+                            record.status = "undo_failed"
+                            try OperationContext.checkLive()
+                            try await undo()
+                            record.undone = true
+                        }
+                    }
+                    if record.undone {
+                        consecutiveUndos += 1
+                        totalUndos += 1
+                    } else if allowsUndo || !exec.singleCertainDraw {
+                        consecutiveUndos = streak
+                        if eligible, let id = exec.lastDrawWindowId, id != 0 {
+                            undoableWindow = id
+                        }
+                    }
+                    record.status = record.undone ? "undone" : "ok"
+                    feedback = "\(record.status): \(record.criticSummary ?? exec.summary)"
+                    coordinator.circuitBreaker.recordSuccess()
+                }
+                records.append(record)
+                await acknowledge(record.status == "undone" ? "undone" : "ok")
+            } catch {
+                let message = "\(record.status): \(error)"
+                if error is CancellationError || Task.isCancelled || OperationContext.current?.signal.isRevoked == true {
+                    if record.status == "undo_failed" {
+                        record.criticSummary = message
+                        records.append(record)
+                    }
+                    return outcome(.cancelled, "cancelled during turn \(turn): \(message)")
+                }
+                feedback = message
+                if record.status == "undo_failed" || record.status == "unverified" {
+                    record.criticSummary = message
+                }
+                records.append(record)
+                if record.status == "rejected" {
+                    await acknowledge("rejected", error: "invalid_argument")
+                } else {
+                    await acknowledge("failed", error: record.status)
+                }
+                if coordinator.circuitBreaker.recordRecovery(reason: message) {
+                    return outcome(.circuitBreaker, coordinator.circuitBreaker.trippedReason ?? message)
                 }
             }
         }
-        return Outcome(reason: .maxTurns, summary: "reached maxTurns (\(maxTurns))", turns: records, undoCount: totalUndos)
+        return outcome(.maxTurns, "reached maxTurns (\(maxTurns))")
     }
 }

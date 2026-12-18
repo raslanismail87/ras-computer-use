@@ -153,7 +153,7 @@ public enum PilotRejection: Error, Equatable, Sendable, CustomStringConvertible 
     public var description: String {
         switch self {
         case .circuitBreakerTripped(let r): return r
-        case .staleObservation(let exp, let got): return "stale pilot response: obs_seq \(got) < \(exp)"
+        case .staleObservation(let exp, let got): return "stale pilot response: obs_seq \(got) != \(exp)"
         case .staleIntentRevision(let exp, let got): return "stale pilot response: intent_rev \(got) != \(exp)"
         case .incompleteDraft(let r): return "incomplete draft (no complete candidate or next: boundary): \(r)"
         case .rejectedEarly(let r): return r
@@ -201,6 +201,16 @@ public struct PilotCoordinator: Sendable {
         return intentRevision
     }
 
+    func validateStamp(obsSeq: UInt64, intentRevision gotIntent: UInt64) throws(PilotRejection) {
+        if let reason = circuitBreaker.trippedReason { throw .circuitBreakerTripped(reason) }
+        guard obsSeq == latestObsSeq else {
+            throw .staleObservation(expectedAtLeast: latestObsSeq, got: obsSeq)
+        }
+        guard gotIntent == intentRevision else {
+            throw .staleIntentRevision(expected: intentRevision, got: gotIntent)
+        }
+    }
+
     /// Admits a raw `PlanDSL` chunk emitted by a pilot against sequence/intent, completeness, chunk bounds,
     /// `PlanDSL.parse`, and `IRAdmitter`. Never executes or mutates the desktop.
     public func admitChunk(dsl: String, obsSeq: UInt64, intentRevision gotIntent: UInt64,
@@ -209,15 +219,8 @@ public struct PilotCoordinator: Sendable {
                            inputs: [String: String] = [:],
                            privacy: PrivacyPolicy = .full,
                            attention: AttentionPolicy = .backgroundFirst) -> Result<PilotAdmittedChunk, PilotRejection> {
-        if let reason = circuitBreaker.trippedReason {
-            return .failure(.circuitBreakerTripped(reason))
-        }
-        if obsSeq != latestObsSeq {
-            return .failure(.staleObservation(expectedAtLeast: latestObsSeq, got: obsSeq))
-        }
-        if gotIntent != intentRevision {
-            return .failure(.staleIntentRevision(expected: intentRevision, got: gotIntent))
-        }
+        do { try validateStamp(obsSeq: obsSeq, intentRevision: gotIntent) }
+        catch { return .failure(error) }
         guard isComplete || hasNextBoundary else {
             return .failure(.incompleteDraft("streaming chunk cannot be executed prior to completion or next:"))
         }
@@ -295,6 +298,8 @@ public struct PilotCoordinator: Sendable {
             switch s.action {
             case .read, .scan, .wait, .hover, .frame, .escalate, .conditional, .ensure:
                 break
+            case .draw:
+                count += (try? StrokeGeometry.parse(s.text ?? "").count) ?? 1
             case .fill:
                 count += max(1, s.fillEntries?.count ?? 0)
             case .adjust:

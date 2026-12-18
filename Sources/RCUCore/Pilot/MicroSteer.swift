@@ -36,6 +36,7 @@ public struct MicroSteerBounds: Codable, Equatable, Hashable, Sendable {
 
 public enum MicroSteerError: Error, Equatable, Sendable, CustomStringConvertible {
     case emptyPlan
+    case unsupported(String)
     case tooManyVerbs(Int, limit: Int)
     case nonFiniteCoordinate
     case deltaExceedsLimit(Double, limit: Double)
@@ -44,6 +45,7 @@ public enum MicroSteerError: Error, Equatable, Sendable, CustomStringConvertible
 
     public var description: String {
         switch self {
+        case .unsupported(let reason): return "unsupported micro-steer program: \(reason)"
         case .emptyPlan: return "micro-steer plan is empty"
         case .tooManyVerbs(let n, let limit): return "micro-steer plan has \(n) verbs (limit \(limit))"
         case .nonFiniteCoordinate: return "micro-steer verb contains a non-finite coordinate"
@@ -64,6 +66,14 @@ public struct MicroSteerPlan: Codable, Equatable, Sendable {
         self.intent = intent
     }
 
+    private static func validateDelta(_ dx: Double, _ dy: Double, bounds: MicroSteerBounds) throws {
+        guard dx.isFinite, dy.isFinite else { throw MicroSteerError.nonFiniteCoordinate }
+        let distance = hypot(dx, dy)
+        if distance > bounds.maxDeltaPt {
+            throw MicroSteerError.deltaExceedsLimit(distance, limit: bounds.maxDeltaPt)
+        }
+    }
+
     public func validate(bounds: MicroSteerBounds = .default, priorConsecutiveUndos: Int = 0) throws {
         guard !verbs.isEmpty else { throw MicroSteerError.emptyPlan }
         guard verbs.count <= bounds.maxVerbsPerTurn else {
@@ -74,9 +84,7 @@ public struct MicroSteerPlan: Codable, Equatable, Sendable {
             switch verb {
             case .moveRel(let dx, let dy):
                 undos = 0
-                guard dx.isFinite, dy.isFinite else { throw MicroSteerError.nonFiniteCoordinate }
-                let dist = hypot(dx, dy)
-                if dist > bounds.maxDeltaPt { throw MicroSteerError.deltaExceedsLimit(dist, limit: bounds.maxDeltaPt) }
+                try Self.validateDelta(dx, dy, bounds: bounds)
             case .strokeSeg(let pts, _):
                 undos = 0
                 guard pts.count >= 2 else { throw MicroSteerError.invalidSegment("needs at least 2 points") }
@@ -84,9 +92,7 @@ public struct MicroSteerPlan: Codable, Equatable, Sendable {
                     throw MicroSteerError.invalidSegment("\(pts.count) points exceeds limit \(bounds.maxSegmentPoints)")
                 }
                 for p in pts {
-                    guard p.x.isFinite, p.y.isFinite else { throw MicroSteerError.nonFiniteCoordinate }
-                    let dist = hypot(p.x, p.y)
-                    if dist > bounds.maxDeltaPt { throw MicroSteerError.deltaExceedsLimit(dist, limit: bounds.maxDeltaPt) }
+                    try Self.validateDelta(p.x, p.y, bounds: bounds)
                 }
             case .clickHere, .done:
                 undos = 0
@@ -99,9 +105,86 @@ public struct MicroSteerPlan: Codable, Equatable, Sendable {
         }
     }
 
-    /// Compiles a validated micro-steering plan into standard `PlanDSL` anchored at `origin` inside `windowRef`
-    /// (`windowFrame` is used to clamp/map `strokeSeg` coordinates cleanly without leaving the target window).
-    public func toPlanDSL(origin: ScreenPoint, windowFrame: ScreenRect,
+    /// Returns the undo streak after successful execution. Read-only steps cannot reset the limit.
+    @discardableResult
+    public static func validateAdmittedProgram(_ program: Program, bounds: MicroSteerBounds = .default,
+                                               priorConsecutiveUndos: Int = 0) throws -> Int {
+        let resolved = program.resolved(with: [:])
+        guard resolved.handlers.isEmpty else { throw MicroSteerError.unsupported("event handlers") }
+        guard !resolved.steps.isEmpty else { throw MicroSteerError.emptyPlan }
+        let steps = PlanDSL.allSteps(resolved)
+        guard steps.count <= bounds.maxVerbsPerTurn else {
+            throw MicroSteerError.tooManyVerbs(steps.count, limit: bounds.maxVerbsPerTurn)
+        }
+        var undos = max(0, priorConsecutiveUndos)
+        for step in steps {
+            switch step.action {
+            case .hover, .click:
+                guard let target = step.target, target.fallbacks.isEmpty else {
+                    throw MicroSteerError.unsupported("missing or alternative pointer target")
+                }
+                if let offset = target.cursorOffset {
+                    try validateDelta(offset.x, offset.y, bounds: bounds)
+                }
+                if step.action == .click { undos = 0 }
+            case .draw:
+                guard step.options?["fill"] == nil else {
+                    throw MicroSteerError.invalidSegment("fill has a frame-dependent stroke count")
+                }
+                let paths: [StrokeGeometry.Path]
+                do { paths = try StrokeGeometry.parse(step.text ?? "") }
+                catch { throw MicroSteerError.invalidSegment("\(error)") }
+                for path in paths {
+                    let points = 1 + path.segments.count
+                    guard points <= bounds.maxSegmentPoints else {
+                        throw MicroSteerError.invalidSegment("\(points) points exceeds limit \(bounds.maxSegmentPoints)")
+                    }
+                }
+                undos = 0
+            case .key:
+                guard step.text.flatMap(KeyCombo.init(parsing:)) == KeyCombo(key: "z", modifiers: [.command]) else {
+                    throw MicroSteerError.unsupported("only key cmd+z is allowed")
+                }
+                undos += 1
+                guard undos <= bounds.maxConsecutiveUndos else {
+                    throw MicroSteerError.tooManyConsecutiveUndos(undos, limit: bounds.maxConsecutiveUndos)
+                }
+            case .wait, .frame: break
+            default: throw MicroSteerError.unsupported(step.action.rawValue)
+            }
+        }
+        return undos
+    }
+
+    public static func validateObservation(_ program: Program, window: WindowInfo, canvas: CanvasFrame?) throws {
+        let resolved = program.resolved(with: [:])
+        if let unseen = TaskEngine.bareRefs(resolved).first(where: { $0 != window.ref }) {
+            throw MicroSteerError.unsupported("the observation did not show \(unseen)")
+        }
+        var bound = window.windowId != nil && canvas?.windowId == window.windowId
+        for step in resolved.steps {
+            if step.target?.canvasTarget != nil && !bound {
+                throw MicroSteerError.unsupported("no bound canvas; use frame canvas = \(window.ref)@(x,y,w,h) first")
+            }
+            if step.action == .frame {
+                guard step.target == nil || step.target == Target(ref: window.ref) else {
+                    throw MicroSteerError.unsupported("bind the observed window \(window.ref)")
+                }
+                bound = true
+            }
+        }
+    }
+
+    public func toPlanDSL(origin: ScreenPoint, canvasFrame: ScreenRect,
+                          hand: StrokeGeometry.HandFeel = .natural,
+                          pressureGamma: Double? = nil,
+                          bounds: MicroSteerBounds = .default,
+                          priorConsecutiveUndos: Int = 0) throws -> String {
+        try toPlanDSL(origin: origin, windowFrame: canvasFrame, canvasFrame: canvasFrame, hand: hand,
+                      pressureGamma: pressureGamma, bounds: bounds, priorConsecutiveUndos: priorConsecutiveUndos)
+    }
+
+    public func toPlanDSL(origin: ScreenPoint, windowFrame: ScreenRect, canvasFrame: ScreenRect? = nil,
                           hand: StrokeGeometry.HandFeel = .natural,
                           pressureGamma: Double? = nil,
                           bounds: MicroSteerBounds = .default,
@@ -114,8 +197,8 @@ public struct MicroSteerPlan: Codable, Equatable, Sendable {
         var cur = origin
         var lines: [String] = []
         var stepNo = 1
-        let bw = max(1.0, windowFrame.width)
-        let bh = max(1.0, windowFrame.height)
+        let canvas = canvasFrame ?? windowFrame
+        guard !canvas.isEmpty else { throw MicroSteerError.invalidSegment("empty canvas") }
         for verb in verbs {
             switch verb {
             case .moveRel(let dx, let dy):
@@ -125,19 +208,19 @@ public struct MicroSteerPlan: Codable, Equatable, Sendable {
                 stepNo += 1
             case .strokeSeg(let pts, let pressure):
                 let coords = pts.map { rel -> String in
-                    let sx = max(windowFrame.minX, min(windowFrame.maxX - 1, cur.x + rel.x)) - windowFrame.minX
-                    let sy = max(windowFrame.minY, min(windowFrame.maxY - 1, cur.y + rel.y)) - windowFrame.minY
+                    let sx = max(canvas.minX, min(canvas.maxX - 1, cur.x + rel.x)) - canvas.minX
+                    let sy = max(canvas.minY, min(canvas.maxY - 1, cur.y + rel.y)) - canvas.minY
                     return "\(fmt(sx)),\(fmt(sy))"
                 }
-                var opts = ["box=0,0,\(fmt(bw)),\(fmt(bh))", "quality=smooth", "hand=\(hand.rawValue)"]
+                var opts = ["box=0,0,\(fmt(canvas.width)),\(fmt(canvas.height))", "quality=smooth", "hand=\(hand.rawValue)"]
                 if let pressure, !pressure.isEmpty { opts.append("pressure=\(pressure)") }
                 if let g = pressureGamma, g.isFinite, (0.15...4.0).contains(g) {
                     opts.append("pressure_gamma=\(fmt(g))")
                 }
                 lines.append("\(stepNo) draw canvas \"spline \(coords.joined(separator: " "))\" \(opts.joined(separator: " "))")
                 if let last = pts.last {
-                    cur = ScreenPoint(x: max(windowFrame.minX, min(windowFrame.maxX - 1, cur.x + last.x)),
-                                      y: max(windowFrame.minY, min(windowFrame.maxY - 1, cur.y + last.y)))
+                    cur = ScreenPoint(x: max(canvas.minX, min(canvas.maxX - 1, cur.x + last.x)),
+                                      y: max(canvas.minY, min(canvas.maxY - 1, cur.y + last.y)))
                 }
                 stepNo += 1
             case .clickHere:
