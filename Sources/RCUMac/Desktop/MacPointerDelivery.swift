@@ -518,9 +518,10 @@ extension MacDesktop {
                 drawFeedback = nil
             }
             let unaddressedBefore = Background.unaddressedPosts
-            Self.emitStagePointer(action, background: true, windowId: target)
+            let onStrokeStart = Self.stageStrokeEmitter(for: action, background: true, windowId: target)
+            Self.emitStagePointer(action, background: true, windowId: target, emitDraw: onStrokeStart == nil)
             let seen = try await inBackground(app, window: target, around: Self.sample(points), activate: makeKey, knownBounds: targetBounds) { poster, _ in
-                try Self.deliver(action, poster: poster, target: .process(app.pid), windowId: target, dragFeedback: dragFeedback, drawFeedback: drawFeedback)
+                try Self.deliver(action, poster: poster, target: .process(app.pid), windowId: target, dragFeedback: dragFeedback, drawFeedback: drawFeedback, onStrokeStart: onStrokeStart)
             }
             let unaddressed = Self.unaddressedNote(Background.unaddressedPosts - unaddressedBefore)
             if let unaddressed { Diagnostics.write("rcu: \(unaddressed) (\(app.name))\n") }
@@ -546,9 +547,10 @@ extension MacDesktop {
             await StageHub.shared.prepareForegroundGesture(env)
         }
         defer { StageHub.shared.finishForegroundGesture() }
-        Self.emitStagePointer(action, background: false, windowId: shownWindow)
+        let onStrokeStart = Self.stageStrokeEmitter(for: action, background: false, windowId: shownWindow)
+        Self.emitStagePointer(action, background: false, windowId: shownWindow, emitDraw: onStrokeStart == nil)
         try await EventPoster.shared.run(validate: { try Self.validatePointer(points, app: app, window: window) }) { poster in
-            try Self.deliver(action, poster: poster, target: .hid, windowId: nil, dragFeedback: dragFeedback)
+            try Self.deliver(action, poster: poster, target: .hid, windowId: nil, dragFeedback: dragFeedback, onStrokeStart: onStrokeStart)
         }
         return ActionOutcome(mode: .foreground, durationMs: elapsed())
     }
@@ -563,7 +565,15 @@ extension MacDesktop {
         return ScreenRect(x: minX - pad, y: minY - pad, width: max(2, maxX - minX + pad * 2), height: max(2, maxY - minY + pad * 2))
     }
 
-    private static func emitStagePointer(_ action: PrimitiveAction, background: Bool, windowId: CGWindowID?) {
+    private static func stageStrokeEmitter(for action: PrimitiveAction, background: Bool, windowId: CGWindowID?) -> (@Sendable (Stroke) -> Void)? {
+        guard case .draw = action, StageHub.shared.hasSink, let gen = OperationContext.current?.generation else { return nil }
+        return { s in
+            guard !s.points.isEmpty else { return }
+            StageHub.shared.emit(.pointerDraw(opGen: gen, points: s.points, pressures: s.pressures, background: background, windowId: windowId))
+        }
+    }
+
+    private static func emitStagePointer(_ action: PrimitiveAction, background: Bool, windowId: CGWindowID?, emitDraw: Bool = true) {
         guard StageHub.shared.hasSink, let gen = OperationContext.current?.generation else { return }
         switch action {
         case .click(let pt, let button, let count, _):
@@ -571,6 +581,7 @@ extension MacDesktop {
         case .drag(let pts, _, _, _):
             if !pts.isEmpty { StageHub.shared.emit(.pointerDrag(opGen: gen, points: pts, background: background, windowId: windowId)) }
         case .draw(let strokes, _, _):
+            guard emitDraw else { return }
             for s in strokes where !s.points.isEmpty {
                 StageHub.shared.emit(.pointerDraw(opGen: gen, points: s.points, pressures: s.pressures, background: background, windowId: windowId))
             }
@@ -811,14 +822,15 @@ extension MacDesktop {
 
     private static func deliver(_ action: PrimitiveAction, poster: EventPoster, target: EventPoster.Target, windowId: CGWindowID?,
                                 dragFeedback: EventPoster.DragFeedback? = nil,
-                                drawFeedback: EventPoster.DrawFeedback? = nil) throws {
+                                drawFeedback: EventPoster.DrawFeedback? = nil,
+                                onStrokeStart: (@Sendable (Stroke) -> Void)? = nil) throws {
         switch action {
         case .click(let p, let button, let count, let mods):
             try poster.click(p, button: button, count: count, modifiers: Set(mods), target: target, windowId: windowId)
         case .drag(let points, let pacing, let button, let mods):
             try poster.drag(points, pacingMicros: pacing, button: button, modifiers: Set(mods), target: target, windowId: windowId, feedback: dragFeedback)
         case .draw(let strokes, let pacing, let mods):
-            try poster.draw(strokes, pacingMicros: pacing, modifiers: Set(mods), target: target, windowId: windowId, feedback: drawFeedback)
+            try poster.draw(strokes, pacingMicros: pacing, modifiers: Set(mods), target: target, windowId: windowId, feedback: drawFeedback, onStrokeStart: onStrokeStart)
         case .hover(let p, let dwell):
             try poster.move(p, target: target)
             if dwell > 0 { usleep(UInt32(dwell) * 1000) }

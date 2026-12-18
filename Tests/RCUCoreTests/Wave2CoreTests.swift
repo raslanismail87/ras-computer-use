@@ -434,4 +434,16 @@ import Testing
                                         omittedImage: false, cropped: true)
         #expect(cropped.summaryLine.contains("12.5%") && cropped.summaryLine.contains("4200 px") && cropped.summaryLine.contains("[cropped]"))
     }
+
+    @Test func smoothQualityAcceleratesAtStartAndDeceleratesAtEnd() throws {
+        let frame = ScreenRect(x: 0, y: 0, width: 500, height: 100)
+        let opts = try StrokeGeometry.options(["box": "0,0,500,100", "quality": "smooth", "speed": "2000"])
+        let stroke = try #require(try StrokeGeometry.strokes("M 20 50 L 480 50", in: frame, options: opts).first)
+        #expect(stroke.points.count >= 6)
+        let firstStep = stroke.points[0].distance(to: stroke.points[1])
+        let midIdx = stroke.points.count / 2
+        let midStep = stroke.points[midIdx - 1].distance(to: stroke.points[midIdx])
+        let lastStep = stroke.points[stroke.points.count - 2].distance(to: stroke.points[stroke.points.count - 1])
+        #expect(firstStep < midStep && lastStep < midStep)
+    }
 }

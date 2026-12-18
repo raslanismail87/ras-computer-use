@@ -825,6 +825,8 @@ public enum StrokeGeometry {
 
     /// Default closure overlap (in screen points) for closed `Z` subpaths in `.smooth` quality mode.
     public static let defaultClosureOverlapPt = 2.5
+    /// Distance from stroke start over which `.smooth` quality mode accelerates for a natural lead-in.
+    static let smoothStartAccelLength = 14.0
     /// Distance from stroke end over which `.smooth` quality mode decelerates so stabilizers catch up.
     static let smoothEndDecelLength = 20.0
     /// Curvature drag coefficient `c` in `v(κ) = v_max / (1 + c * |κ|)`.
@@ -927,6 +929,10 @@ public enum StrokeGeometry {
             if isTaper {
                 for edge in [ramp, length - ramp] where edge > along[i] + 1e-9 && edge < along[i + 1] - 1e-9 { cuts.append(edge - along[i]) }
             }
+            if options.quality == .smooth, length > smoothStartAccelLength,
+               smoothStartAccelLength > along[i] + 1e-9, smoothStartAccelLength < along[i + 1] - 1e-9 {
+                cuts.append(smoothStartAccelLength - along[i])
+            }
             if options.quality == .smooth, length > smoothEndDecelLength {
                 let decelStart = length - smoothEndDecelLength
                 if decelStart > along[i] + 1e-9 && decelStart < along[i + 1] - 1e-9 {
@@ -939,6 +945,10 @@ public enum StrokeGeometry {
                 let middle = along[i] + (from + to) / 2
                 var step = isTaper && (middle < ramp || middle > length - ramp) ? min(maxStep, max(ramp / 4, options.minSpacing)) : segMaxStep
                 if options.quality == .smooth, length > 0 {
+                    if middle < smoothStartAccelLength {
+                        let accelFactor = 0.38 + 0.62 * (middle / smoothStartAccelLength)
+                        step = min(step, max(options.minSpacing, maxStep * accelFactor))
+                    }
                     let rem = max(0.0, length - middle)
                     if rem < smoothEndDecelLength {
                         let decelFactor = 0.30 + 0.70 * (rem / smoothEndDecelLength)

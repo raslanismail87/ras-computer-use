@@ -1,5 +1,6 @@
 @preconcurrency import ApplicationServices
 import Foundation
+import os
 import Testing
 @testable import RCUCore
 @testable import RCUMac
@@ -170,5 +171,66 @@ import Testing
         #expect(!check("WIN_B", parent: nil, focused: false))
         #expect(!check("COMBO_B", parent: nil, focused: false))
         #expect(check("ELIDED_GROUP", parent: "e1", focused: false))
+    }
+
+    @Test func foregroundGlidePointsAndPerStrokeCallback() async throws {
+        let a = ScreenPoint(x: 100, y: 200)
+        let b = ScreenPoint(x: 500, y: 200)
+        #expect(EventPoster.glidePoints(from: a, to: ScreenPoint(x: 102, y: 201)).isEmpty)
+        let pts = EventPoster.glidePoints(from: a, to: b, seed: 3)
+        #expect(pts == EventPoster.glidePoints(from: a, to: b, seed: 3))
+        #expect(pts.count >= 10 && pts.count <= 22)
+        #expect(pts.last == b)
+        // Perpendicular bow stays strictly bounded by `maxGlideBowPt`.
+        for p in pts {
+            #expect(abs(p.y - 200) <= EventPoster.maxGlideBowPt + 1e-9)
+        }
+        // Minimum-jerk bell-shaped spacing: middle step exceeds first and last step.
+        let firstStep = a.distance(to: pts[0])
+        let midIdx = pts.count / 2
+        let midStep = pts[midIdx - 1].distance(to: pts[midIdx])
+        let lastStep = pts[pts.count - 2].distance(to: pts[pts.count - 1])
+        #expect(midStep > firstStep && midStep > lastStep)
+
+        // Foreground `.hid` draw glides before stroke 0 and between strokes and fires `onStrokeStart` right before each down.
+        let log = OSAllocatedUnfairLock(initialState: [String]())
+        let poster = EventPoster(sink: { e, _ in
+            log.withLock { $0.append("\(e.type.rawValue)") }
+        }, label: "test.v2.glide")
+        poster.humanGlideEnabled = true
+        poster.strokeFloorMicros = 1
+        poster.modifierHeldByPerson = { false }
+        poster.currentCursor = { ScreenPoint(x: 10, y: 10) }
+        let s1 = Stroke(points: [ScreenPoint(x: 100, y: 100), ScreenPoint(x: 140, y: 100)])
+        let s2 = Stroke(points: [ScreenPoint(x: 300, y: 220), ScreenPoint(x: 340, y: 220)])
+        try await poster.run {
+            try $0.draw([s1, s2], pacingMicros: 1, modifiers: [], target: .hid) { s in
+                log.withLock { $0.append("start:\(Int(s.points[0].x))") }
+            }
+        }
+        let entries = log.withLock { $0 }
+        let down = "\(CGEventType.leftMouseDown.rawValue)"
+        let up = "\(CGEventType.leftMouseUp.rawValue)"
+        let move = "\(CGEventType.mouseMoved.rawValue)"
+        let start1 = try #require(entries.firstIndex(of: "start:100"))
+        let start2 = try #require(entries.firstIndex(of: "start:300"))
+        #expect(entries[start1 + 1] == down && entries[start2 + 1] == down)
+        #expect(entries[..<start1].filter { $0 == move }.count >= 3)
+        let up1 = try #require(entries.firstIndex(of: up))
+        #expect(entries[(up1 + 1)..<start2].filter { $0 == move }.count >= 3)
+
+        // Background `.process` draw never glides even when `humanGlideEnabled == true`.
+        let bgMoves = OSAllocatedUnfairLock(initialState: 0)
+        let bgPoster = EventPoster(sink: { e, _ in
+            if e.type == .mouseMoved { bgMoves.withLock { $0 += 1 } }
+        }, label: "test.v2.glide.bg")
+        bgPoster.humanGlideEnabled = true
+        bgPoster.strokeFloorMicros = 1
+        bgPoster.modifierHeldByPerson = { false }
+        bgPoster.currentCursor = { ScreenPoint(x: 10, y: 10) }
+        try await bgPoster.run {
+            try $0.draw([s1, s2], pacingMicros: 1, modifiers: [], target: .process(0))
+        }
+        #expect(bgMoves.withLock { $0 } == EventPoster.arrivalSteps + 2)
     }
 }

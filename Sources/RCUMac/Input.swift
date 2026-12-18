@@ -20,6 +20,7 @@ final class EventPoster: @unchecked Sendable {
     private let source: CGEventSource
     private let queue: DispatchQueue
     private let sink: Sink
+    private let usesLiveSink: Bool
     // State of the batch being run; touched only on `queue`.
     private var signal: OperationSignal?
     private var heldButtons: [UInt32: (type: CGEventType, button: CGMouseButton, point: ScreenPoint, target: Target, window: CGWindowID?)] = [:]
@@ -44,7 +45,19 @@ final class EventPoster: @unchecked Sendable {
         source = CGEventSource(stateID: .privateState)!
         source.localEventsSuppressionInterval = 0
         queue = DispatchQueue(label: label, qos: .userInteractive)
+        self.usesLiveSink = sink == nil
         self.sink = sink ?? Self.post
+        let env = ProcessInfo.processInfo.environment
+        self.humanGlideEnabled = (sink == nil) && env["RCU_BENCH"] != "1" && env["CI"] == nil && env["RCU_HUMAN_GLIDE"] != "0"
+    }
+
+    /// When true on foreground (`.hid`) delivery with `strokeFloorMicros > 0`, glides the pointer along a fast
+    /// minimum-jerk arc before clicks, drags, moves, and between strokes instead of teleporting. Disabled automatically
+    /// for custom test sinks, `RCU_BENCH=1`, `CI`, or `RCU_HUMAN_GLIDE=0`.
+    var humanGlideEnabled: Bool = false
+    /// Reads the live system cursor as the origin for foreground glides; replaced in tests.
+    var currentCursor: @Sendable () -> ScreenPoint? = {
+        UserPresence.cursor().map { ScreenPoint(x: $0.x, y: $0.y) }
     }
 
     private static func post(_ e: CGEvent, _ target: Target) {
@@ -303,6 +316,13 @@ final class EventPoster: @unchecked Sendable {
     }
 
     func move(_ p: ScreenPoint, target: Target = .hid) throws {
+        if shouldGlide(target), let cur = currentCursor() {
+            let stepUs = UInt32(max(1, strokeFloorMicros))
+            let began = UserPresence.now()
+            if try glide(from: cur, to: p, flags: [], target: target, seed: 17, began: began, pace: { usleep(stepUs) }) {
+                return
+            }
+        }
         try mouse(.mouseMoved, p, .left, clicks: 0, flags: [], target: target)
     }
 
@@ -310,10 +330,20 @@ final class EventPoster: @unchecked Sendable {
         let t = Self.types(button)
         awaitFreeModifiers(target, upToMicros: 600_000)
         let flags = try modifierEvents(modifiers, down: true, target: target)
-        try mouse(.mouseMoved, p, t.cg, clicks: 0, flags: flags, target: target, windowId: windowId)
+        let natural = shouldGlide(target)
+        var glided = false
+        if natural, let cur = currentCursor() {
+            let stepUs = UInt32(max(1, strokeFloorMicros))
+            let began = UserPresence.now()
+            glided = try glide(from: cur, to: p, flags: flags, target: target, seed: 31, began: began, pace: { usleep(stepUs) })
+        }
+        if !glided {
+            try mouse(.mouseMoved, p, t.cg, clicks: 0, flags: flags, target: target, windowId: windowId)
+        }
+        let holdUs: UInt32 = natural ? 10_000 : 1_000
         for n in 1...max(1, count) {
             try mouse(t.down, p, t.cg, clicks: Int64(n), flags: flags, target: target, windowId: windowId)
-            usleep(1000)
+            usleep(holdUs)
             try mouse(t.up, p, t.cg, clicks: Int64(n), flags: flags, target: target, windowId: windowId)
             if n < count { usleep(30_000) }
         }
@@ -350,11 +380,19 @@ final class EventPoster: @unchecked Sendable {
         let t = Self.types(button)
         awaitFreeModifiers(target, upToMicros: 1_500_000)
         let flags = try modifierEvents(modifiers, down: true, target: target)
-        try arrive(at: first, from: points.last ?? first, flags: flags, target: target, windowId: windowId) { if pacing > 0 { usleep(UInt32(pacing)) } }
-        try mouse(.mouseMoved, first, t.cg, clicks: 0, flags: flags, target: target, windowId: windowId)
+        var glided = false
+        if shouldGlide(target), let cur = currentCursor() {
+            let stepUs = UInt32(max(1, strokeFloorMicros))
+            let began = UserPresence.now()
+            glided = try glide(from: cur, to: first, flags: flags, target: target, seed: 47, began: began, pace: { usleep(stepUs) })
+        }
+        if !glided {
+            try arrive(at: first, from: points.last ?? first, flags: flags, target: target, windowId: windowId) { if pacing > 0 { usleep(UInt32(pacing)) } }
+            try mouse(.mouseMoved, first, t.cg, clicks: 0, flags: flags, target: target, windowId: windowId)
+        }
         try mouse(t.down, first, t.cg, clicks: 1, flags: flags, target: target, windowId: windowId)
         var deadline = DispatchTime.now().uptimeNanoseconds
-        let watch: Bool = { if case .hid = target { return UserPresence.enabled }; return false }()
+        let watch: Bool = { if case .hid = target { return usesLiveSink && UserPresence.enabled }; return false }()
         let dragStart = UserPresence.now()
         var last = first, previous = first
 
@@ -520,6 +558,70 @@ final class EventPoster: @unchecked Sendable {
 
     static let arrivalSteps = 4
     static let arrivalStride = 8.0
+    /// Maximum perpendicular wrist-arc bow (in screen points) for foreground minimum-jerk glides.
+    static let maxGlideBowPt = 14.0
+
+    private func shouldGlide(_ target: Target) -> Bool {
+        if case .hid = target { return humanGlideEnabled && strokeFloorMicros > 0 }
+        return false
+    }
+
+    /// Generates points (excluding `from`, ending exactly at `to`) along a fast minimum-jerk (`10t³ - 15t⁴ + 6t⁵`)
+    /// curve with a subtle deterministic perpendicular bow (`<= maxGlideBowPt`). Returns empty when `< 4 pt`.
+    static func glidePoints(from a: ScreenPoint, to b: ScreenPoint, seed: Int = 0) -> [ScreenPoint] {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let dist = hypot(dx, dy)
+        guard dist >= 4.0 else { return [] }
+        let steps = max(3, min(22, Int((sqrt(dist) * 0.75).rounded())))
+        let hash = (seed &* 2_654_435_761) ^ Int((a.x * 7 + b.y * 13).rounded())
+        let sign: Double = (hash & 1) == 0 ? 1.0 : -1.0
+        let bowScale = 0.022 + 0.016 * Double(abs(hash >> 1) % 5) / 4.0
+        let bow = sign * min(maxGlideBowPt, dist * bowScale)
+        let nx = -dy / dist, ny = dx / dist
+        var pts: [ScreenPoint] = []
+        pts.reserveCapacity(steps)
+        for i in 1...steps {
+            if i == steps {
+                pts.append(b)
+                continue
+            }
+            let t = Double(i) / Double(steps)
+            let s = t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+            let arc = sin(Double.pi * s) * bow
+            pts.append(ScreenPoint(x: a.x + dx * s + nx * arc, y: a.y + dy * s + ny * arc))
+        }
+        return pts
+    }
+
+    /// Smoothly moves the foreground pointer from `origin` to `dest` along `glidePoints`, yielding immediately if the
+    /// person takes over the mouse/keyboard or the operation is cancelled. Returns true when at least one move was sent.
+    private func glide(from origin: ScreenPoint, to dest: ScreenPoint, flags: CGEventFlags, target: Target,
+                       seed: Int, began: Double, pace: () -> Void) throws -> Bool {
+        try checkpoint()
+        let pts = Self.glidePoints(from: origin, to: dest, seed: seed)
+        guard !pts.isEmpty else { return false }
+        let watch = usesLiveSink && UserPresence.enabled
+        var beforePrev = origin, previous = origin, last = origin
+        for p in pts {
+            try checkpoint()
+            if watch, let c = UserPresence.cursor() {
+                let cp = ScreenPoint(x: c.x, y: c.y)
+                let off = min(Self.distance(cp, previous, last), Self.distance(cp, beforePrev, previous))
+                let typed = UserPresence.foreignKeyPress(since: began)
+                if off > 12.0 || typed {
+                    releaseHeld()
+                    throw DesktopError.userBusy(String(format: "the %@ was used while moving the pointer (cursor %.1f pt off the path)",
+                                                       typed ? "keyboard" : "mouse", off))
+                }
+            }
+            try mouse(.mouseMoved, p, .left, clicks: 0, flags: flags, target: target)
+            beforePrev = previous
+            previous = last
+            last = p
+            pace()
+        }
+        return true
+    }
 
     /// Glides the pointer onto `p` from the side of `inside` before a press. A view that takes the keyboard when the
     /// pointer moves over it (a canvas, after a field in a side panel was edited) treats a press that arrives without
@@ -587,7 +689,7 @@ final class EventPoster: @unchecked Sendable {
     /// loses its permission. When `feedback` is supplied for a background batch, checks Stroke 1 for pixel or AX/title
     /// change and fails fast (releasing the button and withdrawing pen proximity) if both remain 0.
     func draw(_ strokes: [Stroke], pacingMicros: Int?, modifiers: Set<Modifier>, target: Target, windowId: CGWindowID? = nil,
-              feedback: DrawFeedback? = nil) throws {
+              feedback: DrawFeedback? = nil, onStrokeStart: (@Sendable (Stroke) -> Void)? = nil) throws {
         let strokes = strokes.filter { !$0.points.isEmpty }
         guard let origin = strokes.first?.points.first else { return }
         // A caller's pace is a wish: no faster than the app still receives every point on this display (a 60 Hz display
@@ -595,7 +697,7 @@ final class EventPoster: @unchecked Sendable {
         let pacing = UInt64(max(strokeFloorMicros, pacingMicros ?? 0))
         awaitFreeModifiers(target, upToMicros: 1_500_000)
         let flags = try modifierEvents(modifiers, down: true, target: target)
-        let watch: Bool = { if case .hid = target { return UserPresence.enabled }; return false }()
+        let watch: Bool = { if case .hid = target { return usesLiveSink && UserPresence.enabled }; return false }()
         let began = UserPresence.now()
         var deadline = DispatchTime.now().uptimeNanoseconds
         func pace() {
@@ -605,14 +707,24 @@ final class EventPoster: @unchecked Sendable {
         }
         let anyStylus = strokes.contains { $0.pressures != nil || $0.tiltX != nil || $0.tiltY != nil || $0.rotation != nil }
         let anyRotation = strokes.contains { $0.rotation != nil }
+        let natural = shouldGlide(target)
+        let glideStepUs = UInt32(max(1, strokeFloorMicros))
+        var glidedToOrigin = false
+        if natural, let cur = currentCursor() {
+            glidedToOrigin = try glide(from: cur, to: origin, flags: flags, target: target, seed: 0, began: began,
+                                       pace: { usleep(glideStepUs) })
+            deadline = DispatchTime.now().uptimeNanoseconds
+        }
         if anyStylus {
             try checkpoint()
             proximity(entering: true, at: origin, target: target, windowId: windowId, hasRotation: anyRotation)
             pace()
         }
-        let all = strokes.flatMap(\.points)
-        let middle = ScreenPoint(x: (all.map(\.x).min()! + all.map(\.x).max()!) / 2, y: (all.map(\.y).min()! + all.map(\.y).max()!) / 2)
-        try arrive(at: origin, from: middle, flags: flags, target: target, windowId: windowId, pace: pace)
+        if !glidedToOrigin {
+            let all = strokes.flatMap(\.points)
+            let middle = ScreenPoint(x: (all.map(\.x).min()! + all.map(\.x).max()!) / 2, y: (all.map(\.y).min()! + all.map(\.y).max()!) / 2)
+            try arrive(at: origin, from: middle, flags: flags, target: target, windowId: windowId, pace: pace)
+        }
 
         // Capture Stroke 1 canary baseline right after arrival and before Stroke 1 begins.
         let canaryBasePixels: [Float]? = feedback?.samplePixels()
@@ -662,6 +774,7 @@ final class EventPoster: @unchecked Sendable {
         }
 
         var lastStrokeEndNs: UInt64 = 0
+        var previousStrokeEnd: ScreenPoint? = nil
         for (strokeIdx, stroke) in strokes.enumerated() {
             let first = stroke.points[0]
             let isPenStroke = stroke.pressures != nil || stroke.tiltX != nil || stroke.tiltY != nil || stroke.rotation != nil
@@ -676,8 +789,17 @@ final class EventPoster: @unchecked Sendable {
             if strokeIdx == 0 || (nowNs >= lastStrokeEndNs && nowNs - lastStrokeEndNs >= 50_000_000) || modifierHeldByPerson() {
                 awaitFreeModifiers(target, upToMicros: 400_000)
             }
-            // The pointer arrives and presses in the same breath; only points that could merge with one another are paced.
-            try mouse(.mouseMoved, first, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
+            var arrivedViaGlide = (strokeIdx == 0 && glidedToOrigin)
+            if strokeIdx > 0, natural, let prevEnd = previousStrokeEnd {
+                arrivedViaGlide = try glide(from: prevEnd, to: first, flags: flags, target: target,
+                                            seed: strokeIdx, began: began, pace: { usleep(glideStepUs) })
+                deadline = DispatchTime.now().uptimeNanoseconds
+            }
+            if !arrivedViaGlide {
+                // The pointer arrives and presses in the same breath; only points that could merge with one another are paced.
+                try mouse(.mouseMoved, first, .left, clicks: 0, flags: flags, target: target, windowId: windowId)
+            }
+            onStrokeStart?(stroke)
             try mouse(.leftMouseDown, first, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                       pressure: pressure(0), tiltX: tiltX(0), tiltY: tiltY(0), rotation: rotation(0))
             if strokeIdx == 0, strokeFloorMicros > 0, !isRevoked {
@@ -754,6 +876,7 @@ final class EventPoster: @unchecked Sendable {
             }
             try mouse(.leftMouseUp, last, .left, clicks: 1, flags: flags, target: target, windowId: windowId,
                       pressure: isPenStroke ? 0 : nil, tiltX: tiltX(lastIdx), tiltY: tiltY(lastIdx), rotation: rotation(lastIdx))
+            previousStrokeEnd = last
             lastStrokeEndNs = DispatchTime.now().uptimeNanoseconds
 
             // Post-Stroke-1 canary (~120 ms bounded settle, waking early as soon as any pixel or AX/title delta shows).
