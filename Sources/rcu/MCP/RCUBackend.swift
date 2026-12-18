@@ -206,18 +206,20 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
         let outcome: ActOutcome
         do {
             outcome = try await exclusive(context, attentionGate: gate) {
-                var baseline: VisualDiffBaseline?
-                if call.imageMode == .diff,
-                   let preTarget = try? await desktop.resolveApp(call.request.app),
-                   AppAccess.refusal(preTarget, safety: engine.safety) == nil {
-                    do {
-                        baseline = try await desktop.captureDiffBaseline(app: preTarget, windowId: nil)
-                    } catch let DesktopError.permissionMissing(detail) {
-                        throw DesktopError.permissionMissing(detail)
-                    } catch {
-                        baseline = nil
-                    }
+                let leaseStartNs = DispatchTime.now().uptimeNanoseconds
+                let remainingMs: @Sendable () -> Int = {
+                    let elapsed = Int((DispatchTime.now().uptimeNanoseconds - leaseStartNs) / 1_000_000)
+                    return max(0, min(call.request.timeBudgetMs - elapsed, context.allowanceMs(cap: Self.pictureMs)))
                 }
+                let noRemoteImages = call.critic != nil && DecisionScreenChecker.remoteImagesDisabled
+                let criticJudge = call.critic == nil ? nil : ActionCritic.configuredJudge(
+                    privacy: call.request.privacy, noRemoteImages: noRemoteImages, remoteClient: Models.clientOrNil()
+                )
+                let needBaseline = call.imageMode == .diff || criticJudge != nil
+                let capture = needBaseline ? try await ActCapture(
+                    desktop: desktop, request: call.request, safety: engine.safety, allowanceMs: remainingMs()
+                ) : nil
+                let baseline = call.imageMode == .diff ? capture?.baseline : nil
                 var result = await engine.run(program: call.program, request: call.request) { context.progress($0) }
                 if self.permissionMissingDetail(in: result) != nil {
                     return ActOutcome(result: result, image: nil, visualDiff: nil)
@@ -228,33 +230,24 @@ final class RCUBackend: ToolBackend, @unchecked Sendable {
                     if call.critic != nil { result.criticNote = "critic: skipped (no after image)" }
                     return ActOutcome(result: result, image: nil, visualDiff: nil)
                 }
-                let allowance = context.allowanceMs(cap: Self.pictureMs)
+                let allowance = remainingMs()
                 guard allowance > 0 else {
                     if call.critic != nil { result.criticNote = "critic: skipped (image budget exhausted)" }
                     return ActOutcome(result: result, image: nil, visualDiff: nil)
                 }
                 let name = GoalPresentation.pictureApp(requested: call.request.app, result: result)
-                let pic = await self.captureAfterPicture(appName: name, mode: effectiveMode, roi: call.imageROI,
+                var pic = await self.captureAfterPicture(appName: name, mode: effectiveMode, roi: call.imageROI,
                                                          baseline: baseline, allowanceMs: allowance, engine: engine,
-                                                         actionBounds: result.strokeBounds ?? result.pointerBounds, cursorPoint: result.lastPointerPoint)
-                if let criticIntent = call.critic {
-                    let ceiling = call.request.privacy
-                    let judge: (any Judge)? = {
-                        guard ceiling.disclosure == .full else { return nil }
-                        if ceiling.allowsRemoteInference {
-                            return JudgeFactory.makeConfiguredJudge(remoteClient: Models.clientOrNil())
-                        }
-                        return LocalFoundationJudge.isAvailable ? LocalFoundationJudge() : nil
-                    }()
-                    if context.allowanceMs(cap: 4_000) <= 0 {
-                        result.criticNote = "critic: skipped (budget exhausted)"
-                    } else {
-                        result.criticNote = await ActionCritic.evaluateAfterAct(
-                            intent: criticIntent, result: result, program: call.program, afterJPEG: pic.image,
-                            appName: name, delivery: call.request.delivery, privacy: ceiling,
-                            judge: judge, desktop: desktop, sessionId: "act.critic"
-                        )
-                    }
+                                                         actionBounds: result.lastStrokeBounds ?? result.strokeBounds ?? result.pointerBounds, cursorPoint: result.lastPointerPoint)
+                if let intent = call.critic {
+                    let roi = SharedPictureCapture.criticROI(result: result, picture: pic, windowFrame: capture?.baseline?.windowFrame)
+                    let evaluation = await ActionCritic.evaluateAfterAct(
+                        intent: intent, result: result, capture: roi.flatMap { capture?.criticCapture(roi: $0) },
+                        appName: name, delivery: call.request.delivery, privacy: call.request.privacy,
+                        noRemoteImages: noRemoteImages, judge: criticJudge, desktop: desktop, safety: engine.safety,
+                        sessionId: "act.critic", remainingMs: remainingMs
+                    )
+                    evaluation.apply(to: &result, engine: engine, image: &pic.image, diff: &pic.visualDiff)
                 }
                 return ActOutcome(result: result, image: pic.image, visualDiff: pic.visualDiff)
             }

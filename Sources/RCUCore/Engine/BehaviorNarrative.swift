@@ -106,6 +106,7 @@ public enum BehaviorNarrative: Sendable {
     }
 
     private static func formatDiff(_ diff: VisualDiffSummary) -> String {
+        guard diff.measured else { return "change unmeasured" }
         let pct = String(format: "%.1f%%", diff.changedFraction * 100.0)
         if diff.meanDeltaE >= 0.5 {
             return String(format: "changed=%@ (dE=%.1f)", pct, diff.meanDeltaE)

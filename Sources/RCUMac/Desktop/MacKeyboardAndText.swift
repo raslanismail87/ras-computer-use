@@ -508,8 +508,16 @@ extension MacDesktop {
                           aimedElement: AXUIElement? = nil, around: [ScreenPoint] = [],
                           earlyReceipt: (@Sendable () async -> Bool)? = nil,
                           _ body: @escaping @Sendable (EventPoster, EventPoster.Target) throws -> Void) async throws -> ActionOutcome {
-        try await keyboardBatch(app: app, preference: preference, window: window, start: start, text: text,
+        let rollbackGuard = DeliveryHints.rollbackGuard
+        return try await keyboardBatch(app: app, preference: preference, window: window, start: start, text: text,
                                 aimedElement: aimedElement, around: around, earlyReceipt: earlyReceipt) { poster, target, _ in
+            if let rollbackGuard {
+                guard let window, self.sheet(of: window, pid: app.pid) == nil,
+                      Background.focusedWindowId(pid: app.pid) == window else {
+                    throw DesktopError.destinationChanged("undo target changed")
+                }
+                try rollbackGuard()
+            }
             try body(poster, target)
         }
     }
@@ -525,6 +533,9 @@ extension MacDesktop {
         let observedRec = observed.flatMap { Background.window($0) }
         let shown = observedRec?.onScreen == true
         let route = Self.keyRoute(preference: preference, available: Background.isAvailable, frontmost: frontmost, windowShown: shown)
+        if route == .activate, DeliveryHints.rollbackGuard != nil {
+            throw DesktopError.destinationChanged("undo would require reactivating the app")
+        }
         if route == .frontmostHID {
             if AttentionGate.active?.policy == .strictBackground {
                 throw DesktopError.refused("attention policy strict_background forbids foreground HID keyboard delivery")
@@ -540,6 +551,9 @@ extension MacDesktop {
         if route == .background, let observed {
             // Made key in the background, the window itself would take the keys its sheet is meant to get.
             let sheet = self.sheet(of: observed, pid: app.pid)
+            if sheet != nil, DeliveryHints.rollbackGuard != nil {
+                throw DesktopError.destinationChanged("a sheet blocks undo")
+            }
             let target = sheet?.id ?? observed
             let targetBounds = target == observed ? observedRec?.bounds : nil
             let seen = try await inBackground(app, window: target, around: around, text: text,

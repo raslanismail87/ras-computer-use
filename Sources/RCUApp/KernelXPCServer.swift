@@ -350,18 +350,18 @@ final class KernelToolExecutor: @unchecked Sendable {
                                               attention: finalParsed.request.attention, budget: finalParsed.request.attentionBudget,
                                               onLeaseAcquired: { progress(RCUKernelConstants.leaseAcquiredMarker) }) {
                     let leaseStartNs = DispatchTime.now().uptimeNanoseconds
-                    var baseline: VisualDiffBaseline?
-                    if finalParsed.imageMode == .diff,
-                       let preTarget = try? await self.desktop.resolveApp(finalParsed.request.app),
-                       AppAccess.refusal(preTarget, safety: eng.safety) == nil {
-                        do {
-                            baseline = try await self.desktop.captureDiffBaseline(app: preTarget, windowId: nil)
-                        } catch let DesktopError.permissionMissing(detail) {
-                            throw DesktopError.permissionMissing(detail)
-                        } catch {
-                            baseline = nil
-                        }
+                    let remainingMs: @Sendable () -> Int = {
+                        Self.pictureAllowanceMs(since: leaseStartNs, budgetMs: budgetMs)
                     }
+                    let noRemoteImages = finalParsed.critic != nil && (session.noRemoteImages || DecisionScreenChecker.remoteImagesDisabled)
+                    let criticJudge = finalParsed.critic == nil ? nil : ActionCritic.configuredJudge(
+                        privacy: finalParsed.request.privacy, noRemoteImages: noRemoteImages, remoteClient: self.modelClient(for: effectivePrivacy)
+                    )
+                    let needBaseline = finalParsed.imageMode == .diff || criticJudge != nil
+                    let capture = needBaseline ? try await ActCapture(
+                        desktop: self.desktop, request: finalParsed.request, safety: eng.safety, allowanceMs: remainingMs()
+                    ) : nil
+                    let baseline = finalParsed.imageMode == .diff ? capture?.baseline : nil
                     var result = await eng.run(program: finalParsed.program, request: finalParsed.request, progress: progress)
                     if let detail = SharedPictureCapture.permissionMissingDetail(in: result) {
                         throw DesktopError.permissionMissing(detail)
@@ -379,42 +379,29 @@ final class KernelToolExecutor: @unchecked Sendable {
                         if finalParsed.critic != nil { result.criticNote = "critic: skipped (image budget exhausted)" }
                         return GoalPresentation.toolResult(result, image: nil, visualDiff: nil)
                     }
-                    let capturedBaseline = baseline
                     let lastPointer = result.lastPointerPoint
                     let name = GoalPresentation.pictureApp(requested: finalParsed.request.app, result: result)
-                    let pic = await SharedPictureCapture.captureAfterPicture(
+                    var pic = await SharedPictureCapture.captureAfterPicture(
                         desktop: self.desktop, appName: name, mode: effectiveMode, roi: finalParsed.imageROI,
-                        baselineWindowId: capturedBaseline?.windowId, allowanceMs: allowance, engine: eng,
-                        actionBounds: result.strokeBounds ?? result.pointerBounds,
+                        baselineWindowId: baseline?.windowId, allowanceMs: allowance, engine: eng,
+                        actionBounds: result.lastStrokeBounds ?? result.strokeBounds ?? result.pointerBounds,
                         captureVisualDiff: { target, windowId, canvasFrame, diffMode, windowROI, quality in
                             try await self.desktop.captureVisualDiff(
-                                baseline: capturedBaseline, app: target, windowId: windowId,
+                                baseline: baseline, app: target, windowId: windowId,
                                 canvasFrame: canvasFrame, mode: diffMode, roi: windowROI, quality: quality,
                                 cursorPoint: lastPointer
                             )
                         }
                     )
-                    if let criticIntent = finalParsed.critic {
-                        let criticJudge: (any Judge)? = {
-                            guard effectivePrivacy.disclosure == .full else { return nil }
-                            if effectivePrivacy.allowsRemoteInference {
-                                return JudgeFactory.makeConfiguredJudge(remoteClient: self.modelClient(for: effectivePrivacy))
-                            }
-                            return LocalFoundationJudge.isAvailable ? LocalFoundationJudge() : nil
-                        }()
-                        let remainingMs = Self.pictureAllowanceMs(since: leaseStartNs, budgetMs: budgetMs)
-                        if op.signal.isRevoked {
-                            result.criticNote = "critic: skipped (cancelled)"
-                        } else if remainingMs <= 0 {
-                            result.criticNote = "critic: skipped (budget exhausted)"
-                        } else {
-                            result.criticNote = await ActionCritic.evaluateAfterAct(
-                                intent: criticIntent, result: result, program: finalParsed.program, afterJPEG: pic.image,
-                                appName: name, delivery: finalParsed.request.delivery, privacy: effectivePrivacy,
-                                noRemoteImages: session.noRemoteImages || DecisionScreenChecker.remoteImagesDisabled,
-                                judge: criticJudge, desktop: self.desktop, sessionId: "act.critic.\(session.sessionId)"
-                            )
-                        }
+                    if let intent = finalParsed.critic {
+                        let roi = SharedPictureCapture.criticROI(result: result, picture: pic, windowFrame: capture?.baseline?.windowFrame)
+                        let evaluation = await ActionCritic.evaluateAfterAct(
+                            intent: intent, result: result, capture: roi.flatMap { capture?.criticCapture(roi: $0) },
+                            appName: name, delivery: finalParsed.request.delivery, privacy: finalParsed.request.privacy,
+                            noRemoteImages: noRemoteImages, judge: criticJudge, desktop: self.desktop, safety: eng.safety,
+                            sessionId: "act.critic.\(session.sessionId)", remainingMs: remainingMs
+                        )
+                        evaluation.apply(to: &result, engine: eng, image: &pic.image, diff: &pic.visualDiff)
                     }
                     return GoalPresentation.toolResult(result, image: pic.image, visualDiff: pic.visualDiff)
                 }

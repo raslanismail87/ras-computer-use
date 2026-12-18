@@ -244,6 +244,8 @@ extension TaskEngine {
 
         public init() {}
 
+        func invalidate(pid: Int32) { lock.withLock { states[pid] = nil } }
+
         func last(_ app: AppRef) -> Record? { lock.withLock { states[app.pid] } }
 
         public func lastRecord(for pid: Int32) -> Record? { lock.withLock { states[pid] } }
@@ -381,6 +383,8 @@ extension TaskEngine {
 
     /// The observation of `app` its caller was last handed, if any.
     public func lastShown(_ app: AppRef) -> Snapshot? { shown.last(app)?.snapshot }
+
+    public func invalidateShown(pid: Int32) { shown.invalidate(pid: pid) }
 
     /// OCR-read captions keyed by control (pid + app identity, role, frame), so snapshots taken after planning still carry them.
     final class VisibleTextMemory: @unchecked Sendable {
@@ -680,7 +684,9 @@ extension TaskEngine {
         /// The element whose row highlight the last click confirmed.
         var confirmedRow: String?
         /// What the desktop reported about the last input it sent.
-        var lastReceipt: DeliveryReceipt?
+        var lastReceipt: DeliveryReceipt? {
+            didSet { if lastReceipt == .uncertain { execution.hasUncertainReceipt = true } }
+        }
         /// The kinds of event input the current attempt at a step sent in the background.
         var stepBackgroundKinds: Set<InputKind> = []
         /// The current attempt met an expectation that proves its effect.
@@ -779,6 +785,7 @@ extension TaskEngine {
         /// Union screen-point bounding box and final point of pointer actions executed in this run (for `image: "fovea"`).
         var pointerBounds: ScreenRect?
         var strokeBounds: ScreenRect?
+        var execution = ActionExecution()
         var lastPointerPoint: ScreenPoint?
         /// System cursor shape reported right after the most recent `hover` step (e.g. `"resizeLeftRight"`).
         var lastHoverCursorShape: String?
@@ -803,6 +810,24 @@ extension TaskEngine {
                 }
                 return []
             }
+        }
+
+        func recordPointer(_ points: [ScreenPoint], stroke: Bool = false) {
+            guard let first = points.first else { return }
+            var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+            for p in points.dropFirst() {
+                minX = min(minX, p.x)
+                maxX = max(maxX, p.x)
+                minY = min(minY, p.y)
+                maxY = max(maxY, p.y)
+            }
+            let rect = ScreenRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+            pointerBounds = pointerBounds?.union(rect) ?? rect
+            if stroke {
+                strokeBounds = strokeBounds?.union(rect) ?? rect
+                execution.lastStrokeBounds = rect
+            }
+            lastPointerPoint = points.last
         }
 
         /// The steps that took effect, as `comparable` writes them; a step whose target cannot be identified matches nothing.

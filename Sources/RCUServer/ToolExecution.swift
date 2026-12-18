@@ -100,6 +100,13 @@ public enum SharedPictureCapture {
         ))
     }
 
+    public static func criticROI(result: GoalResult, picture: Outcome, windowFrame: ScreenRect?) -> ScreenRect? {
+        if picture.visualDiff?.label == "fovea", let roi = picture.visualDiff?.windowBox { return roi }
+        guard let bounds = result.lastStrokeBounds ?? result.strokeBounds ?? result.pointerBounds,
+              let windowFrame else { return nil }
+        return foveaNormalizedRect(actionBounds: bounds, in: windowFrame)
+    }
+
     /// Captures a bounded post-action screenshot or visual diff respecting `engine.safety` and `allowanceMs`.
     public static func captureAfterPicture(
         desktop: any DesktopIO,

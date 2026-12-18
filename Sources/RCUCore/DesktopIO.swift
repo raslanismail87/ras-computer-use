@@ -317,6 +317,7 @@ public enum DeliveryMode: String, Codable, Sendable {
 /// window capture stream and up to a few hundred milliseconds per action.
 public enum DeliveryHints {
     @TaskLocal public static var effectEvidence: Bool = true
+    @TaskLocal public static var rollbackGuard: (@Sendable () throws -> Void)?
 }
 
 /// What is known about an action that was sent. Errors cover input that was not sent.

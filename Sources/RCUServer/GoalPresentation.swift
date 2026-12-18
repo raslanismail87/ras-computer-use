@@ -88,13 +88,16 @@ public enum GoalPresentation {
         if let obs = r.observation { o["observation"] = .string(obs) }
         if let diff = visualDiff {
             var d: [String: JSONValue] = [
-                "changed_fraction": finite(diff.changedFraction),
-                "changed_pixels": .number(Double(diff.changedPixels)),
-                "mean_delta_e": finite(diff.meanDeltaE),
+                "measured": .bool(diff.measured),
                 "omitted_image": .bool(diff.omittedImage),
                 "cropped": .bool(diff.cropped),
                 "summary": .string(diff.summaryLine),
             ]
+            if diff.measured {
+                d["changed_fraction"] = finite(diff.changedFraction)
+                d["changed_pixels"] = .number(Double(diff.changedPixels))
+                d["mean_delta_e"] = finite(diff.meanDeltaE)
+            }
             if let wb = diff.windowBox { d["window_box"] = rectJSON(wb) }
             if let cb = diff.canvasBox { d["canvas_box"] = rectJSON(cb) }
             o["visual_diff"] = .object(d)

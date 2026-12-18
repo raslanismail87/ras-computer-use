@@ -841,9 +841,9 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
 
     /// Captures a lightweight one-shot pre-step baseline (`maxSide: 960`) for `act(image: "diff")`,
     /// isolated from `WindowPulse` monitoring streams.
-    public func captureDiffBaseline(app: AppRef, windowId: UInt32?) async throws -> VisualDiffBaseline {
+    public func captureDiffBaseline(app: AppRef, windowId: UInt32?, allowanceMs: Int = 4000) async throws -> VisualDiffBaseline {
         try ensureScreenRecording()
-        return try await bounded(ms: 4000, "visual diff baseline") {
+        return try await bounded(ms: min(4000, allowanceMs), "visual diff baseline") {
             try await VisualDiffEngine.captureDiffBaseline(pid: app.pid, windowId: windowId)
         }
     }
@@ -887,9 +887,9 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
                     return ScreenRect(x: x0, y: y0, width: max(0, min(1, r.maxX) - x0), height: max(0, min(1, r.maxY) - y0))
                 }
                 let summary = VisualDiffSummary(
-                    changedFraction: region.normalizedRect.area, changedPixels: img.width * img.height, meanDeltaE: 0,
+                    changedFraction: 0, changedPixels: 0, meanDeltaE: 0,
                     windowBox: region.normalizedRect, canvasBox: canvasBox,
-                    omittedImage: false, cropped: region.normalizedRect.area < 0.99, label: "fovea"
+                    omittedImage: false, cropped: region.normalizedRect.area < 0.99, label: "fovea", measured: false
                 )
                 return (summary, jpeg)
             }
@@ -941,10 +941,10 @@ public final class MacDesktop: DesktopIO, @unchecked Sendable {
             }
             let jpeg = try Capture.jpeg(targetImg, maxSide: maxSide, quality: quality)
             let summary = VisualDiffSummary(
-                changedFraction: 1.0, changedPixels: after.width * after.height, meanDeltaE: 0,
+                changedFraction: 0, changedPixels: 0, meanDeltaE: 0,
                 windowBox: ScreenRect(x: 0, y: 0, width: 1, height: 1),
                 canvasBox: canvasFrame.map { _ in ScreenRect(x: 0, y: 0, width: 1, height: 1) },
-                omittedImage: false, cropped: cropped
+                omittedImage: false, cropped: cropped, measured: false
             )
             return (summary, jpeg)
         }

@@ -11,10 +11,10 @@ public actor MCPServer {
     public static let version = "0.2.0"
 
     static let instructions = """
-    Background macOS automation (no key; cursor/front app untouched). \
-    Run 0-look `act` when shortcuts, menus or semantic targets (`@btn`/`@field`/`@sheet`) are known; \
-    else `look` once (persistent `e#`/`w#`/`m#` refs), batch all steps in `act` and chain from what changed. \
-    Prove results with `done:` (`completed` only says steps ran); approve risks via `allow`.
+    Background macOS automation. Batch known shortcuts, menus and `@btn`/`@field`/`@sheet` in 0-look `act`. \
+    Else `look` once (persistent `e#`/`w#`/`m#` refs) and chain from what changed. \
+    For freehand drawing, inspect after 1 key stroke or up to 3 related marks. \
+    Prove results with `done:` (`completed` only says steps ran). Approve risks via `allow`.
     """
 
     private let backend: ToolBackend

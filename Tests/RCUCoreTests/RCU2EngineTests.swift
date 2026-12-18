@@ -638,6 +638,7 @@ private func patternedImage(width: Int = 200, height: Int = 120, invert: Bool = 
         #expect(res.status == .completed)
         let didReveal = desktop.performed.contains { if case .scrollToVisible = $0.action { return true }; return false }
         #expect(didReveal)
+        #expect(res.executedOtherMutatingCount == 1)
     }
 
     @Test func verifiedOnlyActSkillPromotionRejectsWeakDoneCheck() async throws {

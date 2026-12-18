@@ -306,6 +306,7 @@ public enum ImageMode: String, Codable, Hashable, Sendable, CaseIterable {
 
 /// Compact summary of pixel changes between pre-step and post-step window captures (`act(image: "diff")`).
 public struct VisualDiffSummary: Codable, Hashable, Sendable {
+    public var measured: Bool
     public var changedFraction: Double
     public var changedPixels: Int
     public var meanDeltaE: Double
@@ -318,7 +319,9 @@ public struct VisualDiffSummary: Codable, Hashable, Sendable {
 
     public init(changedFraction: Double, changedPixels: Int, meanDeltaE: Double,
                 windowBox: ScreenRect? = nil, canvasBox: ScreenRect? = nil,
-                omittedImage: Bool = false, cropped: Bool = false, label: String? = nil) {
+                omittedImage: Bool = false, cropped: Bool = false, label: String? = nil,
+                measured: Bool = true) {
+        self.measured = measured
         self.changedFraction = changedFraction
         self.changedPixels = changedPixels
         self.meanDeltaE = meanDeltaE
@@ -329,6 +332,19 @@ public struct VisualDiffSummary: Codable, Hashable, Sendable {
         self.label = label
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(changedFraction: c.decode(Double.self, forKey: .changedFraction),
+                      changedPixels: c.decode(Int.self, forKey: .changedPixels),
+                      meanDeltaE: c.decode(Double.self, forKey: .meanDeltaE),
+                      windowBox: c.decodeIfPresent(ScreenRect.self, forKey: .windowBox),
+                      canvasBox: c.decodeIfPresent(ScreenRect.self, forKey: .canvasBox),
+                      omittedImage: c.decode(Bool.self, forKey: .omittedImage),
+                      cropped: c.decode(Bool.self, forKey: .cropped),
+                      label: c.decodeIfPresent(String.self, forKey: .label),
+                      measured: c.decodeIfPresent(Bool.self, forKey: .measured) ?? true)
+    }
+
     /// Concise single-line summary for text observations.
     public var summaryLine: String {
         func rectStr(_ r: ScreenRect) -> String {
@@ -337,6 +353,8 @@ public struct VisualDiffSummary: Codable, Hashable, Sendable {
         var parts: [String]
         if label == "fovea" {
             parts = ["fovea:"]
+        } else if !measured {
+            parts = ["visual_diff:"]
         } else {
             let pct = String(format: "%.1f%%", changedFraction * 100.0)
             let de = String(format: "%.1f", meanDeltaE)
@@ -344,6 +362,7 @@ public struct VisualDiffSummary: Codable, Hashable, Sendable {
         }
         if let cb = canvasBox { parts.append("canvas=\(rectStr(cb))") }
         if let wb = windowBox { parts.append("win=\(rectStr(wb))") }
+        if !measured { parts.append("[unmeasured]") }
         if omittedImage {
             parts.append("[image omitted]")
         } else if cropped {

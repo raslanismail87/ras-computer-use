@@ -399,6 +399,7 @@ public final class TaskEngine: @unchecked Sendable {
                                  observation: observation, pending: pending, skill: skill, app: r?.app.name)
             out.pointerBounds = r?.pointerBounds
             out.strokeBounds = r?.strokeBounds
+            out.execution = r?.execution
             out.lastPointerPoint = r?.lastPointerPoint
             return out
         }

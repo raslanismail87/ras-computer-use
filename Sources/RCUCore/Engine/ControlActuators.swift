@@ -15,10 +15,16 @@ extension TaskEngine {
         let fp = Resolver.fingerprint(of: el, in: snap0)
         await settleInput(run)
 
+        func scroll(_ action: PrimitiveAction) async throws {
+            let outcome = try await desktop.perform(action, on: app, preference: preference, window: window)
+            run.execution.executedOtherMutatingCount += 1
+            if outcome.receipt == .uncertain { run.execution.hasUncertainReceipt = true }
+        }
+
         // 1. Native AXScrollToVisible first.
         if let h = resolved.handle {
             let mark = waits.events(app)
-            _ = try? await desktop.perform(.scrollToVisible(h), on: app, preference: preference, window: window)
+            try? await scroll(.scrollToVisible(h))
             _ = await run.measure(\.waitMs) {
                 await waits.quiet(app, since: mark, quietMs: 40, minMs: 15, firstEventMs: 120, maxMs: 250)
             }
@@ -48,7 +54,7 @@ extension TaskEngine {
                     : f.center.x < clip.minX ? min(6.0, max(2.0, (clip.center.x - f.center.x) / 60.0)) : 0
                 if dyDelta == 0 && dxDelta == 0 { break }
                 let mark = waits.events(app)
-                _ = try await desktop.perform(.scroll(scrollPoint, dx: dxDelta * 40, dy: dyDelta * 40), on: app, preference: preference, window: window)
+                try await scroll(.scroll(scrollPoint, dx: dxDelta * 40, dy: dyDelta * 40))
                 _ = await run.measure(\.waitMs) {
                     await waits.quiet(app, since: mark, quietMs: 40, minMs: 15, firstEventMs: 150, maxMs: 300)
                 }
@@ -79,7 +85,7 @@ extension TaskEngine {
                 let nudgeY = max(-5.0, min(5.0, offsetY / 50.0))
                 if abs(nudgeY) >= 0.5 {
                     let mark = waits.events(app)
-                    _ = try? await desktop.perform(.scroll(scrollPoint, dx: 0, dy: nudgeY * 40), on: app, preference: preference, window: window)
+                    try? await scroll(.scroll(scrollPoint, dx: 0, dy: nudgeY * 40))
                     _ = await run.measure(\.waitMs) {
                         await waits.quiet(app, since: mark, quietMs: 40, minMs: 15, firstEventMs: 150, maxMs: 300)
                     }

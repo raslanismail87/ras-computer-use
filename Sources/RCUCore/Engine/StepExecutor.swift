@@ -184,6 +184,7 @@ extension TaskEngine {
             run.records.append(StepRecord(id: step.id, description: PlanDSL_describe(step), outcome: finalOutcome, mode: mode,
                                           resolvedVia: resolved?.via, ms: ms(t0), effectState: effectState,
                                           strokeCount: step.action == .draw ? run.lastDrawStrokeCount : nil))
+            if run.records.last?.resolvedEffectState == .uncertain { run.execution.hasUncertainReceipt = true }
             run.comparables[run.records.count - 1] = Self.comparable(step, target: actedOn(step.target, resolved), destination: actedOn(step.to, destination))
         }
         /// What a step's target resolved to on the screen it acted on.
@@ -543,10 +544,15 @@ extension TaskEngine {
         var receipt: DeliveryReceipt?
         do {
             run.lastReceipt = nil
+            let mutationsBefore = run.execution.executedOtherMutatingCount
             mode = try await run.measure(\.actionMs) {
                 try await act(step, resolved: resolved, destination: destination, app: app,
                               window: Self.windowId(of: resolved, in: snap, target: step.target, planning: run.planningSnapshot),
                               preference: preference, run: run)
+            }
+            if mode != nil, mutationsBefore == run.execution.executedOtherMutatingCount,
+               [.drag, .click, .dclick, .rclick, .key, .type, .paste, .press, .set, .menu, .openFile, .scroll].contains(step.action) {
+                run.execution.executedOtherMutatingCount += 1
             }
             receipt = run.lastReceipt
         } catch DesktopError.userBusy(let reason) {
@@ -658,7 +664,9 @@ extension TaskEngine {
                 return .gated(decision)
             }
             do {
-                _ = try await desktop.perform(.press(ElementHandle(snapshotId: look.id, ref: button.ref)), on: app, preference: preference, window: nil)
+                let confirmation = try await desktop.perform(.press(ElementHandle(snapshotId: look.id, ref: button.ref)), on: app, preference: preference, window: nil)
+                run.execution.executedOtherMutatingCount += 1
+                if confirmation.receipt == .uncertain { run.execution.hasUncertainReceipt = true }
                 run.stale = true
                 run.lastActionAt = .now()
             } catch {
@@ -865,28 +873,24 @@ extension TaskEngine {
                 }
                 if o.mode == .background, let kind { run.stepBackgroundKinds.insert(kind) }
                 if o.receipt != nil { run.lastReceipt = o.receipt }
-                let deliveredPts: [ScreenPoint] = {
-                    switch a {
-                    case .click(let p, _, _, _), .hover(let p, _), .scroll(let p, _, _, _): return [p]
-                    case .drag(let pts, _, _, _): return pts
-                    case .draw(let strokes, _, _): return strokes.flatMap(\.points)
-                    default: return []
-                    }
-                }()
-                if let first = deliveredPts.first {
-                    var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
-                    for p in deliveredPts {
-                        if p.x < minX { minX = p.x }; if p.x > maxX { maxX = p.x }
-                        if p.y < minY { minY = p.y }; if p.y > maxY { maxY = p.y }
-                    }
-                    let rect = ScreenRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
-                    run.pointerBounds = run.pointerBounds?.union(rect) ?? rect
-                    switch a {
-                    case .draw, .drag:
-                        run.strokeBounds = run.strokeBounds?.union(rect) ?? rect
-                    default: break
-                    }
-                    run.lastPointerPoint = deliveredPts.last
+                switch a {
+                case .draw(let strokes, _, _):
+                    run.execution.executedDrawStrokeCount += strokes.count
+                    run.execution.lastDrawAppPid = app.pid
+                    run.execution.lastDrawWindowId = targetWindow ?? window
+                    run.execution.lastDrawCanvasFrame = resolved?.canvasFrame ?? run.activeCanvas
+                    for stroke in strokes { run.recordPointer(stroke.points, stroke: true) }
+                case .hover(let p, _):
+                    run.recordPointer([p])
+                case .click(let p, _, _, _), .scroll(let p, _, _, _):
+                    run.recordPointer([p])
+                    run.execution.executedOtherMutatingCount += 1
+                case .drag(let points, _, _, _):
+                    run.recordPointer(points, stroke: true)
+                    run.execution.executedOtherMutatingCount += 1
+                case .key, .keyDown, .keyUp, .type, .paste, .press, .setValue, .menu, .scrollToVisible, .selectText:
+                    run.execution.executedOtherMutatingCount += 1
+                case .focus, .raise: break
                 }
                 if case .draw = a {} else {
                     // Non-draw actions (scroll/zoom/key/click) invalidate the consecutive-draw border-check cache.

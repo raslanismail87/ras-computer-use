@@ -281,7 +281,7 @@ public struct ActionCritic: Sendable {
 
         /// Compact one-line summary suitable for `act(critic:)` responses.
         public func summaryLine(undone: Bool) -> String {
-            let suffix = undone ? " -> auto-undid (cmd+z)" : ""
+            let suffix = undone ? " -> auto-undid (verified)" : ""
             return String(format: "critic: landed=%.2f quality=%.2f/3 (conf=%.2f) next=%@ (conf=%.2f, %.0f ms)%@",
                           landedProbability, qualityScore, qualityConfidence,
                           recommendation.rawValue, recommendationConfidence, latencyMs, suffix)
@@ -339,78 +339,157 @@ public struct ActionCritic: Sendable {
         )
     }
 
-    /// True when any step (including nested `if`/`ensure` branches or handlers) performs a mutating pointer action
-    /// (`draw`, `drag`, `click`, `dclick`, `rclick`) that makes `cmd+z` auto-undo safe to consider.
-    public static func containsMutatingPointerAction(_ program: Program) -> Bool {
-        func hasMutating(_ steps: [Step]) -> Bool {
-            for step in steps {
-                switch step.action {
-                case .draw, .drag, .click, .dclick, .rclick:
-                    return true
-                default:
-                    if let branch = step.branchSteps, hasMutating(branch) { return true }
-                }
+    public struct EvaluationOutcome: Sendable {
+        public let note: String
+        public var attemptedUndo = false
+        public var verifiedUndo = false
+        public var replacementImage: Data?
+        public var replacementDiff: VisualDiffSummary?
+
+        public func apply(to result: inout GoalResult, engine: TaskEngine, image: inout Data?, diff: inout VisualDiffSummary?) {
+            result.criticNote = note
+            guard attemptedUndo else { return }
+            if let pid = result.lastDrawAppPid { engine.invalidateShown(pid: pid) }
+            result.observation = nil
+            if result.status == .succeeded {
+                result.status = .needsHelp
+                result.summary = "Checks predated the undo attempt. Inspect the current state."
+                result.verification = .unverified
             }
-            return false
+            image = replacementImage
+            diff = replacementDiff
         }
-        return hasMutating(program.steps) || hasMutating(program.handlers.flatMap(\.steps))
     }
 
-    /// Shared post-`act` visual critic hook used by both `RCUBackend` and `KernelXPCServer`.
-    /// Evaluates `afterJPEG` against `intent` under the active `privacy` policy and sends `cmd+z` on `target`
-    /// only when `shouldUndo` holds, a mutating pointer action ran, and the enclosing `OperationContext` is live.
+    public static func configuredJudge(privacy: PrivacyPolicy, noRemoteImages: Bool,
+                                       remoteClient: @autoclosure () -> OpenRouterClient?) -> (any Judge)? {
+        guard privacy.disclosure == .full else { return nil }
+        if privacy.allowsRemoteInference && !noRemoteImages {
+            return JudgeFactory.makeConfiguredJudge(remoteClient: remoteClient())
+        }
+        return LocalFoundationJudge.isAvailable ? LocalFoundationJudge() : nil
+    }
+
+    private static func matches(_ live: ScreenRect, _ expected: ScreenRect) -> Bool {
+        abs(live.x - expected.x) <= 2 && abs(live.y - expected.y) <= 2
+            && abs(live.width - expected.width) <= 2 && abs(live.height - expected.height) <= 2
+    }
+
     public static func evaluateAfterAct(
-        intent: String,
-        result: GoalResult,
-        program: Program,
-        afterJPEG: Data?,
-        appName: String?,
-        delivery: DeliveryPreference,
-        privacy: PrivacyPolicy,
+        intent: String, result: GoalResult, capture: CriticCapture?, appName: String?,
+        delivery: DeliveryPreference, privacy: PrivacyPolicy,
         noRemoteImages: Bool = DecisionScreenChecker.remoteImagesDisabled,
-        judge: (any Judge)?,
-        desktop: any DesktopIO,
-        sessionId: String
-    ) async -> String {
-        guard result.status == .completed || result.status == .succeeded else {
-            return "critic: skipped (run \(result.status.rawValue))"
+        judge: (any Judge)?, desktop: any DesktopIO, safety: SafetyGate, sessionId: String,
+        remainingMs: @escaping @Sendable () -> Int
+    ) async -> EvaluationOutcome {
+        func skip(_ reason: String) -> EvaluationOutcome { .init(note: "critic: skipped (\(reason))") }
+        guard result.status == .completed || result.status == .succeeded else { return skip("run \(result.status.rawValue)") }
+        guard privacy.disclosure == .full else { return skip("structural disclosure") }
+        guard let judge else { return skip("no judge configured") }
+        if !(judge is LocalFoundationJudge) {
+            guard privacy.allowsRemoteInference else { return skip("local_only privacy policy") }
+            guard !noRemoteImages else { return skip("RCU_NO_REMOTE_IMAGES") }
         }
-        guard privacy.disclosure == .full else {
-            return "critic: skipped (structural disclosure)"
+        guard let capture, !safety.isDenied(capture.app) else { return skip("no clean capture") }
+        let signal = OperationContext.current?.signal
+        func read<T: Sendable>(_ body: @escaping @Sendable () async throws -> T) async throws -> T {
+            try OperationContext.checkLive()
+            let ms = remainingMs()
+            guard ms > 0 else { throw DesktopError.failed("budget exhausted") }
+            return try await Deadline.raceThrowing(nanoseconds: Deadline.clampedNanoseconds(ms: ms),
+                                                   timeoutError: DesktopError.failed("budget exhausted"), body)
         }
-        guard OperationContext.current?.signal.isRevoked != true && !Task.isCancelled else {
-            return "critic: skipped (cancelled)"
+        @Sendable func jpeg(_ frame: CapturedImage) throws -> Data {
+            let bytes = try desktop.encodeJPEG(frame, maxSide: 640, quality: 0.8)
+            guard !bytes.isEmpty else { throw DesktopError.failed("no clean image") }
+            return bytes
         }
-        guard let jpeg = afterJPEG, !jpeg.isEmpty else {
-            return "critic: skipped (no after image)"
-        }
-        guard let judge else {
-            return "critic: skipped (no judge configured)"
-        }
-        let isLocal = judge is LocalFoundationJudge
-        if !privacy.allowsRemoteInference && !isLocal {
-            return "critic: skipped (local_only privacy policy)"
-        }
-        if noRemoteImages && !isLocal {
-            return "critic: skipped (RCU_NO_REMOTE_IMAGES)"
-        }
+        let after: CapturedImage
         let critique: Critique
+        let difference: (distance: Double, changedPixels: Int)?
         do {
-            critique = try await ActionCritic(judge: judge).evaluate(after: jpeg, intent: intent, sessionId: sessionId)
+            let target = try await read { try await desktop.resolveApp(appName) }
+            guard target.pid == capture.app.pid, !safety.isDenied(target) else { return skip("app changed") }
+            after = try await read(capture.fresh)
+            difference = capture.before.flatMap { after.rgbDifference(from: $0, inside: result.lastStrokeBounds?.insetBy(-2)) }
+            let beforeJPEG = try difference == nil ? nil : capture.before.map(jpeg)
+            let afterJPEG = try jpeg(after)
+            critique = try await read {
+                try await ActionCritic(judge: judge).evaluate(before: beforeJPEG, after: afterJPEG, intent: intent, sessionId: sessionId)
+            }
         } catch {
-            return "critic: error (\(error))"
+            if signal?.isRevoked == true || Task.isCancelled { return skip("cancelled") }
+            return .init(note: "critic: error (\(error))")
         }
-        var undone = false
-        if critique.shouldUndo,
-           result.pointerBounds != nil,
-           containsMutatingPointerAction(program),
-           OperationContext.current?.signal.isRevoked != true,
-           !Task.isCancelled,
-           let target = try? await desktop.resolveApp(appName) {
-            _ = try? await desktop.perform(.key(KeyCombo(key: "z", modifiers: [.command])),
-                                           on: target, preference: delivery, window: nil)
-            undone = true
+
+        let summary = critique.summaryLine(undone: false)
+        func advisory(_ reason: String) -> EvaluationOutcome { .init(note: "\(summary) (advisory-only: \(reason))") }
+        guard critique.shouldUndo else { return .init(note: summary) }
+        guard result.executedOtherMutatingCount == 0 else { return advisory("mixed/non-draw actions") }
+        guard result.executedDrawStrokeCount == 1 else { return advisory("\(result.executedDrawStrokeCount) strokes") }
+        guard !result.hasUncertainReceipt else { return advisory("uncertain receipt") }
+        guard let before = capture.before, let difference, difference.changedPixels > 0,
+              result.lastStrokeBounds != nil else { return advisory("no measured mark change") }
+        guard let signal, !signal.isRevoked, !Task.isCancelled else { return advisory("cancelled or no operation") }
+        guard let id = result.lastDrawWindowId, id != 0, id == capture.windowId,
+              let pid = result.lastDrawAppPid, pid == capture.app.pid, let frame = capture.windowFrame else {
+            return advisory("window changed")
         }
-        return critique.summaryLine(undone: undone)
+        let target: AppRef
+        do {
+            target = try await read { try await desktop.resolveApp(appName) }
+            guard target.pid == pid, !safety.isDenied(target) else { return advisory("app changed") }
+            let undo = Step(id: 0, action: .key, text: "cmd+z")
+            let menu = try await read { try await desktop.menuIndex(target) }
+            guard safety.classify(.init(step: undo, app: target, menu: menu)) == nil else {
+                return advisory("undo refused")
+            }
+            guard let header = try await read({ await desktop.windowHeaderCheck(target) }),
+                  header.focusedWindowId == id, !header.hasDialogOrSheet,
+                  let window = header.windows.first(where: { $0.windowId == id && $0.isFocused }),
+                  window.placement == nil, !window.isDialogOrSheet,
+                  let live = window.frame, matches(live, frame) else { return advisory("window changed") }
+            if let canvas = result.lastDrawCanvasFrame, canvas.windowId != id || !matches(live, canvas.windowFrame) {
+                return advisory("canvas window changed")
+            }
+        } catch {
+            return advisory("target check failed")
+        }
+        guard !signal.isRevoked, !Task.isCancelled else { return advisory("cancelled") }
+        guard remainingMs() > 0 else { return advisory("budget exhausted") }
+        guard !capture.interrupted() else { return advisory("user input") }
+        let validate: @Sendable () throws -> Void = {
+            try signal.check()
+            guard !Task.isCancelled, remainingMs() > 0, !capture.interrupted() else {
+                throw DesktopError.cancelled("undo interrupted")
+            }
+        }
+        var failure: String?
+        do {
+            _ = try await DeliveryHints.$rollbackGuard.withValue(validate) {
+                try validate()
+                return try await desktop.perform(.key(KeyCombo(key: "z", modifiers: [.command])),
+                                                 on: target, preference: delivery, window: id)
+            }
+        } catch {
+            failure = "undo_failed: \(error)"
+        }
+        await desktop.settle(target)
+        let post = try? await read(capture.fresh)
+        let replacement = post.flatMap { try? jpeg($0) }
+        let verified: Bool
+        if failure == nil, !capture.interrupted(), let post, let restored = post.rgbDifference(from: before),
+           let movement = post.rgbDifference(from: after), movement.distance > 0 {
+            verified = restored.distance < difference.distance * 0.7
+        } else {
+            verified = false
+        }
+        let note = verified ? critique.summaryLine(undone: true) : "\(summary) (\(failure ?? "undo_unverified"))"
+        let diff = replacement == nil ? nil : VisualDiffSummary(
+            changedFraction: 0, changedPixels: 0, meanDeltaE: 0, windowBox: capture.roi,
+            cropped: capture.roi.area < 0.99, label: "fovea", measured: false
+        )
+        return EvaluationOutcome(note: note, attemptedUndo: true, verifiedUndo: verified,
+                                 replacementImage: replacement, replacementDiff: diff)
     }
 }

@@ -221,6 +221,18 @@ public enum Verification: String, Codable, Sendable {
     case answerShown = "answer_shown"
 }
 
+public struct ActionExecution: Codable, Sendable {
+    public var lastStrokeBounds: ScreenRect?
+    public var executedDrawStrokeCount = 0
+    public var executedOtherMutatingCount = 0
+    public var lastDrawWindowId: UInt32?
+    public var lastDrawAppPid: Int32?
+    public var lastDrawCanvasFrame: CanvasFrame?
+    public var hasUncertainReceipt = false
+
+    public init() {}
+}
+
 public struct GoalResult: Codable, Sendable {
     public var status: GoalStatus
     public var summary: String
@@ -243,6 +255,16 @@ public struct GoalResult: Codable, Sendable {
     public var pointerBounds: ScreenRect?
     /// Union bounding box (screen points) of `.draw` / `.drag` strokes only, so `act(image: "fovea")` focuses on painted work rather than toolbar clicks.
     public var strokeBounds: ScreenRect?
+    public var execution: ActionExecution?
+    public var lastStrokeBounds: ScreenRect? { execution?.lastStrokeBounds }
+    public var executedDrawStrokeCount: Int { execution?.executedDrawStrokeCount ?? 0 }
+    public var executedOtherMutatingCount: Int { execution?.executedOtherMutatingCount ?? 0 }
+    public var lastDrawWindowId: UInt32? { execution?.lastDrawWindowId }
+    public var lastDrawAppPid: Int32? { execution?.lastDrawAppPid }
+    public var lastDrawCanvasFrame: CanvasFrame? { execution?.lastDrawCanvasFrame }
+    public var hasUncertainReceipt: Bool {
+        execution?.hasUncertainReceipt == true || steps.contains { $0.resolvedEffectState == .uncertain }
+    }
     /// Final pointer coordinate (screen points) delivered during the run (used for foveated crosshair overlay).
     public var lastPointerPoint: ScreenPoint?
     /// Optional single-line post-action visual critic summary when `act(critic:)` ran (including auto-undo status).
