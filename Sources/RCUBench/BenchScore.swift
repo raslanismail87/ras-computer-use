@@ -8,22 +8,24 @@ public struct BenchEvent: Codable, Sendable, Hashable {
     public var kind: Kind
     /// Seconds since the task started, when the window handled the event.
     public var t: Double
-    /// Canvas points, origin top left.
+    /// Canvas points, origin top left. On ready, the canvas origin in window points.
     public var x: Double?
     public var y: Double?
     public var pressure: Double?
+    public var button: Int?
     /// Set on `ready`: the window's process, its window number and the system uptime the task started at.
     public var pid: Int32?
     public var window: Int?
     public var uptime: Double?
 
     public init(kind: Kind, t: Double, x: Double? = nil, y: Double? = nil, pressure: Double? = nil,
-                pid: Int32? = nil, window: Int? = nil, uptime: Double? = nil) {
+                pid: Int32? = nil, window: Int? = nil, uptime: Double? = nil, button: Int? = nil) {
         self.kind = kind
         self.t = t
         self.x = x
         self.y = y
         self.pressure = pressure
+        self.button = button
         self.pid = pid
         self.window = window
         self.uptime = uptime
@@ -175,26 +177,72 @@ public struct RegionsState: Sendable {
 }
 
 public enum BenchScoring {
-    /// How many calls sent some step as real input (the app brought to the front, the real pointer moved), from each
-    /// call's delivery modes.
-    public static func foregroundCalls(_ modes: [[String]?]) -> Int {
-        modes.filter { $0?.contains("foreground") == true }.count
-    }
-
-    /// The headline's words for calls that took the real pointer. Oracle programs carry no expectations, so without
-    /// `--foreground` (`asked`) no oracle call has evidence for real input.
-    public static func foregroundNote(_ count: Int, oracle: Bool, asked: Bool) -> String? {
-        guard count > 0 else { return nil }
-        return ", \(count) call(s) took the real pointer" + (oracle && !asked ? " (a regression: oracle calls carry no expectation)" : "")
+    package static func exactMatches(_ label: String, in text: String) -> Int {
+        text.split(separator: "\n").count { line in
+            let parts = line.split(separator: " ", maxSplits: 2)
+            guard parts.count == 3, parts[0].first == "@", parts[0].dropFirst().first?.isNumber == true,
+                  let bracket = parts[2].range(of: " [", options: .backwards) else { return false }
+            return parts[2][..<bracket.lowerBound].localizedCaseInsensitiveCompare(label) == .orderedSame
+        }
     }
 
     public static func score(_ task: BenchTask, events: [BenchEvent]) -> BenchScore {
-        if let trace = task.trace { return score(trace, events: events) }
-        if let drag = task.drag { return score(drag, events: events) }
-        if let chase = task.chase { return score(chase, events: events) }
-        if let scene = task.scene { return score(scene, events: events) }
-        if let regions = task.regions { return score(regions, events: events) }
-        return BenchScore(passed: false, headline: "no task", metrics: [:])
+        let expected: Int
+        var result: BenchScore
+        if let drag = task.drag {
+            expected = 1
+            result = score(drag, events: events)
+        } else if let chase = task.chase {
+            expected = chase.hitsWanted
+            result = score(chase, events: events)
+        } else if let regions = task.regions {
+            expected = regions.targets.count
+            result = score(regions, events: events)
+        } else if let find = task.find {
+            expected = 1
+            let press = events.first { $0.kind == .down }?.point.flatMap(find.label)
+            let release = events.first { $0.kind == .up }?.point.flatMap(find.label)
+            let hit = press == find.requested && release == find.requested
+            result = BenchScore(passed: hit, headline: "wanted \(find.requested), down \(press ?? "outside"), up \(release ?? "outside")",
+                                metrics: ["hits": hit ? 1 : 0])
+        } else {
+            return BenchScore(passed: false, headline: "no task", metrics: [:])
+        }
+        var down: ScreenPoint?
+        var presses = 0, releases = 0, errors = 0
+        var lastTime = 0.0
+        for event in events where event.kind != .ready {
+            if event.kind == .down { presses += 1 }
+            if event.kind == .up { releases += 1 }
+            guard let p = event.point, p.x.isFinite, p.y.isFinite, event.t.isFinite,
+                  event.t >= lastTime, (event.button ?? 0) == 0 else {
+                errors += 1
+                continue
+            }
+            lastTime = event.t
+            switch event.kind {
+            case .down:
+                if down != nil { errors += 1 }
+                down = p
+            case .drag:
+                if down == nil || task.drag == nil { errors += 1 }
+            case .up:
+                guard let start = down else { errors += 1; continue }
+                if let regions = task.regions, !regions.targets.contains(where: {
+                    pointInPolygon(start, $0.polygon) && pointInPolygon(p, $0.polygon)
+                }) { errors += 1 }
+                down = nil
+            case .ready: break
+            }
+        }
+        result.metrics["presses"] = Double(presses)
+        result.metrics["releases"] = Double(releases)
+        result.metrics["contactErrors"] = Double(errors)
+        if presses != expected || releases != expected || errors > 0 || down != nil {
+            result.passed = false
+            result.headline += ", expected \(expected) pair(s), saw \(presses) down, \(releases) up, \(errors) invalid"
+        }
+        return result
     }
 
     /// Ray-casting point-in-polygon test (inclusive of boundary within 1e-6 pt).
@@ -204,7 +252,10 @@ public enum BenchScoring {
         var j = polygon.count - 1
         for i in 0..<polygon.count {
             let a = polygon[i], b = polygon[j]
-            if StrokeGeometry.distance(p, toSegment: a, b) <= 1e-6 { return true }
+            let vx = b.x - a.x, vy = b.y - a.y
+            let dot = (p.x - a.x) * vx + (p.y - a.y) * vy
+            let u = min(1, max(0, dot / max(1e-12, vx * vx + vy * vy)))
+            if hypot(p.x - a.x - u * vx, p.y - a.y - u * vy) <= 1e-6 { return true }
             let crosses = (a.y > p.y) != (b.y > p.y)
             if crosses {
                 let xIntersect = (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
@@ -215,104 +266,21 @@ public enum BenchScoring {
         return inside
     }
 
-    /// The scene's shapes flattened into polylines, grouped by shape.
-    public static func sceneOutlines(_ scene: BenchTask.Scene) -> [[[ScreenPoint]]] {
-        let options = StrokeGeometry.Options(viewBox: BenchTask.canvas, stretch: true, maxSpeed: 1e9, tolerance: 0.2, minSpacing: 0)
-        return scene.shapes.map { shape in
-            ((try? StrokeGeometry.strokes(shape.path, in: BenchTask.canvas, options: options)) ?? []).map(\.points)
-        }
-    }
-
-    /// The pointer paths between each press and release.
-    public static func strokes(_ events: [BenchEvent]) -> [[ScreenPoint]] {
-        var out: [[ScreenPoint]] = []
-        var current: [ScreenPoint]?
-        for e in events {
-            guard let p = e.point else { continue }
-            switch e.kind {
-            case .down: current = [p]
-            case .drag: current?.append(p)
-            case .up:
-                if var s = current {
-                    s.append(p)
-                    out.append(s)
-                }
-                current = nil
-            case .ready: break
-            }
-        }
-        if let current { out.append(current) }
-        return out
-    }
-
-    /// The outline as polylines, flattened by the same parser `draw` uses.
-    public static func outline(_ trace: BenchTask.Trace) -> [[ScreenPoint]] {
-        let options = StrokeGeometry.Options(viewBox: BenchTask.canvas, stretch: true, maxSpeed: 1e9, tolerance: 0.2, minSpacing: 0)
-        return ((try? StrokeGeometry.strokes(trace.path, in: BenchTask.canvas, options: options)) ?? []).map(\.points)
-    }
-
-    /// Points every `spacing` points along each polyline, ends included.
-    public static func resample(_ lines: [[ScreenPoint]], spacing: Double = 1) -> [ScreenPoint] {
-        guard spacing > 0, spacing.isFinite else { return lines.flatMap { $0 } }
-        var out: [ScreenPoint] = []
-        for line in lines {
-            guard let first = line.first else { continue }
-            out.append(first)
-            var carried = 0.0
-            for (a, b) in zip(line, line.dropFirst()) {
-                let length = a.distance(to: b)
-                guard length > 0 else { continue }
-                var s = spacing - carried
-                while s <= length {
-                    out.append(ScreenPoint(x: a.x + (b.x - a.x) * s / length, y: a.y + (b.y - a.y) * s / length))
-                    s += spacing
-                }
-                carried = length - (s - spacing)
-            }
-            if let last = line.last, out.last != last { out.append(last) }
-        }
-        return out
-    }
-
-    public static func distance(_ p: ScreenPoint, to lines: [[ScreenPoint]]) -> Double {
-        var best = Double.infinity
-        for line in lines {
-            if line.count == 1 { best = min(best, p.distance(to: line[0])) }
-            for (a, b) in zip(line, line.dropFirst()) { best = min(best, StrokeGeometry.distance(p, toSegment: a, b)) }
-        }
-        return best
-    }
-
-    /// Coverage: the share of the outline that has ink within the tolerance. Precision: the share of the ink that lies
-    /// within it of the outline. A trace passes when both are high (F1 at least 0.9).
-    static func score(_ trace: BenchTask.Trace, events: [BenchEvent]) -> BenchScore {
-        let target = outline(trace)
-        let ink = strokes(events)
-        let targetSamples = resample(target)
-        let inkSamples = resample(ink)
-        guard !inkSamples.isEmpty, !targetSamples.isEmpty else {
-            return BenchScore(passed: false, headline: "nothing drawn", metrics: ["coverage": 0, "precision": 0, "f1": 0, "strokes": 0])
-        }
-        let covered = targetSamples.filter { distance($0, to: ink) <= trace.tolerance }.count
-        let errors = inkSamples.map { distance($0, to: target) }
-        let coverage = Double(covered) / Double(targetSamples.count)
-        let precision = Double(errors.filter { $0 <= trace.tolerance }.count) / Double(errors.count)
-        let f1 = coverage + precision > 0 ? 2 * coverage * precision / (coverage + precision) : 0
-        let mean = errors.reduce(0, +) / Double(errors.count)
-        return BenchScore(passed: f1 >= 0.9, headline: String(format: "f1 %.2f, coverage %.2f, precision %.2f, error %.1f pt", f1, coverage, precision, mean),
-                          metrics: ["coverage": coverage, "precision": precision, "f1": f1, "meanError": mean,
-                                    "maxError": errors.max() ?? 0, "strokes": Double(ink.count)])
-    }
-
     static func score(_ drag: BenchTask.Drag, events: [BenchEvent]) -> BenchScore {
         var state = DragState(drag)
         for e in events { state.apply(e) }
         let error = state.center.distance(to: drag.target)
         let moved = state.center != drag.start
-        return BenchScore(passed: error <= drag.tolerance,
-                          headline: moved ? String(format: "error %.1f pt, %d press(es), %d grab(s)", error, state.presses, state.grabs)
-                                          : "handle not moved, \(state.presses) press(es)",
-                          metrics: ["error": error, "presses": Double(state.presses), "grabs": Double(state.grabs)])
+        let report = KinematicReport.analyze(events)
+        let drags = events.filter { $0.kind == .drag }
+        let reach = drags.last?.point.flatMap { p in events.last?.point.map { p.distance(to: $0) } }
+        let reached = (reach ?? .infinity) <= drag.tolerance
+        let headline = moved ? String(format: "error %.1f pt, %d drag samples, last gap %.1f pt", error, drags.count, reach ?? .infinity)
+                             : "handle not moved, \(state.presses) press(es)"
+        return BenchScore(passed: reached && moved && state.grabs == 1 && error <= drag.tolerance, headline: headline,
+                          metrics: ["error": error, "presses": Double(state.presses), "grabs": Double(state.grabs),
+                                    "dragSamples": Double(drags.count), "maxJumpPt": report.maxJumpPt,
+                                    "p95DtMs": report.p95DtMs, "jitterMs": report.jitterMs])
     }
 
     static func score(_ chase: BenchTask.Chase, events: [BenchEvent]) -> BenchScore {
@@ -328,45 +296,12 @@ public enum BenchScoring {
                           headline: String(format: "%d/%d hits in %d click(s), median distance %.0f pt", state.hits, chase.hitsWanted, state.clicks, median),
                           metrics: metrics)
     }
-
-    /// Scores a multi-shape geometric scene: overall F1 >= 0.85 and every individual shape >= 0.80 coverage.
-    static func score(_ scene: BenchTask.Scene, events: [BenchEvent]) -> BenchScore {
-        let perShape = sceneOutlines(scene)
-        let targetAll = perShape.flatMap { $0 }
-        let ink = strokes(events)
-        let targetSamples = resample(targetAll)
-        let inkSamples = resample(ink)
-        guard !inkSamples.isEmpty, !targetSamples.isEmpty else {
-            return BenchScore(passed: false, headline: "nothing drawn",
-                              metrics: ["coverage": 0, "precision": 0, "f1": 0, "minShapeCoverage": 0, "strokes": 0])
-        }
-        let covered = targetSamples.filter { distance($0, to: ink) <= scene.tolerance }.count
-        let errors = inkSamples.map { distance($0, to: targetAll) }
-        let coverage = Double(covered) / Double(targetSamples.count)
-        let precision = Double(errors.filter { $0 <= scene.tolerance }.count) / Double(errors.count)
-        let f1 = coverage + precision > 0 ? 2 * coverage * precision / (coverage + precision) : 0
-        let mean = errors.reduce(0, +) / Double(errors.count)
-        let shapeCovs = perShape.map { lines -> Double in
-            let s = resample(lines)
-            guard !s.isEmpty else { return 0 }
-            let hit = s.filter { distance($0, to: ink) <= scene.tolerance }.count
-            return Double(hit) / Double(s.count)
-        }
-        let minShape = shapeCovs.min() ?? 0
-        let passed = f1 >= 0.85 && minShape >= 0.80
-        return BenchScore(passed: passed,
-                          headline: String(format: "f1 %.2f, min-shape %.2f, error %.1f pt, %d stroke(s)", f1, minShape, mean, ink.count),
-                          metrics: ["coverage": coverage, "precision": precision, "f1": f1, "minShapeCoverage": minShape,
-                                    "meanError": mean, "maxError": errors.max() ?? 0, "strokes": Double(ink.count)])
-    }
-
-    /// Scores clicks inside seeded geometric regions: all targets hit within 2× clicks.
     static func score(_ regions: BenchTask.Regions, events: [BenchEvent]) -> BenchScore {
         var state = RegionsState(regions)
         for e in events { state.apply(e) }
         let total = regions.targets.count
         let hitRate = state.clicks > 0 ? Double(state.hits) / Double(state.clicks) : 0
-        let passed = state.hits == total && state.clicks <= total * 2
+        let passed = state.hits == total && state.clicks == total
         return BenchScore(passed: passed,
                           headline: "\(state.hits)/\(total) regions hit in \(state.clicks) click(s) (\(state.misses) miss)",
                           metrics: ["hits": Double(state.hits), "targets": Double(total), "clicks": Double(state.clicks),

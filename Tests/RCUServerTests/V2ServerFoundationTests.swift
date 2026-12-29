@@ -152,77 +152,10 @@ import Testing
         await releasing.value
         #expect(sys.lock.withLock { sys.released })
     }
-
-    @Test func operationRegistryRevokeScopeDoesNotPoisonRegistry() async throws {
-        let registry = OperationRegistry()
-        let a = OperationContext(id: "a")
-        let b = OperationContext(id: "b")
-        let done = Flag()
-
-        let tA = Task {
-            await registry.track(a, scope: "session-1") {
-                while !done.isSet { await pause(5) }
-            }
-        }
-        let tB = Task {
-            await registry.track(b, scope: "session-2") {
-                while !done.isSet { await pause(5) }
-            }
-        }
-        await pause(30)
-        registry.revoke(scope: "session-1", reason: "session paused")
-        #expect(a.signal.isRevoked)
-        #expect(!b.signal.isRevoked)
-
-        // Subsequent operations must still start unrevoked.
-        let c = OperationContext(id: "c")
-        let cWasRevoked = await registry.track(c, scope: "session-1") { c.signal.isRevoked }
-        #expect(!cWasRevoked)
-
-        done.set()
-        await tA.value
-        await tB.value
-    }
-
-    @Test func goalArgumentsScopesMacrosByBundleIdAndRefusesAmbiguity() throws {
-        let macroA = AtlasMacro(name: "export_img", bodyLines: ["press @AXButton\"ExportA\""], bundleId: "com.example.alpha")
-        let macroB = AtlasMacro(name: "export_img", bodyLines: ["press @AXButton\"ExportB\""], bundleId: "com.example.beta")
-
-        // Matching targetBundleId resolves unambiguously to alpha.
-        let resolved = try GoalArguments.act(
-            program: "use export_img()",
-            app: "Alpha",
-            atlasMacros: [macroA, macroB],
-            targetBundleId: "com.example.alpha"
-        )
-        #expect(resolved.program.steps.first?.target?.label == "ExportA")
-
-        // Without matching targetBundleId, ambiguous cross-app macro name is NOT injected (parse fails).
-        #expect(throws: (any Error).self) {
-            _ = try GoalArguments.act(
-                program: "use export_img()",
-                app: "UnknownApp",
-                atlasMacros: [macroA, macroB],
-                targetBundleId: nil
-            )
-        }
-    }
-
-    @Test func taskTransferRejectsPinnedTransferAfterJobConsumed() throws {
-        let store = ResumeStore()
-        let reg = TaskTransferRegistry()
-        let t0 = Date(timeIntervalSince1970: 9_000)
-        let ir = IRCompiler.compile(try PlanDSL.parse("1 wait 10"))
-        let residual = ResidualGoal(jobId: "j-pin", app: AppIncarnation(pid: 1, bundleId: "com.example.a"),
-                                    goal: "g", reason: .twoFactor, detail: "d", originalPlan: ir,
-                                    verifiedInstructionIds: [], uncertainInstructionIds: [])
-        let resumeCap = store.suspend(goal: residual, ownerClientId: "alice", ownerSessionId: "s1", ttlSeconds: 60, now: t0)
-        let xfer = reg.issue(jobId: "j-pin", fromClientId: "alice", fromSessionId: "s1", toClientId: "bob",
-                             fromPrivacy: .full, fromAttention: .backgroundFirst,
-                             sourceGeneration: resumeCap.generation, now: t0)
-        // Consume the suspended job before claiming the pinned transfer.
-        _ = store.consume(token: resumeCap.token, jobId: "j-pin", clientId: "alice", sessionId: "s1", now: t0.addingTimeInterval(1))
-        let claimed = reg.claim(token: xfer.token, byClientId: "bob", bySessionId: "s2", resumeStore: store, now: t0.addingTimeInterval(2))
-        #expect(claimed == .failure(.staleOwner))
-    }
+}
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
 }

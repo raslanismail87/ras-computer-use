@@ -5,10 +5,11 @@ task produced. See "Host-driven tasks" in docs/benchmark.md.
 usage:
   hostbench.py tasks                                  list the tasks
   hostbench.py prepare [--tasks a,b | --all]          make a run: fixtures, output folders, settings
-  hostbench.py serve [--rcu PATH]                     run the bridge (and the local form) until stopped
+  hostbench.py serve [--rcu PATH --skill PATH]        run the bridge (and the local form) until stopped
   hostbench.py stop                                   stop the bridge
   hostbench.py preflight [--launch]                   check the apps; --launch opens each one and lists its windows
-  hostbench.py workflow-args                          the arguments for workflow.js
+  hostbench.py workflow-args [--task ID]              issue one task to workflow.js
+  hostbench.py external --task ID                     issue one native Computer task in a separate run
   hostbench.py verify [task ...]                      check what the tasks wrote
   hostbench.py report [--host FILE]                   calls, time, text and results per task
   hostbench.py restore-settings                       put back the apps' settings as they were before the run
@@ -17,9 +18,13 @@ Every command but `tasks` and `prepare` works on the newest run (bench/host/late
 Runs live under bench/host/ in the repository, which git ignores.
 """
 import argparse
+from contextlib import contextmanager
 import datetime
+import fcntl
+import hashlib
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -34,11 +39,28 @@ RUNS = os.path.join(REPO, "bench", "host")
 SKILL = os.path.join(REPO, "plugin", "ras-computer-use", "skills", "computer-use", "SKILL.md")
 
 import tasks as T  # noqa: E402
+import external
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path, data):
+    temp = path + ".tmp"
+    with open(temp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(temp, path)
 
 
 class Run:
     def __init__(self, root):
         self.root = os.path.abspath(root)
+        self.sent = {}
         path = os.path.join(self.root, "run.json")
         if not os.path.exists(path):
             raise SystemExit(f"{self.root} is not a prepared run (no run.json); run `hostbench.py prepare` first")
@@ -68,6 +90,67 @@ class Run:
     def host_doc(self):
         return os.path.join(self.root, "host-doc.md")
 
+    @property
+    def halted(self):
+        return read_json(os.path.join(self.root, "halted.json"))
+
+    def check_open(self):
+        if self.halted:
+            raise SystemExit("this run was halted, stop all input and do not start another task")
+        if not self.config.get("run_id"):
+            raise SystemExit("prepare a fresh run for this version of the harness")
+
+    @property
+    def verified(self):
+        return read_json(os.path.join(self.root, "verify.json"), {})
+
+    def attempt(self, task_id):
+        return read_json(os.path.join(self.root, "attempts", task_id + ".json"))
+
+    def active(self):
+        done = self.verified
+        return next((t.id for t in self.tasks if t.id not in done and self.attempt(t.id)), None)
+
+    @contextmanager
+    def evaluation(self):
+        # The HTTP handler and CLI verifier run in separate processes.
+        with open(os.path.join(self.root, ".evaluation.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def admit(self, req):
+        if self.halted or req.get("tool") != "use":
+            return False
+        active = self.active()
+        if active:
+            attempt = self.attempt(active)
+            count = self.sent.get(active, 0)
+            if req.get("tag") != attempt["tag"] or count >= attempt["max_calls"]:
+                return False
+            task = T.by_id([active])[0]
+            if task.launch:
+                args = req.get("args", {})
+                pid = attempt.get("pid")
+                if not pid or instance(task, self) != ("run", pid):
+                    return False
+                if (not count or "frame" not in args or "app" in args) and args != {"app": str(pid)}:
+                    return False
+            self.sent[active] = count + 1
+            return True
+        if req.get("tag") != "preflight" or self.verified:
+            return False
+        args = req.get("args", {})
+        if set(args) != {"app"}:
+            return False
+        for task in self.tasks:
+            if task.launch:
+                _, pid = instance(task, self)
+                if pid and args["app"] == str(pid):
+                    return True
+            elif args["app"] == task.app:
+                return True
+        return False
+
 
 def ui_language():
     out = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True, text=True).stdout
@@ -95,13 +178,18 @@ def app_path(bundle):
 
 
 def main_processes(bundle):
-    """The command lines of the app's own processes (its executable in Contents/MacOS, not its helpers)."""
+    """Read arguments only for this app's main executable, excluding helpers."""
     path = app_path(bundle)
     if path is None:
         return []
     prefix = path.rstrip("/") + "/Contents/MacOS/"
-    out = subprocess.run(["ps", "-axww", "-o", "args="], capture_output=True, text=True).stdout
-    return [line.strip() for line in out.splitlines() if line.strip().startswith(prefix)]
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,comm="], capture_output=True, text=True, check=True).stdout
+    processes = []
+    for line in out.splitlines():
+        fields = line.split(maxsplit=1)
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].startswith(prefix):
+            processes.append(int(fields[0]))
+    return processes
 
 
 def running(bundle):
@@ -110,13 +198,18 @@ def running(bundle):
 
 
 def instance(task, run):
-    """For a task whose app runs with a profile of the run's own: 'run' when such an instance is running, 'person'
-    when the app runs only without it, 'none' when it does not run."""
-    lines = main_processes(task.bundle)
-    if not lines:
-        return "none"
+    processes = main_processes(task.bundle)
+    if not processes:
+        return "none", None
+    if len(processes) != 1:
+        return "ambiguous", None
+    pid = processes[0]
+    command = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "args="],
+                             capture_output=True, text=True, check=False).stdout.strip()
     marker = task.marker(run)
-    return "run" if any(marker in line for line in lines) else "person"
+    if not marker or f" {marker} " not in f" {command} ":
+        return "person", None
+    return "run", pid
 
 
 def can_see_apps():
@@ -127,15 +220,13 @@ def can_see_apps():
 
 
 def call(run, tool, args, tag="preflight", timeout=120):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect(run.sock)
-    f = s.makefile("rwb")
-    f.write((json.dumps({"tool": tool, "args": args, "tag": tag}) + "\n").encode())
-    f.flush()
-    reply = json.loads(f.readline())
-    s.close()
-    return reply
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(run.sock)
+        with s.makefile("rwb") as f:
+            f.write((json.dumps({"tool": tool, "args": args, "tag": tag}) + "\n").encode())
+            f.flush()
+            return json.loads(f.readline())
 
 
 def bridge_up(run):
@@ -211,20 +302,28 @@ def cmd_prepare(args):
     else:
         chosen = [t.id for t in T.TASKS if t.default]
     T.by_id(chosen)
-    root = os.path.abspath(args.run or os.path.join(RUNS, datetime.datetime.now().strftime("%Y-%m-%d-%H%M%S")))
-    if os.path.exists(os.path.join(root, "run.json")):
-        raise SystemExit(f"{root} is already a run; name another with --run")
+    if len(chosen) != len(set(chosen)):
+        raise SystemExit("a task can run only once per prepared run, use a fresh run for repetitions")
+    root = os.path.abspath(args.run or os.path.join(RUNS, datetime.datetime.now().strftime("%Y-%m-%d-%H%M%S-%f")))
+    if root == os.path.join(RUNS, "latest"):
+        raise SystemExit("latest is reserved for the link to the current run")
+    if os.path.exists(root) and (not os.path.isdir(root) or os.listdir(root)):
+        raise SystemExit(f"{root} is not empty, choose a fresh directory with --run")
     pending = unrestored_runs(exclude=root)
     if pending and not args.keep_earlier:
         raise SystemExit("an earlier run's settings were not put back, so a backup taken now would hold what it left: "
                          f"run `hostbench.py restore-settings --run {pending[-1]}` first (or pass --keep-earlier "
                          "if those settings are to stay as they are now)")
-    os.makedirs(os.path.join(root, "logs"), exist_ok=True)
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    for folder in ("logs", "attempts", "results"):
+        os.mkdir(os.path.join(root, folder), 0o700)
+    run_id = secrets.token_hex(8)
     sock = os.path.join(root, "bridge.sock")
     if len(sock.encode()) > 100:  # a unix socket path must fit in sockaddr_un
-        sock = os.path.join("/tmp", f"rcu-host-bench-{os.getpid()}.sock")
-    config = {"tasks": chosen, "form_port": free_port(), "socket": sock, "language": ui_language(),
-              "seed": args.seed, "created": datetime.datetime.now().isoformat(timespec="seconds")}
+        sock = os.path.join("/tmp", f"rcu-host-bench-{run_id}.sock")
+    config = {"driver": getattr(args, "driver", "rcu"), "tasks": chosen, "form_port": free_port(), "socket": sock, "language": ui_language(),
+              "run_id": run_id, "prepared_at_ns": time.time_ns(), "seed": args.seed,
+              "created": datetime.datetime.now().isoformat(timespec="seconds")}
     with open(os.path.join(root, "run.json"), "w") as f:
         json.dump(config, f, indent=1)
     run = Run(root)
@@ -233,9 +332,9 @@ def cmd_prepare(args):
     manifest = backup_settings(run)
     os.makedirs(RUNS, exist_ok=True)
     link = os.path.join(RUNS, "latest")
-    if os.path.islink(link):
-        os.unlink(link)
     if root.startswith(RUNS + os.sep):
+        if os.path.islink(link):
+            os.unlink(link)
         os.symlink(os.path.relpath(root, RUNS), link)
     print(f"run: {root}")
     for t in run.tasks:
@@ -243,40 +342,93 @@ def cmd_prepare(args):
     kept = [p for p, v in manifest["files"].items() if v["copy"]] + list(manifest["domains"])
     if kept:
         print(f"backed up {len(kept)} settings file(s) and domain(s) of the apps; `restore-settings` puts them back")
-    print("next: hostbench.py serve (in the background), then preflight")
+    if config["driver"] == external.DRIVER:
+        print("next: hostbench.py external --task <task>")
+    else:
+        print("next: hostbench.py serve (in the background), then preflight")
+
+
+def cmd_external(args):
+    import form
+    import bridge
+    run = Run(args.run or latest())
+    run.check_open()
+    if run.config.get("driver") != external.DRIVER or args.task not in run.config["tasks"]:
+        raise SystemExit("prepare this task with --driver " + external.DRIVER)
+    if run.active() or run.attempt(args.task):
+        raise SystemExit("an attempt is active or this task was issued already")
+    previous = max((v["verified_at"] for v in run.verified.values()), default=None)
+    if previous is not None and (reason := bridge.check_gap(previous, time.time, bridge.hid_idle_seconds)):
+        write_json(os.path.join(run.root, "halted.json"), {"tag": None, "reason": reason, "at": time.time()})
+        raise SystemExit("benchmark halted: " + reason)
+    task = T.by_id([args.task])[0]
+    if not app_path(task.bundle):
+        raise SystemExit("application unavailable")
+    pid = None
+    if task.launch:
+        state, pid = instance(task, run)
+        if state == "none" and args.launch:
+            subprocess.run(task.launch(run, task), check=True, capture_output=True)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                state, pid = instance(task, run)
+                if state != "none":
+                    break
+                time.sleep(0.25)
+        if state != "run":
+            raise SystemExit("task needs its own isolated instance")
+    if "form" in task.needs:
+        server = form.serve(run, run.config["form_port"])
+    print(json.dumps(external.issue(run, task, args.max_calls, pid), ensure_ascii=False), flush=True)
+    if "form" in task.needs:
+        try:
+            while not run.halted and run.active() == task.id:
+                time.sleep(0.25)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 def cmd_serve(args):
     import bridge
     import form
     run = Run(args.run or latest())
+    run.check_open()
+    if run.config.get("driver") == external.DRIVER:
+        raise SystemExit("Computer attempts cannot use the RCU bridge")
     if bridge_up(run):
         raise SystemExit(f"a bridge already serves this run ({run.sock}); stop it first with `hostbench.py stop`")
-    rcu = os.path.abspath(args.rcu or os.path.join(REPO, ".build", "release", "rcu"))
-    if not os.access(rcu, os.X_OK):
+    default_rcu = os.path.join(REPO, ".build", "release", "rcu")
+    rcu = os.path.abspath(args.rcu or default_rcu)
+    if not os.path.isfile(rcu) or not os.access(rcu, os.X_OK):
         raise SystemExit(f"no rcu binary at {rcu}; build it with `swift build -c release` or pass --rcu")
+    if os.path.realpath(rcu) != os.path.realpath(default_rcu) and not args.skill:
+        raise SystemExit("provide the matching --skill file when serving a different executable")
+    skill = os.path.abspath(args.skill or SKILL)
+    if not os.path.isfile(skill):
+        raise SystemExit(f"no guidance file at {skill}")
+    with open(skill, "rb") as f:
+        guidance = f.read()
+    identity = {"rcu_sha256": T.digest(rcu), "skill_sha256": hashlib.sha256(guidance).hexdigest()}
+    if run.config.get("identity", identity) != identity:
+        raise SystemExit("the engine or skill changed, prepare a fresh run")
+    if run.verified or run.active():
+        raise SystemExit("this run has issued a task, prepare a fresh run before restarting the bridge")
     if any("form" in t.needs for t in run.tasks):
         form.serve(run, run.config["form_port"])
-    # Learned skills would replay earlier runs' steps: every run starts without them.
-    skills = os.path.join(run.root, "skills-empty")
-    os.makedirs(skills, exist_ok=True)
-    os.environ["RCU_SKILLS_DIR"] = skills
-
     def ready(instructions, tools):
         doc = ["# Computer-use server", "", "## Server instructions", instructions or "", "", "## Tools", ""]
         for tool in tools:
             doc += [f"### {tool['name']}", tool.get("description", ""), "", "Arguments (JSON schema properties):",
                     "```json", json.dumps(tool.get("inputSchema", {}).get("properties", {}), indent=1, ensure_ascii=False),
                     "```", ""]
-        with open(SKILL) as f:
-            doc += ["## Skill guidance shipped with the plugin", f.read()]
+        doc += ["## Guidance", guidance.decode("utf-8")]
         with open(run.host_doc, "w") as f:
             f.write("\n".join(doc))
-        run.config["rcu"] = rcu
-        with open(os.path.join(run.root, "run.json"), "w") as f:
-            json.dump(run.config, f, indent=1)
+        run.config.update(rcu=rcu, skill=skill, identity=identity)
+        write_json(os.path.join(run.root, "run.json"), run.config)
 
-    bridge.run_bridge(run.sock, run.root, [rcu, "mcp"], ready=ready)
+    bridge.run_bridge(run.sock, run.root, [rcu, "mcp"], ready=ready, admit=run.admit)
 
 
 def cmd_stop(args):
@@ -293,24 +445,32 @@ def cmd_preflight(args):
     must run with a profile of the run's own is ready only once such an instance runs (recorded in run.json, which
     workflow-args reads)."""
     run = Run(args.run or latest())
+    run.check_open()
+    if run.active() or run.verified:
+        raise SystemExit("finish preflight before issuing any tasks")
     print(f"interface language: {run.config['language']}")
     up = bridge_up(run)
     ready = run.config.setdefault("ready", {})
+    pids = run.config.setdefault("profile_pids", {})
     for t in run.tasks:
+        run.check_open()
+        pids.pop(t.id, None)
         path = app_path(t.bundle)
         if path is None:
             print(f"{t.id:18s} {t.app:20s} not installed")
             ready[t.id] = False
             continue
-        state = instance(t, run) if t.launch else ("running" if running(t.bundle) else "installed")
+        state, pid = instance(t, run) if t.launch else ("running" if running(t.bundle) else "installed", None)
         label = {"run": "running with the run's own profile", "person": "running with the person's own profile",
-                 "none": "installed"}.get(state, state)
+                 "none": "installed", "ambiguous": "multiple instances"}.get(state, state)
         print(f"{t.id:18s} {t.app:20s} {label}")
-        if t.launch and state == "person":
-            print(f"    quit {t.app} first: the task needs an instance of its own, and the person's would be changed")
+        if t.launch and state in ("person", "ambiguous"):
+            print(f"    skipping {t.app} because the run needs a unique isolated instance")
             ready[t.id] = False
             continue
         ready[t.id] = not t.launch or state == "run"
+        if pid:
+            pids[t.id] = pid
         if not args.launch:
             continue
         if not up:
@@ -323,21 +483,28 @@ def cmd_preflight(args):
                     print(f"    could not start it: {done.stderr.strip()[:160]}")
                     continue
                 for _ in range(60):
-                    if instance(t, run) == "run":
+                    state, pid = instance(t, run)
+                    if state != "none":
                         break
                     subprocess.run(["sleep", "0.5"])
-                ready[t.id] = instance(t, run) == "run"
+                ready[t.id] = state == "run"
                 print("    started with a profile of the run's own" if ready[t.id] else "    started, but no instance with the run's profile appeared")
-            elif not t.launch and state != "running":
-                r = call(run, "act", {"app": t.app, "program": f'launch "{t.app}"', "time_budget_ms": 60000, "observe": "none"})
-                print("    launch: " + r["text"].splitlines()[0][:120])
-            r = call(run, "look", {"app": t.app, "budget": 800})
-            for line in [l.strip() for l in r["text"].splitlines() if l.startswith("window")][:8]:
-                print("    " + line[:140])
+                if not ready[t.id]:
+                    continue
+            if t.launch:
+                if not pid or instance(t, run) != ("run", pid):
+                    ready[t.id] = False
+                    continue
+                pids[t.id] = pid
+            r = call(run, "use", {"app": str(pid) if pid else t.app})
+            print("    " + r["text"].splitlines()[0][:140])
+            if r.get("halted") or r.get("refused"):
+                break
         except OSError as e:
             print(f"    the bridge did not answer: {e}")
-    with open(os.path.join(run.root, "run.json"), "w") as f:
-        json.dump(run.config, f, indent=1)
+            break
+    write_json(os.path.join(run.root, "run.json"), run.config)
+    run.check_open()
     if not args.launch:
         print("with --launch (and the bridge running) each app is started as its task needs it and its windows are "
               "listed, so that splash screens, welcome pages and first-run dialogs are found before a task meets them")
@@ -345,237 +512,175 @@ def cmd_preflight(args):
 
 def cmd_workflow_args(args):
     run = Run(args.run or latest())
-    if not os.path.exists(run.host_doc):
-        raise SystemExit("no host-doc.md yet: start the bridge with `hostbench.py serve` first")
+    run.check_open()
+    if run.config.get("driver") == external.DRIVER:
+        raise SystemExit("issue a Computer task with external")
+    if not os.path.exists(run.host_doc) or not bridge_up(run):
+        raise SystemExit("start the bridge with `hostbench.py serve` first")
+    if call(run, "__guard__", {}).get("ok") is not True:
+        raise SystemExit("benchmark halted or input guard unavailable, stop all input and do not start another task")
+    if args.max_calls < 1:
+        raise SystemExit("--max-calls must be positive")
+    active = run.active()
+    if active:
+        raise SystemExit(f"an attempt for {active} is already active, verify it before requesting another task")
+    if any((item.get("result") or {}).get("takeover") for item in host_results(run, None).values()):
+        raise SystemExit("host observed takeover, stop all input")
+    if args.task and args.task not in run.config["tasks"]:
+        raise SystemExit("task not prepared for this run")
     ready = run.config.get("ready", {})
-    chosen, skipped = [], []
+    done = run.verified
     for t in run.tasks:
-        if t.launch and not (ready.get(t.id) and instance(t, run) == "run"):
-            skipped.append(t.id)
-        else:
-            chosen.append(t)
-    if skipped and not args.skip_unready:
-        raise SystemExit(f"not ready (their app must run with the run's own profile; run `preflight --launch`): "
-                         f"{', '.join(skipped)}; or pass --skip-unready to leave them out")
+        if t.id in done or (args.task and t.id != args.task):
+            continue
+        pid = run.config.get("profile_pids", {}).get(t.id) if t.launch else None
+        if ready.get(t.id) is False or (t.launch and (not pid or instance(t, run) != ("run", pid))):
+            if not args.skip_unready:
+                raise SystemExit(f"{t.id} unavailable, use --skip-unready or prepare a run with a ready profile")
+            print(f"left out: {t.id}", file=sys.stderr)
+            continue
+        break
+    else:
+        raise SystemExit("no unissued ready tasks, prepare a new run for another attempt")
+    if any(entry != ".fixtures.json" for entry in os.listdir(run.out(t.id))):
+        raise SystemExit(f"{t.id} has existing outputs, prepare a fresh run")
+    tag = f"{t.id}.{run.config['run_id']}"
+    task = {"id": t.id, "tag": tag, "app": t.app, "goal": t.goal(run), "out": run.out(t.id),
+            "allow": list(t.allow), "ownInstance": bool(t.launch)}
+    if pid:
+        task["goal"] = f'Use {{"app":"{pid}"}} for this isolated instance on every acquisition. ' + task["goal"]
     body = {"run": run.root, "sock": run.sock, "cu": os.path.join(HERE, "cu.py"), "doc": run.host_doc,
             "language": run.config["language"], "maxCalls": args.max_calls,
-            "results": os.path.join(run.root, "host-results.json"),
-            "tasks": [{"id": t.id, "app": t.app, "goal": t.goal(run), "out": run.out(t.id), "allow": list(t.allow),
-                       "ownInstance": bool(t.launch)} for t in chosen]}
-    if skipped:
-        print(f"left out: {', '.join(skipped)}", file=sys.stderr)
+            "results": os.path.join(run.root, "results", t.id + ".json"), "tasks": [task]}
+    with run.evaluation():
+        run.check_open()
+        if run.active() or t.id in run.verified:
+            raise SystemExit("attempt already issued")
+        issued = time.time_ns()
+        with open(os.path.join(run.root, "attempts", t.id + ".json"), "x") as f:
+            json.dump({"tag": tag, "issued": issued / 1e9, "issued_ns": issued,
+                       "max_calls": args.max_calls, "pid": pid}, f)
     print(json.dumps(body, ensure_ascii=False, indent=1))
+
+
+def task_calls(run):
+    calls = {}
+    log = os.path.join(run.root, "logs", "calls.jsonl")
+    if os.path.exists(log):
+        with open(log) as f:
+            for line in f:
+                if line.strip():
+                    rec = json.loads(line)
+                    calls.setdefault(rec["tag"], []).append(rec)
+    return calls
 
 
 def cmd_verify(args):
     run = Run(args.run or latest())
+    if not set(args.task).issubset(run.config["tasks"]):
+        raise SystemExit("cannot verify a task outside the prepared run")
     chosen = T.by_id(args.task) if args.task else run.tasks
-    results = {}
+    with run.evaluation():
+        verify_attempts(run, chosen)
+
+
+def verify_attempts(run, chosen):
+    results = run.verified
     path = os.path.join(run.root, "verify.json")
-    if os.path.exists(path):
-        with open(path) as f:
-            results = json.load(f)
+    calls = task_calls(run)
     for t in chosen:
-        ok, note = t.verify(run)
-        results[t.id] = {
-            "pass": ok,
-            "note": note,
-            "at": datetime.datetime.now().isoformat(timespec="seconds"),
-            "verified_at": time.time(),
-        }
-        print(f"{t.id:16s} {'PASS' if ok else 'FAIL'}  {note}")
-    with open(path, "w") as f:
-        json.dump(results, f, indent=1)
+        attempt = run.attempt(t.id)
+        if not attempt:
+            print(f"{t.id:16s} unissued")
+            continue
+        if t.id not in results:
+            start = time.monotonic()
+            mine = calls.get(attempt["tag"], [])
+            if run.config.get("driver") == external.DRIVER:
+                if mine or attempt.get("driver") != external.DRIVER:
+                    ok, note = False, "mixed driver evidence"
+                elif t.launch and instance(t, run) != ("run", attempt["pid"]):
+                    ok, note = False, "isolated instance changed"
+                else:
+                    ok, note = external.verify(run, t, attempt, host_results(run, None).get(t.id, {}))
+            elif mine:
+                ok, note = t.verify(run)
+            else:
+                ok, note = False, "no recorded calls for this attempt"
+            results[t.id] = {"pass": ok, "note": note, "tag": attempt["tag"],
+                             "verify_ms": round((time.monotonic() - start) * 1000), "verified_at": time.time()}
+            write_json(path, results)
+        v = results[t.id]
+        print(f"{t.id:16s} output {'PASS' if v['pass'] else 'FAIL'}  {v['note']}")
+
+
+def host_results(run, override):
+    paths = [override] if override else [os.path.join(run.root, "results", t.id + ".json") for t in run.tasks]
+    host = {}
+    for path in paths:
+        for item in read_json(path, []):
+            task = item["task"]
+            attempt = run.attempt(task) if task in run.config["tasks"] else None
+            if not attempt or item.get("tag") != attempt["tag"] or task in host:
+                raise SystemExit(f"unmatched or duplicate host result for {task} in {path}")
+            host[task] = item
+    return host
+
+
+def outcome(run, task, attempt, verified, result):
+    halted = run.halted
+    if halted and attempt and halted["tag"] == attempt["tag"]:
+        return halted["reason"]
+    if result.get("takeover"):
+        return "takeover"
+    if result.get("blocked"):
+        return "blocked"
+    if not attempt:
+        if run.config.get("ready", {}).get(task.id) is False:
+            return "unavailable"
+        return "unissued"
+    if not verified:
+        return "unverified"
+    if verified["pass"]:
+        return "verified"
+    return "false success" if result.get("claimed_success") else "failed"
+
+
+def seconds(ms):
+    return "–" if ms is None else f"{ms/1000:.3f}"
 
 
 def cmd_report(args):
     run = Run(args.run or latest())
-    calls = []
-    log = os.path.join(run.root, "logs", "calls.jsonl")
-    if os.path.exists(log):
-        with open(log) as f:
-            calls = [json.loads(line) for line in f if line.strip()]
-    verified = {}
-    if os.path.exists(os.path.join(run.root, "verify.json")):
-        with open(os.path.join(run.root, "verify.json")) as f:
-            verified = json.load(f)
-    host = {}
-    host_file = args.host or os.path.join(run.root, "host-results.json")
-    if os.path.exists(host_file):
-        with open(host_file) as f:
-            for item in json.load(f):
-                host[item.get("task") or item.get("id")] = item.get("result") or {}
-    print("| Task | App (toolkit) | Calls | Time | Server | Text | Pictures | Verified | Host said |")
-    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    calls = task_calls(run)
+    verified = run.verified
+    host = host_results(run, args.host)
+    if run.halted:
+        print("Run halted:", run.halted["reason"])
+    print("Driver:", run.config.get("driver", "rcu"))
+    if run.config.get("identity"):
+        print("Build and guidance:", json.dumps(run.config["identity"], sort_keys=True))
+    print("| Task | App | Model | Calls | Errors | RPC s | Agent s | Issued to check s | Outcome | Output | Host said |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for t in run.tasks:
-        mine = [c for c in calls if c.get("tag") == t.id]
-        if mine:
-            wall = mine[-1]["ts"] + mine[-1]["ms"] / 1000 - mine[0]["ts"]
-            stats = (f"{len(mine)} | {wall:.0f} s | {sum(c['ms'] for c in mine) / 1000:.1f} s | "
-                     f"{sum(c['text_chars'] for c in mine) / 1000:.1f}k | {sum(c['images'] for c in mine)}")
-        else:
-            stats = "0 | – | – | – | –"
-        v = verified.get(t.id)
-        verdict = "–" if v is None else ("pass" if v["pass"] else "FAIL: " + v["note"][:80])
-        h = host.get(t.id, {})
-        said = "–" if not h else ("blocked: " + h.get("blocked_reason", "")[:60] if h.get("blocked")
-                                  else ("done" if h.get("claimed_success") else "not done"))
-        print(f"| {t.id} | {t.app} ({t.toolkit}) | {stats} | {verdict} | {said} |")
-
-
-def _subst_oracle(obj, mapping):
-    if isinstance(obj, str):
-        for k, v in mapping.items():
-            obj = obj.replace("{" + k + "}", str(v))
-        return obj
-    if isinstance(obj, list):
-        return [_subst_oracle(x, mapping) for x in obj]
-    if isinstance(obj, dict):
-        return {k: _subst_oracle(v, mapping) for k, v in obj.items()}
-    return obj
-
-
-def oracle_mapping(run, task):
-    seed = int(run.config.get("seed", 1))
-    m = {"out": run.out(task.id), "form_url": run.form_url(task.id), "seed": seed,
-         "fixture_dir": os.path.join(run.root, "fixtures", task.id)}
-    if task.id == "preview-menu":
-        m["fixture"] = run.fixture(task.id, "quad.png")
-    elif task.id == "cross-transfer":
-        m["fixture"] = run.fixture(task.id, "order.rtf")
-        m.update(T.cross_transfer_expected(seed))
-    elif task.id == "form-grid":
-        exp, _ = T.form_grid_expected(seed)
-        m.update(exp)
-    elif task.id == "textedit-files":
-        l1, l2, l3 = T.textedit_files_lines(seed)
-        m.update({"line1": l1, "line2": l2, "line3": l3})
-    return m
-
-
-def _start_canvas_surface(bench_bin, kind, seed, record_path):
-    """Starts `rcu-bench surface` and waits up to 8 s for its `ready` JSON line; returns (proc, pid)."""
-    import select
-    import time
-    proc = subprocess.Popen(
-        [bench_bin, "surface", "--task", kind, "--level", "1", "--seed", str(seed), "--record", record_path],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
-    deadline = time.monotonic() + 8.0
-    while time.monotonic() < deadline:
-        r, _, _ = select.select([proc.stdout], [], [], 0.2)
-        if not r:
-            continue
-        line = proc.stdout.readline()
-        if not line:
-            break
-        try:
-            ev = json.loads(line)
-            if ev.get("kind") == "ready" and ev.get("pid"):
-                time.sleep(0.25)  # allow first NSWindow display cycle before trial starts
-                return proc, str(ev["pid"])
-        except ValueError:
-            continue
-    proc.terminate()
-    raise RuntimeError(f"rcu-bench surface ({kind}) did not emit ready within 8s")
-
-
-def _dump_canvas_mapping(bench_bin, seed):
-    """Dumps exact seeded paths/clicks for L1 canvas-scene replay without overlapping surface windows."""
-    scene_dump = json.loads(subprocess.check_output(
-        [bench_bin, "dump", "--task", "scene", "--level", "1", "--seed", str(seed)], text=True))
-    reg_dump = json.loads(subprocess.check_output(
-        [bench_bin, "dump", "--task", "regions", "--level", "1", "--seed", str(seed)], text=True))
-    scene_svg = " ".join(s["path"] for s in scene_dump["scene"]["shapes"])
-    w, h = 480.0, 360.0
-    clicks_v2, clicks_v3 = [], []
-    for idx, tgt in enumerate(reg_dump["regions"]["targets"], 1):
-        pt = tgt["seedPoint"]
-        fx = min(max(pt["x"] / w, 0.0), 1.0)
-        fy = min(max(pt["y"] / h, 0.0), 1.0)
-        clicks_v2.append(f'{idx} click @AXGroup"Canvas"@({fx:.6f},{fy:.6f})')
-        clicks_v3.append(f'{idx} click @grp"Canvas"@({fx:.6f},{fy:.6f})')
-    return {
-        "scene_svg_path": scene_svg,
-        "regions_clicks_v2": "\n".join(clicks_v2),
-        "regions_clicks_v3": "\n".join(clicks_v3),
-    }
-
-
-def _stop_proc(proc):
-    if proc is None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-
-
-def cmd_oracle(args):
-    """Replays deterministic L1 oracle sequences through the running bridge (no host LLM), then verifies on disk."""
-    import time
-    run = Run(args.run or latest())
-    if not bridge_up(run):
-        raise SystemExit("the bridge is not running: start `hostbench.py serve` first")
-    oracle_path = os.path.join(HERE, "oracle", "oracles.json")
-    with open(oracle_path) as f:
-        catalog = json.load(f)
-    chosen = T.by_id(args.task) if args.task else run.tasks
-    ver = args.version
-    verify_path = os.path.join(run.root, "verify.json")
-    verify_results = json.load(open(verify_path)) if os.path.exists(verify_path) else {}
-    for t in chosen:
-        spec = catalog.get(t.id, {}).get(ver)
-        if not spec:
-            print(f"{t.id:16s} SKIP  no {ver} oracle defined")
-            continue
-        mapping = oracle_mapping(run, t)
-        bench_bin = None
-        if t.id == "canvas-scene":
-            bench_bin = T._rcu_bench_binary()
-            if not bench_bin:
-                print(f"{t.id:16s} SKIP  no rcu-bench binary built")
-                continue
-            mapping.update(_dump_canvas_mapping(bench_bin, int(run.config.get("seed", 1))))
-        watcher = None
-        arena_out = os.path.join(run.out(t.id), "arena-watch.json")
-        if args.arena_watch:
-            watcher = subprocess.Popen(
-                [sys.executable, "-I", os.path.join(HERE, "arena_watch.py"), "--duration", "120", "--out", arena_out],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-        total_ms = 0
-        active_surface = None
-        active_kind = None
-        try:
-            seed = int(run.config.get("seed", 1))
-            for step in spec["calls"]:
-                if t.id == "canvas-scene":
-                    app_tpl = str(step["args"].get("app", ""))
-                    want_kind = "regions" if "regions_app" in app_tpl else "scene"
-                    if want_kind != active_kind:
-                        if active_surface is not None:
-                            time.sleep(0.3)
-                            _stop_proc(active_surface)
-                        rec_path = os.path.join(run.out(t.id), f"{want_kind}.events.jsonl")
-                        active_surface, pid = _start_canvas_surface(bench_bin, want_kind, seed, rec_path)
-                        active_kind = want_kind
-                        mapping[f"{want_kind}_app"] = pid
-                rendered_args = _subst_oracle(step["args"], mapping)
-                reply = call(run, step["tool"], rendered_args, tag=t.id, timeout=120)
-                total_ms += reply.get("ms", 0)
-            if active_surface is not None:
-                time.sleep(0.35)
-        finally:
-            _stop_proc(active_surface)
-            _stop_proc(watcher)
-        ok, note = t.verify(run)
-        verify_results[t.id] = {"pass": ok, "note": note, "at": datetime.datetime.now().isoformat(timespec="seconds")}
-        print(f"{t.id:16s} {ver} calls={len(spec['calls']):2d} (floor={spec['api_turn_floor']}) "
-              f"engine={total_ms / 1000:.2f}s {'PASS' if ok else 'FAIL'}  {note}")
-    with open(verify_path, "w") as f:
-        json.dump(verify_results, f, indent=1)
+        attempt = run.attempt(t.id)
+        mine = calls.get(attempt["tag"], []) if attempt else []
+        check = verified.get(t.id)
+        item = host.get(t.id, {})
+        result = item.get("result") or {}
+        if run.config.get("driver") == external.DRIVER and attempt:
+            trace = item.get("trace")
+            if external.check_trace(attempt, trace, time.time_ns() // 1_000_000) is None:
+                mine = [{"ms": e["end_ms"] - e["start_ms"], "is_error": not e["ok"]} for e in trace["events"]]
+        status = outcome(run, t, attempt, check, result)
+        rpc = seconds(sum(c["ms"] for c in mine)) if mine else "–"
+        errors = sum(1 for c in mine if c["is_error"])
+        total = seconds((check["verified_at"] - attempt["issued"]) * 1000) if check and attempt else "–"
+        verdict = "–" if check is None else ("pass" if check["pass"] else "FAIL")
+        said = "–" if not result else ("blocked" if result.get("blocked") else
+                                       ("done" if result.get("claimed_success") else "not done"))
+        print(f"| {t.id} | {t.app} | {item.get('model', '–')} | {len(mine)} | {errors} | {rpc} | "
+              f"{seconds(item.get('agent_ms'))} | {total} | {status} | {verdict} | {said} |")
 
 
 def cmd_restore_settings(args):
@@ -622,22 +727,31 @@ def cmd_restore_settings(args):
 
 
 def main():
+    os.umask(0o077)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("tasks").set_defaults(fn=cmd_tasks)
     sp = sub.add_parser("prepare")
     sp.add_argument("--run")
+    sp.add_argument("--driver", choices=("rcu", external.DRIVER), default="rcu")
     sp.add_argument("--tasks", help="comma-separated task ids (default: the default tasks)")
     sp.add_argument("--suite", choices=("default", "rcu3"), default="default",
-                    help="named task suite: rcu3 selects the 5 primary speed archetypes")
+                    help="rcu3 runs Preview, WebKit, app transfer, document and layer tasks")
     sp.add_argument("--seed", type=int, default=1, help="deterministic seed for task values")
     sp.add_argument("--all", action="store_true", help="every task, the optional ones too")
     sp.add_argument("--keep-earlier", action="store_true",
                     help="prepare although an earlier run's settings were not put back")
     sp.set_defaults(fn=cmd_prepare)
+    sp = sub.add_parser("external")
+    sp.add_argument("--run")
+    sp.add_argument("--task", required=True)
+    sp.add_argument("--launch", action="store_true")
+    sp.add_argument("--max-calls", type=int, default=40)
+    sp.set_defaults(fn=cmd_external)
     sp = sub.add_parser("serve")
     sp.add_argument("--run")
     sp.add_argument("--rcu", help="the rcu binary (default: .build/release/rcu)")
+    sp.add_argument("--skill", help="guidance shipped with the selected binary (default: checkout plugin skill)")
     sp.set_defaults(fn=cmd_serve)
     for name, fn in (("stop", cmd_stop), ("report", cmd_report)):
         sp = sub.add_parser(name)
@@ -651,6 +765,7 @@ def main():
     sp.set_defaults(fn=cmd_preflight)
     sp = sub.add_parser("workflow-args")
     sp.add_argument("--run")
+    sp.add_argument("--task", help="issue this prepared task (default: first remaining task)")
     sp.add_argument("--max-calls", type=int, default=40)
     sp.add_argument("--skip-unready", action="store_true", help="leave out tasks whose app is not ready")
     sp.set_defaults(fn=cmd_workflow_args)
@@ -662,12 +777,6 @@ def main():
     sp.add_argument("--run")
     sp.add_argument("task", nargs="*")
     sp.set_defaults(fn=cmd_verify)
-    sp = sub.add_parser("oracle")
-    sp.add_argument("--run")
-    sp.add_argument("--version", choices=("v2", "v3"), default="v3")
-    sp.add_argument("--arena-watch", action="store_true", help="run arena_watch.py alongside each oracle trial")
-    sp.add_argument("task", nargs="*")
-    sp.set_defaults(fn=cmd_oracle)
     args = p.parse_args()
     args.fn(args)
 

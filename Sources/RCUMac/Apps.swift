@@ -5,34 +5,12 @@ import RCUCore
 
 enum Apps {
     static func ref(_ app: NSRunningApplication) -> AppRef {
-        let version = app.bundleURL.flatMap { Bundle(url: $0)?.infoDictionary?["CFBundleShortVersionString"] as? String }
-        let toolkit: String = {
-            switch Toolkit.of(pid: app.processIdentifier) {
-            case .appKit: return "appkit"
-            case .qt: return "qt"
-            case .electron: return "electron"
-            case .chromium: return "chromium"
-            case .jvm: return "jvm"
-            case .other: return "other"
-            }
-        }()
-        return AppRef(name: app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)",
-                      bundleId: app.bundleIdentifier, pid: app.processIdentifier, version: version, toolkit: toolkit)
+        AppRef(name: app.localizedName ?? app.bundleIdentifier ?? "App", bundleId: app.bundleIdentifier, pid: app.processIdentifier)
     }
 
+    static func frontmostPid() -> pid_t? { Windows.frontProcessPid() }
+    static func isFrontmost(_ pid: pid_t) -> Bool { frontmostPid() == pid }
     static func frontmost() -> AppRef? { frontmostPid().flatMap { NSRunningApplication(processIdentifier: $0) }.map(ref) }
-
-    /// The app that gets the keys: the window server's front process. Launch Services and NSWorkspace also name an app
-    /// that was only marked active (its `AXFrontmost` set) while keys still go to the app before it, the system-wide
-    /// accessibility focus names an app told it is active in the background, and NSWorkspace is not updated at all in a
-    /// process that runs no main run loop.
-    static func frontmostPid() -> pid_t? {
-        Background.frontProcessPid() ?? AX.focusedApplicationPid() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
-    }
-
-    /// The running app the query names. A name is tried as the app shows it (the running app's localized name), then
-    /// as its bundle states it (CFBundleDisplayName, CFBundleName, and CFBundleExecutable, in the user's languages),
-    /// then through the installed apps and Launch Services; only then does a name that merely contains the query count.
     static func running(_ query: String) -> NSRunningApplication? {
         // Drain pending LaunchServices notifications on this thread's run loop so NSWorkspace refreshes in CLI daemons.
         CFRunLoopRunInMode(.defaultMode, 0, false)
@@ -48,8 +26,7 @@ enum Apps {
         if let url = installedURL(query), let byURL = apps.first(where: { $0.bundleURL?.standardizedFileURL == url.standardizedFileURL }) {
             return byURL
         }
-        let regular = apps.filter { $0.activationPolicy == .regular }
-        return AppMatch.best(query, in: regular.map { AppIdentity(names: [$0.localizedName].compactMap { $0 }) }, partial: true).map { regular[$0] }
+        return nil
     }
 
     /// Live non-prohibited running applications combining `NSWorkspace.shared.runningApplications` with PIDs owned by
@@ -129,151 +106,8 @@ enum Apps {
               path.hasSuffix(".app"), FileManager.default.fileExists(atPath: path) else { return nil }
         return URL(fileURLWithPath: path)
     }
-
-    static func resolve(_ query: String?) throws -> AppRef {
-        guard let query, !query.isEmpty else {
-            guard let f = frontmost() else { throw DesktopError.appNotFound("no frontmost app") }
-            return f
-        }
-        guard let app = running(query) else { throw DesktopError.appNotFound("'\(query)' is not running") }
-        return ref(app)
-    }
-
-    /// Resolves the candidate bundle identifier and name for `query` without launching it (for pre-launch deny-list checks).
-    static func inspectApplication(_ query: String) -> (name: String, bundleId: String?)? {
-        if let app = running(query) {
-            return (app.localizedName ?? query, app.bundleIdentifier)
-        }
-        guard let url = installedURL(query) else { return nil }
-        let bundle = Bundle(url: url)
-        let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
-            ?? url.deletingPathExtension().lastPathComponent
-        return (name, bundle?.bundleIdentifier)
-    }
-
-    /// Resolved launch target so callers can authorize the exact bundle identity before invoking Launch Services (R3-06).
-    enum LaunchTarget: @unchecked Sendable {
-        case running(NSRunningApplication)
-        case installed(url: URL, name: String, bundleId: String?)
-
-        var identity: AppRef {
-            switch self {
-            case .running(let app): return Apps.ref(app)
-            case .installed(_, let name, let bundleId): return AppRef(name: name, bundleId: bundleId, pid: 0)
-            }
-        }
-    }
-
-    static func resolveForLaunch(_ query: String) throws -> LaunchTarget {
-        if let app = running(query) { return .running(app) }
-        guard let url = installedURL(query) else { throw DesktopError.appNotFound("'\(query)' is not installed") }
-        let bundle = Bundle(url: url)
-        let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
-            ?? url.deletingPathExtension().lastPathComponent
-        return .installed(url: url, name: name, bundleId: bundle?.bundleIdentifier)
-    }
-
-    /// Launches without activating (the user keeps their frontmost app) and waits until the app is ready.
-    static func launch(_ query: String, timeout: TimeInterval = 30) async throws -> AppRef {
-        try await launch(try resolveForLaunch(query), timeout: timeout)
-    }
-
-    static func launch(_ target: LaunchTarget, timeout: TimeInterval = 30) async throws -> AppRef {
-        switch target {
-        case .running(let app):
-            try await waitReady(app.processIdentifier, timeout: timeout, freshlyLaunched: false)
-            return ref(app)
-        case .installed(let url, _, _):
-            try OperationContext.checkLive()
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
-            config.addsToRecentItems = false
-            let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-            try await waitReady(app.processIdentifier, timeout: timeout, freshlyLaunched: true)
-            return ref(app)
-        }
-    }
-
-    /// Opens `path` in `app` via the sanctioned `NSWorkspace.shared.open(_:withApplicationAt:configuration:)` API
-    /// without activating the target app (zero focus steals, zero TCC prompts).
-    static func openFile(path: String, inApp app: AppRef) async throws {
-        let expanded = (path as NSString).expandingTildeInPath
-        guard FileManager.default.fileExists(atPath: expanded) else {
-            throw DesktopError.failed("file not found: \(path)")
-        }
-        let fileURL = URL(fileURLWithPath: expanded)
-        let appURL: URL? = NSRunningApplication(processIdentifier: app.pid)?.bundleURL
-            ?? app.bundleId.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
-            ?? installedURL(app.name)
-        guard let appURL else {
-            throw DesktopError.appNotFound("could not locate application bundle for '\(app.name)'")
-        }
-        try OperationContext.checkLive()
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        config.addsToRecentItems = false
-        _ = try await NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: config)
-    }
-
-    /// Ready = finished launching and answering accessibility. A freshly launched app is also given a few seconds
-    /// to show its first window (document apps may legitimately have none).
-    static func waitReady(_ pid: pid_t, timeout: TimeInterval, freshlyLaunched: Bool) async throws {
-        let start = Date()
-        let deadline = start.addingTimeInterval(timeout)
-        let el = AX.app(pid, timeout: 1.0)
-        var responsiveSince: Date?
-        while Date() < deadline {
-            try OperationContext.checkLive()
-            let running = NSRunningApplication(processIdentifier: pid)
-            let finished = running?.isFinishedLaunching ?? false
-            if finished {
-                if let bundleId = running?.bundleIdentifier, !Permissions.isAccessibilityTrusted(bundleId: bundleId) {
-                    throw DesktopError.permissionMissing("Accessibility permission is required for \(running?.localizedName ?? bundleId) (\(bundleId))")
-                }
-                switch AX.answer(el, [kAXRoleAttribute]) {
-                case .permissionDenied:
-                    throw DesktopError.permissionMissing("Accessibility permission denied for \(running?.localizedName ?? "pid \(pid)")")
-                case .values(let vals) where vals.first.flatMap({ $0 }) != nil:
-                    if !AX.elements(el, kAXWindowsAttribute).isEmpty { return }
-                    if !freshlyLaunched { return }
-                    if responsiveSince == nil { responsiveSince = Date() }
-                    if let since = responsiveSince, Date().timeIntervalSince(since) > 4, AX.element(el, kAXMenuBarAttribute) != nil { return }
-                case .values, .gone, .stalled:
-                    break
-                }
-            }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        throw DesktopError.appNotReady("pid \(pid) did not become ready within \(Int(timeout)) s")
-    }
-
-    static func isFrontmost(_ pid: pid_t) -> Bool { frontmostPid() == pid }
-
-    /// Brings the app to the front until it has the keys. Setting `AXFrontmost` comes last: on its own it marks the app
-    /// frontmost for Launch Services while the keys stay with the app before it.
-    static func activate(_ pid: pid_t, consumeAttention: Bool = true) async throws {
-        if isFrontmost(pid) { return }
-        try OperationContext.checkLive()
-        if consumeAttention {
-            try AttentionGate.require(.foregroundActivation, reason: "activate pid \(pid)")
-        }
-        try OperationContext.checkLive()
-        NSRunningApplication(processIdentifier: pid)?.activate()
-        for i in 0..<150 {
-            if isFrontmost(pid) { return }
-            try OperationContext.checkLive()
-            if i == 30 { Background.setFrontProcess(pid) }
-            if i == 80 { AX.set(AX.app(pid), kAXFrontmostAttribute, kCFBooleanTrue) }
-            try await Task.sleep(nanoseconds: 10_000_000)
-            try OperationContext.checkLive()
-        }
-        throw DesktopError.failed("could not bring pid \(pid) to the front: the keys stayed with another app")
-    }
 }
 
-/// What an app is known by, for finding it from what a person or a plan calls it.
 struct AppIdentity: Equatable, Sendable {
     var names: [String]
     var bundleId: String?
@@ -377,29 +211,6 @@ enum AppNames {
         ((try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: String]) ?? [:]
     }
 }
-
-/// Preparation a host process can run ahead of the first call.
-public enum AppIndex {
-    /// Reads the names of the installed apps, so that the first launch by a localized name does not wait for it.
-    public static func prepare() {
-        for url in Apps.installedApps() { _ = AppNames.of(url) }
-    }
-}
-
-public struct PermissionReport: Codable, Sendable {
-    public var accessibility: Bool
-    public var screenRecording: Bool
-    public var host: String
-    public var backgroundDelivery: Bool
-
-    public var guidance: [String] {
-        var g: [String] = []
-        if !accessibility { g.append("Grant Accessibility to \(host): System Settings › Privacy & Security › Accessibility.") }
-        if !screenRecording { g.append("Grant Screen Recording to \(host): System Settings › Privacy & Security › Screen & System Audio Recording.") }
-        return g
-    }
-}
-
 public enum Permissions {
     /// Advisory, uncached Accessibility trust check. On macOS 27.3+, when `bundleId` is provided, checks trust
     /// specifically for that target application via `kAXTrustedCheckOptionTargetBundleIdentifier` (since bare
@@ -412,12 +223,4 @@ public enum Permissions {
         return AXIsProcessTrusted()
     }
 
-    public static func report(forBundleId bundleId: String? = nil) -> PermissionReport {
-        PermissionReport(accessibility: isAccessibilityTrusted(bundleId: bundleId),
-                         screenRecording: CGPreflightScreenCaptureAccess(),
-                         host: responsibleHost(), backgroundDelivery: Background.isAvailable)
-    }
-
-    /// The nearest ancestor process that is an app bundle (TCC attributes permissions to it).
-    static func responsibleHost() -> String { hostInfo().name }
 }

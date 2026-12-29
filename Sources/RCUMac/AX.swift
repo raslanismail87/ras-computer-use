@@ -5,28 +5,6 @@ import RCUCore
 
 /// Thin, allocation-light helpers over the AXUIElement C API.
 enum AX {
-    /// What one batched read fetches of any element. A missing attribute costs nothing extra, so attributes only some
-    /// roles have (placeholder, range, cell indexes) ride along instead of being read one by one.
-    static let elementAttributes: [String] = [
-        kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute,
-        "AXIdentifier", kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXSelectedAttribute,
-        "AXPlaceholderValue", kAXHelpAttribute, kAXMinValueAttribute, kAXMaxValueAttribute, kAXOrientationAttribute,
-        "AXRowIndexRange", "AXColumnIndexRange", kAXIndexAttribute,
-    ]
-    /// The walk also needs the children and a table's selected cells.
-    static let batchAttributes: [String] = elementAttributes + [kAXChildrenAttribute, "AXSelectedCells"]
-    /// A single re-read asks the element itself whether it has focus and what it is in, and leaves its children alone.
-    static let singleAttributes: [String] = elementAttributes + [kAXFocusedAttribute, kAXParentAttribute, "AXSelectedCells"]
-
-    /// Positions in `elementAttributes`, then of what `batchAttributes` and `singleAttributes` append.
-    enum Slot {
-        static let role = 0, subrole = 1, title = 2, value = 3, description = 4, identifier = 5, position = 6, size = 7
-        static let enabled = 8, selected = 9, placeholder = 10, help = 11, minValue = 12, maxValue = 13, orientation = 14
-        static let rowRange = 15, columnRange = 16, index = 17
-        static let children = 18, selectedCells = 19
-        static let focused = 18, parent = 19, singleSelectedCells = 20
-    }
-
     /// Typed result of a single AX attribute read so `.apiDisabled` permission denial is never collapsed into `nil`.
     enum ReadResult {
         case value(CFTypeRef)
@@ -57,23 +35,8 @@ enum AX {
         return .error(err)
     }
 
-    static func parameterizedResult(_ el: AXUIElement, _ name: String, _ parameter: CFTypeRef, timeout: Float = messagingTimeout) -> ReadResult {
-        AXUIElementSetMessagingTimeout(el, timeout)
-        var value: CFTypeRef?
-        let err = AXUIElementCopyParameterizedAttributeValue(el, name as CFString, parameter, &value)
-        if err == .success, let value { return .value(value) }
-        if isPermissionDenied(err) { return .permissionDenied }
-        if err == .noValue || err == .attributeUnsupported || err == .parameterizedAttributeUnsupported { return .absent }
-        return .error(err)
-    }
-
     static func attribute(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> CFTypeRef? {
         if case .value(let v) = attributeResult(el, name, timeout: timeout) { return v }
-        return nil
-    }
-
-    static func parameterized(_ el: AXUIElement, _ name: String, _ parameter: CFTypeRef, timeout: Float = messagingTimeout) -> CFTypeRef? {
-        if case .value(let v) = parameterizedResult(el, name, parameter, timeout: timeout) { return v }
         return nil
     }
 
@@ -104,7 +67,7 @@ enum AX {
         case permissionDenied
     }
 
-    static let messagingTimeout: Float = 0.5
+    static let messagingTimeout: Float = 0.18
     /// The shortest a failed call lasts when it waited for an app that never answered: the messaging timeout or longer.
     /// A refusal (the element is gone, the app has quit) comes back far sooner.
     static let stallSeconds = Double(messagingTimeout) * 0.8
@@ -160,10 +123,6 @@ enum AX {
         return nil
     }
 
-    static func batch(_ el: AXUIElement, _ names: [String]) -> [CFTypeRef?] {
-        read(el, names) ?? Array(repeating: nil, count: names.count)
-    }
-
     /// Batched reads of many elements on `workers` threads, answers in input order. Once one read stalls, the elements
     /// not yet asked are answered `.stalled` without a request.
     static func answers(_ els: [AXUIElement], _ names: [String], workers: Int) -> [Answer] {
@@ -203,13 +162,6 @@ enum AX {
         if case .items(let items) = listedResult(el, name, timeout: timeout) { return items }
         return nil
     }
-
-    /// The action names of many elements, read on `workers` threads, in input order. Once one read stalls, the elements
-    /// not yet asked get none without a request.
-    static func actions(_ els: [AXUIElement], workers: Int) -> [[String]] {
-        spread(els, workers: workers, halted: nil, halts: { $0 == nil }) { actionNames($0) }.map { $0 ?? [] }
-    }
-
     /// Runs `body` over `items` on `workers` threads via dynamic work-stealing, returning results in input order.
     /// Once a result `halts`, unclaimed items keep `halted` without calling `body`: an app that did not answer one
     /// request in time would make every further request wait out the timeout too.
@@ -306,40 +258,13 @@ enum AX {
     }
 
     static func frame(_ el: AXUIElement) -> ScreenRect? {
-        let v = batch(el, [kAXPositionAttribute, kAXSizeAttribute])
+        guard let v = read(el, [kAXPositionAttribute, kAXSizeAttribute]) else { return nil }
         return frame(position: v[0], size: v[1])
     }
 
     static func frame(position: CFTypeRef?, size s: CFTypeRef?) -> ScreenRect? {
         guard let p = point(position), let s = size(s) else { return nil }
         return ScreenRect(x: p.x, y: p.y, width: s.width, height: s.height)
-    }
-
-    static func number(_ v: CFTypeRef?) -> Double? {
-        guard let v, CFGetTypeID(v) == CFNumberGetTypeID() else { return nil }
-        let d = (v as! NSNumber).doubleValue
-        return d.isFinite ? d : nil
-    }
-
-    /// A row or column number an app states. Anything that cannot be one counts as not stated: a fraction, a negative
-    /// number, or NSNotFound (what a row no longer in its table answers), which no integer conversion may see.
-    static func index(_ v: CFTypeRef?) -> Int? {
-        guard let d = number(v), d == d.rounded(), d >= 0, d < Double(UIElement.indexLimit) else { return nil }
-        return Int(d)
-    }
-
-    /// Where a cell's row or column range starts.
-    static func rangeStart(_ v: CFTypeRef?) -> Int? {
-        guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
-        var r = CFRange()
-        return AXValueGetValue(v as! AXValue, .cfRange, &r) && r.location >= 0 && r.location < UIElement.indexLimit ? r.location : nil
-    }
-
-    /// How many values an array attribute holds, without transferring them.
-    static func count(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> Int? {
-        AXUIElementSetMessagingTimeout(el, timeout)
-        var n: CFIndex = 0
-        return AXUIElementGetAttributeValueCount(el, name as CFString, &n) == .success ? n : nil
     }
 
     static func actions(_ el: AXUIElement) -> [String] { actionNames(el) ?? [] }
@@ -358,34 +283,15 @@ enum AX {
     @discardableResult
     static func perform(_ el: AXUIElement, _ action: String, timeout: Float = messagingTimeout) -> AXError {
         AXUIElementSetMessagingTimeout(el, timeout)
-        return AXUIElementPerformAction(el, action as CFString)
+        guard let signal = OperationContext.current?.signal else { return .cannotComplete }
+        return (try? signal.mutation { AXUIElementPerformAction(el, action as CFString) }) ?? .cannotComplete
     }
 
     @discardableResult
-    static func set(_ el: AXUIElement, _ name: String, _ value: CFTypeRef, timeout: Float = messagingTimeout) -> AXError {
-        AXUIElementSetMessagingTimeout(el, timeout)
-        return AXUIElementSetAttributeValue(el, name as CFString, value)
-    }
-
-    static func isSettable(_ el: AXUIElement, _ name: String, timeout: Float = messagingTimeout) -> Bool {
-        AXUIElementSetMessagingTimeout(el, timeout)
-        var settable: DarwinBoolean = false
-        return AXUIElementIsAttributeSettable(el, name as CFString, &settable) == .success && settable.boolValue
-    }
-
     static func app(_ pid: pid_t, timeout: Float = messagingTimeout) -> AXUIElement {
         let el = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(el, timeout)
         return el
-    }
-
-    /// The process of the app that has the keyboard, by the system-wide accessibility focus; nil when it cannot be read.
-    static func focusedApplicationPid() -> pid_t? {
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, messagingTimeout)
-        guard let app = element(system, kAXFocusedApplicationAttribute) else { return nil }
-        var pid: pid_t = 0
-        return AXUIElementGetPid(app, &pid) == .success && pid > 0 ? pid : nil
     }
 
     private typealias GetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError

@@ -1,215 +1,246 @@
-# Pointer benchmark
+# Testing computer use
 
-`rcu-bench` measures what forms do not: following a shape, placing something exactly, and hitting a target that
-moves. Each task opens its own window. The window counts what it received as a small game would, so the score does not
-depend on what `rcu` reports.
+## Does the window receive the right input?
 
-```bash
+The live benchmark moves the system pointer and brings its own windows forward. Use an idle
+test desktop. Stop by taking over. Build the release products and check permissions first.
+
+```sh
 swift build -c release
+.build/release/rcu doctor
+.build/release/rcu-bench run --mode live --seeds 1,2,3
 ```
 
-```bash
-.build/release/rcu-bench run
+The default run supplies known coordinates to the `use` tool. A separate AppKit window
+records the pointer events it receives. A drag must pick up the handle and release it
+within tolerance. Each region needs exactly one press and release inside it. Missing
+releases, extra clicks and wrong buttons fail the trial. A refused call is recorded
+before the run stops. The runner also checks for input between trials.
+
+## Can it find the right control?
+
+```sh
+.build/release/rcu-bench run --tasks find --seeds 1,2,3
 ```
 
-```bash
-.build/release/rcu-bench run --mode do --tasks chase --levels 1,2
+The window draws three toolbar labels beside a native button with a similar name.
+The runner asks `find` for one label and clicks it by name only if there is exactly
+one numbered match. It supplies no coordinates. A missing or ambiguous match fails
+without a click. Both the press and release must land on the requested item. This
+measures discovery through the tool’s control list, without a model choosing a target.
+
+Results default to `~/Library/Logs/ras-computer-use/bench/` under a timestamp. Use `--out`
+for a fresh directory, `--rcu` for another executable, `--tasks drag` or `--levels 1`
+to narrow a run. Each line in `results.jsonl` includes the event-log path and timings for
+completed calls. Add `metrics.acquireMs`, `metrics.findMs` for search trials and
+`metrics.actionMs` within each trial before taking the median. Keep failures in the
+results and report `metrics.matches` separately from actual hits. `wallMs` also includes
+the harness’s quiet period. An existing results file is never overwritten.
+`list`, `surface`, `dump` and `score` support manual investigation including the moving-dot
+fixture. The live runner supports drag, regions and find.
+
+## Can it follow a delayed sheet?
+
+```sh
+scripts/check-transitions --rcu .build/release/rcu
 ```
 
-## Tasks
+This live check creates a disposable AppKit window. It checks refusal after a click
+that leaves an old field focused, verified multilingual typing, a wait that expires,
+a click within a retained close-up and a sheet that appears about 400 ms after its
+trigger. The window independently tracks contents and click counts.
 
-| Task | Levels | Passes when |
-|---|---|---|
-| `trace` | 1 circle, 2 star (sharp corners), 3 open curve | F1 of coverage and precision is at least 0.9. Coverage is the share of the outline with ink within 3 pt; precision is the share of ink within 3 pt of the outline. |
-| `drag` | handle of 48, 24 or 12 pt | The handle's centre ends within 3 pt of the ring's centre. The handle keeps the offset it was grabbed at. |
-| `chase` | dot still, then 60, 180 and 400 pt/s | 5 hits. A click hits when it lands within the dot's 14 pt radius, judged where the dot was when the window handled the press. |
-| `scene` | 1 geometric shapes + baseline, 2 diamond/circle/pentagon/links | F1 ≥ 0.85 across the full scene and per-shape outline coverage ≥ 0.80. |
-| `regions` | 1–2 seeded regions including concave L-shape (bbox center outside) | Every target region clicked inside its polygon within ≤ 2× target clicks. |
+## Does it let go?
 
-Positions, sizes and directions come from the seed (`--seeds 1,2,3`), so a seed gives the same task on every machine.
-`rcu-bench list` prints every task with its goal.
-
-The canvas is the only accessible element (a group named "Canvas"), so what it shows has to be found in pixels. The
-instruction and the chase's hit count ("Hits: 2 of 5") are labels.
-
-## Modes
-
-| Mode | Drives `rcu` with | Measures |
-|---|---|---|
-| `oracle` (default) | `act` programs written from the task's geometry: a `draw` of the outline, a `drag` from handle to ring, and for the chase one `click` per call at the dot's position when the program is written. | Input delivery and latency, with perfect perception. The chase reports the click lag: the time from writing a click to the window handling it. |
-| `predictive-oracle` | Chase only. Aim at the exact bouncing trajectory one estimated click lag ahead. The estimate starts at 50 ms and updates after each observed down with an exponentially weighted moving average (35% new sample). | Compensated targeting with the same hit criteria. The final estimate and observed median use separate predictive metrics. |
-| `do` | `rcu do` on the command line, with the goal in words. | The whole engine: perception, planning, input and verification. Uses model calls. |
-
-Oracle calls go to one `rcu mcp` server for the whole run, as a host's calls do, so what the server keeps warm (a
-window's capture stream, the app it keeps key) carries from one call to the next. The first click on each new window
-pays for starting that window's capture stream, and so does a click after the stream stopped for being idle.
-
-## Output
-
-Run `rcu-bench run --mode predictive-oracle --tasks chase` to measure compensated targeting.
-The header and each trial record include the inherited `RCU_BENCH` setting, foreground glide setting and requested
-`RCU_KERNEL` mode. Background delivery never glides. The server log identifies the actual backend after any fallback.
-
-Each run writes to `~/Library/Logs/ras-computer-use/bench/<time>/` (or `--out`):
-
-- `results.jsonl`: one line per trial with the score, its metrics, every `rcu` call's status, wall time, engine
-  time, model cost and delivery modes. A trial whose calls fell back to the real pointer says so in its score
-  (`foregroundCalls`). In oracle mode it should be 0: oracle programs carry no expectations, so no call has evidence
-  for real input. A nonzero count without `--foreground` is a regression, and the headline says so;
-- `<task>-<mode>.events.jsonl`: every pointer event the window handled, in canvas points;
-- `rcu-mcp.log` (oracle) or `<task>-do.rcu.log` (do): what `rcu` wrote to stderr.
-
-`rcu-bench score <events file> --task <task> --level <n> --seed <n>` scores a saved events file again after the
-scoring changes.
-
-## Requirements
-
-`rcu` needs the Accessibility and Screen Recording permissions of its host app, as for any run (`rcu doctor`). The task
-window comes to the front without taking the person's app out of the front, and input reaches it in the background.
-
-## Host-driven tasks
-
-The pointer benchmark measures input. What a person waits for when a model drives an app is something else: how many
-tool calls the model needs, and how much it has to read. That was measured by hand, when `act` began to report
-changes, with a model (Claude Opus) as the host. It was given the server's instructions, tool descriptions and the plugin's skill and nothing else,
-drove one `rcu mcp` server over MCP, and each outcome was checked on disk, not taken from what the model reported.
-The apps ran in the background on a German system.
-
-| Task | Before: calls, time | After: calls, time |
-| --- | --- | --- |
-| TextEdit: three lines, the first bold, centred and 24 pt, saved as RTF | 12 and 23 calls, 140 and 267 s | 4 calls, 23 s |
-| Finder: new folder, rename a file, move two files into the folder | 6 and 12 calls, 61 and 136 s | 8 and 8 calls, 45 and 41 s |
-| Preview: open a picture, rotate it, export it as JPEG | 24 and 10 calls, 204 and 113 s | 6 and 5 calls, 35 and 29 s |
-| Numbers: new spreadsheet, a five-row table, export as CSV | 25 and 27 calls, 168 and 185 s | 7 and 12 calls, 36 and 103 s |
-
-"Before" is the build before those changes in two runs, "after" two runs on two later builds; every run produced
-the right files. TextEdit has one "after" run: the first one hung the app, which led to the rule under "End of an
-event" in [architecture.md](architecture.md). In the second Numbers run the model also cut the table down to the
-rows and columns it had filled, and two defects cost it four calls: a number typed with Return into an inspector
-field showed there without being applied, and a check of the table by its ref failed once the table's name counted
-other rows. Both are fixed; that run was not repeated.
-
-Time is wall time from the first call to the last answer, most of it the model reading and writing: the server's own
-share was 11 to 39 s per task before and 5 to 13 s after (26 s in the long Numbers run). The text returned per task
-went from 23–76 thousand characters to 5–39 thousand (68 thousand in that run), and the pictures attached from 2–15
-per task to at most one. Two runs per cell are a small sample, and a model takes a different path each time; the
-direction held over four successive builds.
-
-What moved the numbers, in the order it mattered: results that say what changed, so the model does not look again
-after every call; refs that stay valid, so a program can use what an earlier result showed; file panels entered by
-path in one step; a first look that lists the window in use instead of every open document; steps that pace
-themselves, so programs carry no `wait` lines; and a menu path that names no command being answered with the
-commands it could have meant, so a wrong guess costs one call.
-
-### Across toolkits
-
-The four tasks above are all Apple apps. `scripts/host-bench` runs the same kind of measurement across the kinds of
-interface a general computer-use engine meets: Qt, Electron, Java Swing, a custom-drawn GPU interface, Apple's custom
-document canvas, and web pages in WebKit and Chromium. A model (Claude Opus) drives each task through one `rcu mcp`
-server, as a host does, and a script then checks on disk what the task produced.
-
-| Task | App | Interface | What it exercises |
-| --- | --- | --- | --- |
-| `krita-transform` | Krita | Qt | menus, the image size and export dialogs |
-| `krita-draw` | Krita | Qt | the new-image dialog, tools and colours, drawing on a canvas |
-| `krita-animate` (optional) | Krita | Qt | a timeline docker, keyframes, the render dialog |
-| `krita-layers` (optional) | Krita | Qt | a layer tree: drag and drop, a context menu, eye icons |
-| `textedit-scripts` (optional) | TextEdit | AppKit | text in three scripts, a right-to-left line, the system Colours panel |
-| `vscode-edit` | Visual Studio Code | Electron | editing lines in a web-based code editor, a new file, the save panel |
-| `intellij-replace` (optional) | IntelliJ IDEA | Java Swing | a find-and-replace bar with toggles, Save As |
-| `opentoonz-palette` (optional) | OpenToonz | Qt, custom-painted | the palette chip grid, style names, colour fields |
-| `opentoonz-xsheet` (optional) | OpenToonz | Qt, custom-painted | its own file browser, the timesheet grid, an export |
-| `pages-report` | Pages | AppKit with a custom canvas | the template chooser, the format inspector, a table, Word export |
-| `web-safari`, `web-chrome` | Safari, Chrome | WebKit, Chromium | a local order form: select, radio buttons, a date, a two-line message |
-| `web-advanced` (optional) | Chrome | Chromium | a 190-item list, a slider, a file upload through the system panel, drag to reorder, a button below the fold |
-| `blender-scene` | Blender | custom GPU interface without accessibility | menus, the outliner, numeric fields |
-| `blender-keys` (optional) | Blender | custom GPU interface | a timeline, keyframes, transform fields |
-
-First measurement (Opus as the host, the German UI, the person's browser in front so that every app worked in the
-background; VS Code and the browsers were left out because the computer-use grant allowed them no clicks or typing).
-All tasks passed the verifiers both times. "Server" is the time the tool calls took; the rest is the host model's.
-
-| Task | First run: calls, time, server | After the fixes it found: calls, time, server |
-| --- | --- | --- |
-| `krita-transform` | 10, 65 s, 22.4 s | 14, 85 s, 10.7 s |
-| `krita-draw` | 25, 204 s, 34.6 s | 19, 198 s, 20.4 s |
-| `blender-scene` | 25, 313 s, 64.0 s | 21, 335 s, 51.3 s |
-| `pages-report` | 15, 91 s, 15.9 s | 14, 73 s, 8.8 s |
-
-The first run found the problems the changelog lists for this release (keys read as Command shortcuts in Blender,
-Qt tool buttons that only changed their look, `changed` that could not watch, focus refused in Qt sheets, window
-targets, Pages' alignment, foreground refusals, drawn content called unchanged). In the second, Blender's window was
-on another Space, which cost calls: bringing an app to the front did not switch to its Space (fixed since).
-
-Each verifier reads the output itself: pixels through `sips`, Word files through their XML, text exactly, a form
-submission as the local server received it, and a Blender file through Blender's own headless mode
-(`--factory-startup --offline-mode`). A run, from the repository:
-
-```bash
-python3 -I scripts/host-bench/hostbench.py prepare            # --all adds the optional tasks
-python3 -I scripts/host-bench/hostbench.py serve              # keep running in the background
-python3 -I scripts/host-bench/hostbench.py preflight --launch
-python3 -I scripts/host-bench/hostbench.py workflow-args      # the arguments for scripts/host-bench/workflow.js
-python3 -I scripts/host-bench/hostbench.py verify
-python3 -I scripts/host-bench/hostbench.py report
-python3 -I scripts/host-bench/hostbench.py stop
+```sh
+scripts/check-handover
 ```
 
-`preflight --launch` starts each app as its task needs it and lists its windows, so that a splash screen, a welcome
-page or a first-run dialog is found before a task meets it. The workflow script runs in Claude Code (`Workflow` with
-`scriptPath` `scripts/host-bench/workflow.js` and the output of `workflow-args`); it drives the tasks one after
-another, since they share one desktop, and its result is saved as the run's `host-results.json` for `report`. Each
-host may approve only the confirmations its task names (a delete in its own table or scene, the submission of the
-local form) and an overwrite inside the task's output folder. Runs live under `bench/host/`, which git ignores:
-fixtures, outputs, the bridge's log of every call, and the documentation the hosts were given. `calls.jsonl` holds
-sizes, timing and a status word; `calls-full.jsonl` and the pictures hold what the apps showed, the person's own
-windows included, and are not for sharing.
+This opt-in check uses a Swift helper and a fresh task window. When the monitored engine
+process sends its first drag event, the helper posts a movement three points away from
+a different source. It times observed movement to engine button release, checks that the
+previous frame is unusable, asks for a fresh observation in the same session, and counts
+contacts received by the window. It fails on an
+intervening engine movement, an extra click, a missing release or more than 16.7 ms.
+That threshold is one 60 Hz frame. Real devices, system load and tap scheduling can add latency.
 
-A run leaves the person's apps as it found them where it can. Visual Studio Code runs with a profile of the run's
-own, OpenToonz with a copy of its data folder (`-TOONZROOT`) without the person's own files, Blender as an instance
-of its own with factory settings, and IntelliJ IDEA with the file alone (no project); `preflight` refuses to start
-these while the person's own instance runs, and `workflow-args` leaves out a task whose app is not ready. The
-outputs go into the run's folder. What the apps still keep (Krita's and Blender's last-used values and recent files,
-IntelliJ's and Visual Studio Code's last folders) `prepare` backs up, and `restore-settings` puts back once the apps
-are closed, replacing their preferences domains rather than merging into them. `prepare` refuses while an earlier
-run's backup has not been put back. The browsers keep a tab and a history entry of the local page; Pages keeps the
-untitled document it autosaved until it is closed.
+## Across toolkits
 
-`python3 -I scripts/host-bench/selftest.py` checks the verifiers without any app's window: for each task it writes
-what a correct run leaves and what several wrong runs leave (a square for a circle, a table with spare rows, a
-rotation keyed once), and expects one pass and the rest to fail. The Blender tasks need Blender installed, and the
-TextEdit case uses the system's own RTF writer. The Word, OpenToonz and OpenRaster cases follow the formats' published
-structure; they are not yet files exported by those apps, so a task's first real run is also a check of its verifier.
+The host-driven suite measures how a model works on actual apps. Tasks use synthetic inputs,
+local files and a local test form. Use an idle test account. The run can open apps and change
+their preferences temporarily. Full calls and pictures stay in the private run directory.
+Keep them out of source control and reports.
 
-### Non-intrusion watcher (`arena_watch.py`)
+### Prepare one attempt per task
 
-To compare `ras-computer-use` head-to-head against other macOS computer-use drivers on non-intrusion as well as speed
-and task fidelity, `scripts/host-bench/arena_watch.py` runs a read-only desktop monitor alongside any benchmark trial
-without requiring macOS Input Monitoring permission:
+Before changing the engine, keep the current release executable with the computer-use skill
+shipped with it. For each comparison, use the same test data, seed, language, host model,
+call limit and preflight steps. Alternate the order of the builds across pairs. Create a fresh
+directory for each build and repetition. Each task can run once in that directory.
 
-- **`focus_steal_count` and `focus_steal_ms`:** polls the window server's true frontmost process (`_SLPSGetFrontProcess`
-  and `GetProcessPID`) against a sentinel PID (defaults to the frontmost app when the watcher starts).
-- **`cursor_hijack_pt` and `cursor_max_displacement_pt`:** reads pointer movement via read-only CoreGraphics
-  (`CGEventGetLocation(CGEventCreate(NULL))`, no `CGEventTap`), filtering sub-point jitter.
-- **`clipboard_clobber` and `clipboard_restored`:** compares `NSPasteboard.generalPasteboard.changeCount` and a
-  start/end SHA-256 digest of the pasteboard without ever logging or returning clipboard content, distinguishing drivers
-  that restore the user's clipboard after pasting from those that overwrite it.
-
-```bash
-python3 -I scripts/host-bench/arena_watch.py --selftest
-python3 -I scripts/host-bench/arena_watch.py --duration 30 --out /tmp/arena-watch.json
+```sh
+cd scripts/host-bench
+python3 -I hostbench.py tasks
+RUN=../../bench/host/before-01
+python3 -I hostbench.py prepare --run "$RUN" --suite rcu3 --seed 1
+python3 -I hostbench.py serve --run "$RUN" --rcu "$BASELINE_RCU" --skill "$BASELINE_SKILL"
 ```
 
-### Multi-layer RCU 3.0 speed harness (L0 / L1 / L2)
+Set `BASELINE_RCU` and `BASELINE_SKILL` to the saved executable and matching skill file.
+For the current checkout, build the release version and omit both flags. The run records
+both file identities. Use `--tasks` with comma-separated IDs from `tasks` to select other
+workloads. The bridge keeps one server open per run. Use `numbers-formulas` for a
+native spreadsheet trial. Its verifier reads the exported XLSX formulas and cached
+values after a quantity change. For creative work, `krita-layers`, `krita-draw` and
+`blender-keys` check artwork, stroke continuity and saved editable keyframes.
+The local form accepts submissions only while its attempt is active.
 
-To separate raw engine latency from host-LLM turn and token cost across iterative optimization cycles, `scripts/host-bench/` adds a three-layer benchmark suite over five stock-app + canvas archetypes (`--suite rcu3`: `preview-menu`, `form-grid`, `cross-transfer`, `textedit-files`, `canvas-scene`):
+### Drive one task
 
-- **L0 micro-benchmark (`micro_bench.py`):** persistent MCP JSON-RPC harness measuring cold/warm `PrivateCopy` startup, `look()` latency and token counts (`default`, `menu:true`, `image:true`, `overlay:grid+marks`, `overlay:canvas`), and 1-step / 10-step `act()` timings.
-- **L1 deterministic oracle (`hostbench.py oracle --version v2|v3 --arena-watch`):** replays fixed minimal v2 and v3 programs through `bridge.py` and disk verifiers with zero LLM variance, measuring the exact engine + API turn floor and verifying zero non-intrusion violations.
-- **L2 live host-LLM (`workflow.js` + `costmodel.py` + `scoreboard.py`):** measures end-to-end wall time, turns, input/output tokens, and cold vs. warm (verified skill replay) speedups in separate columns; competitor baselines (Claude CU / Codex CU) are explicitly marked as model estimates `(E)` unless measured directly under the same disk verifiers and `arena_watch.py`.
+Leave the bridge running. Use a second shell in the same directory. Check readiness before
+issuing the first task. Use `preflight --launch` for tasks that need an isolated app profile.
+Skip a task if the profile is unavailable. Leave unrelated user windows alone.
 
-```bash
-python3 -I scripts/host-bench/micro_bench.py --selftest
-python3 -I scripts/host-bench/scoreboard.py --selftest
-python3 -I scripts/host-bench/hostbench.py oracle --suite rcu3 --version v3 --arena-watch
+```sh
+RUN=../../bench/host/before-01
+python3 -I hostbench.py preflight --run "$RUN" --launch
+python3 -I hostbench.py workflow-args --run "$RUN" --skip-unready
 ```
+
+Each `workflow-args` call issues one task. Optionally select it with `--task ID`. Save the
+returned JSON in the private run directory and pass it once to `workflow.js` in a compatible
+workflow runner. Save the returned array to the path in `results`. The bridge checks the
+issued tag and call limit. A repeated workflow must use a fresh run.
+
+Without a workflow runner, give a fresh host session the same instructions and task from
+`workflow.js` and the generated JSON. The host reads `doc`, follows the task goal and
+allowances, and calls only the bridge, one call at a time. Set `TAG` to `tasks[0].tag`,
+`SOCK` to `sock` and `APP` to the intended app name in the issued task. When the goal specifies a
+process ID, use that ID as `APP` on every acquisition. The bridge checks that the
+isolated profile still belongs to that process.
+
+```sh
+CU_TAG="$TAG" python3 -I cu.py "$SOCK" use "{\"app\":\"$APP\"}"
+```
+
+Read the returned picture. Continue with the current frame and ordinary `use` arguments.
+Keep the same tag throughout. Save a JSON array with one record containing `task`, `tag`,
+`model`, the measured `agent_ms` if available, and `result` following the workflow schema.
+Use this same host route for both versions.
+
+### Verify and report
+
+Run verification immediately after the host finishes. The first verification closes the
+attempt and preserves its verdict. Request the next task only after verification and only
+while the desktop remains available. The benchmark harness closes an interrupted run
+to keep its results separate. The bridge rejects further input in that run after
+takeover or monitor loss. Stop the bridge and retain the evidence. The model and
+harness can start a fresh run when the desktop is idle and the monitor is healthy.
+
+```sh
+python3 -I hostbench.py verify --run "$RUN"
+python3 -I hostbench.py report --run "$RUN"
+```
+
+The report separates tool round trips (`RPC s`), time in the host session (`Agent s`) and
+elapsed time from task issuance through verification, including any operator delay. It keeps
+the host's claim, independent output verdict and outcome separate. Retain refusals, incorrect
+claims, blocked tasks and unavailable apps. Compare times for matched, successful attempts.
+
+At the end, stop the bridge and restore any settings on the dedicated test account.
+Close test apps before restoring their settings.
+
+```sh
+python3 -I hostbench.py stop --run "$RUN"
+python3 -I hostbench.py restore-settings --run "$RUN"
+```
+
+From the repository root, run `python3 -I scripts/host-bench/runner_selftest.py` for the
+synthetic bridge and run lifecycle. Run `python3 -I scripts/host-bench/selftest.py` after
+editing any verifier. Neither test establishes that a model can complete a live task.
+See [measurements](live.md) for the development results.
+
+## Offline motion survey
+
+Run `scripts/check-motion` on the current checkout or pass another checkout as its
+argument. It compiles the corresponding motion planner in a temporary directory.
+Four fixed paths, three durations and three display rates give 36 cases. The survey
+reports the nearest planned sample for each supplied bend, the largest adjacent gap
+per path and sample counts. It posts no events and makes no claim about delivered ink.
+
+## Pointer Lab
+
+After `swift build -c release`, use a fresh log and an idle test Mac. The wrapper
+packages the receiver in a temporary local app that a driver can address by the printed
+path or by `dev.ras-computer-use.pointer-lab`. The app and its scoring model have no
+dependency on the Mac input engine.
+
+```sh
+scripts/pointer-lab --seed 41 --record "$RUN/trial.jsonl"
+.build/release/rcu-bench summary "$RUN/trial.jsonl"
+```
+
+Set `RUN` to a private, existing directory. Leave the first command running while
+the assigned driver works in the window. Close the window after the attempt and run
+the second command. It recomputes results from the recorded inputs without posting them.
+Use `--preview "$RUN/board.png"` in place of `--record` for an offscreen layout check.
+Add `--expanded` to preview changed state. Preview outcomes are illustrative.
+
+The receiver checks these interactions.
+
+- Drag to the named button and to the green cross. Each destination shifts only after
+  pickup. A decoy stays behind. The receiver checks the last real drag and release.
+- Hold near the bottom of the inner list until the requested row appears, then drop on it.
+- Scroll the other list and select the requested row. Movement in the surrounding pane fails.
+- Visit the numbered points in order in one contact. Gaps above 18 points fail this trial.
+- Hover until the submenu opens and enter it without activating a neighboring row.
+- Press and release on a 10-point square beside distractors.
+
+Use `--hazard` in a separate trial for a disappearing button, duplicate symbols and
+duplicate text. Inspect the stopped receipt and event log together. A stop alone cannot
+prove where the object landed. Do not mix these trials into positive completion rates.
+Unfinished panels and missed releases must stay in the report.
+
+For a matched comparison, save the baseline executable and skill before editing the engine.
+Use a pilot seed, then three unseen seeds for all three entries. Rotate the baseline, candidate
+and OpenAI Computer order. Start a fresh board for each trial, match the host model, time
+budget, window, display and language, and give the driver only the visible goal.
+Withhold future positions and event logs. Require the physical gesture for these trials.
+Use ordinary native UI shortcuts where helpful in the separate file-based tasks.
+Report agent time and calls separately from the receiver's contact duration. Only compare
+elapsed times on matched successes. Record a takeover as an interrupted trial.
+Leave scheduling a fresh trial to the harness. Keep the hidden layout private.
+
+## OpenAI Computer as the host benchmark driver
+
+Use a separate run. The native Computer interface in Codex is independent of the project's
+MCP server named `computer`. Never point both entries at that server.
+
+```sh
+cd scripts/host-bench
+python3 -I hostbench.py prepare --driver computer-use@openai-bundled --run "$RUN" \
+  --tasks krita-draw,krita-layers,blender-keys,web-advanced,preview-menu --seed 1
+python3 -I hostbench.py external --run "$RUN" --task web-advanced
+```
+
+Use a new empty run directory. The second command issues one tagged goal. It serves the
+local form until verification for a web task. For tasks requiring a dedicated app profile,
+use `--launch` and confirm that the matching instance remains available. Leave other
+documents and windows alone. Run each attempt using only the assigned plugin's native
+Mac controls. Start from the same data and clean task context as the other entries.
+The OpenAI entry does not run an RCU bridge.
+
+Save the host's result array to `$RUN/results/<task>.json` using the existing workflow
+fields. Add a `trace` object to the item alongside `result`, with the issued `tag`,
+`driver` set to `computer-use@openai-bundled`, a Boolean `takeover`, and `events` from
+the host's actual activity record. Each event contains only `method`, `start_ms`,
+`end_ms` (Unix milliseconds) and Boolean `ok`. Include observation calls. Never invent
+events or reconstruct timings from an outcome. This metadata establishes the recorded
+route and timing, but cannot independently attest which tool the host ran. A successful
+input record and the same fresh output checks as RCU are both required.
+
+Verify the issued task immediately and report as in the other runs. Keep incomplete
+traces, missing capabilities and blocked applications separate. One pass on each of
+the five tasks per driver gives 15 attempts. Repeat matched attempts before claiming
+a consistent advantage. Stop on any takeover, restore temporary settings and keep
+all evidence in the private run directory.

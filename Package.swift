@@ -6,7 +6,6 @@ let package = Package(
     platforms: [.macOS("15.2")],
     products: [
         .executable(name: "rcu", targets: ["rcu"]),
-        .executable(name: "RCUApp", targets: ["RCUApp"]),
         .executable(name: "rcu-bench", targets: ["rcu-bench"]),
     ],
     dependencies: [
@@ -17,17 +16,7 @@ let package = Package(
         .target(name: "RCUMac", dependencies: ["RCUCore"]),
         .target(name: "RCUModels", dependencies: ["RCUCore"]),
         .target(name: "RCUServer", dependencies: ["RCUCore"]),
-        .executableTarget(
-            name: "rcu",
-            dependencies: [
-                "RCUCore", "RCUMac", "RCUModels", "RCUServer",
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-            ]
-        ),
-        .executableTarget(
-            name: "RCUApp",
-            dependencies: ["RCUCore", "RCUMac", "RCUModels", "RCUServer"]
-        ),
+        .executableTarget(name: "rcu", dependencies: ["RCUCore", "RCUMac", "RCUModels", "RCUServer"]),
         .target(name: "RCUBench", dependencies: ["RCUCore"]),
         .executableTarget(
             name: "rcu-bench",
@@ -36,7 +25,6 @@ let package = Package(
         .testTarget(name: "RCUCoreTests", dependencies: ["RCUCore"]),
         .testTarget(name: "RCUBenchTests", dependencies: ["RCUBench", "RCUCore", "RCUServer"]),
         .testTarget(name: "RCUMacTests", dependencies: ["RCUMac", "RCUCore"]),
-        .testTarget(name: "RCUModelsTests", dependencies: ["RCUModels", "RCUCore"]),
         .testTarget(name: "RCUServerTests", dependencies: ["RCUServer", "RCUCore"]),
     ]
 )

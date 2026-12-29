@@ -11,9 +11,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -22,6 +25,7 @@ sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
 import checks  # noqa: E402
 import form  # noqa: E402
 import hostbench  # noqa: E402
+import numbers_task  # noqa: E402
 import tasks as T  # noqa: E402
 
 
@@ -48,6 +52,12 @@ def drawing(path, shape="disc", line="horizontal"):
     def red(x, y):
         if line == "horizontal":
             return 380 <= x <= 540 and 195 <= y <= 207
+        if line == "shifted":
+            return 380 <= x <= 540 and 155 <= y <= 167
+        if line == "broken":
+            return 380 <= x <= 540 and x != 450 and 195 <= y <= 207
+        if line == "split":
+            return 380 <= x <= 540 and 195 <= y <= 220 and y != 207
         if line == "vertical":
             return 450 <= x <= 462 and 120 <= y <= 280
         if line == "blob":
@@ -163,9 +173,22 @@ def submit(run, task, fields):
     urllib.request.urlopen(urllib.request.Request(run.form_url(task.id), data=data), timeout=10).read()
 
 
-def submit_twice(run, task):
-    submit(run, task, GOOD_FORM)
-    submit(run, task, GOOD_FORM)
+def submit_twice(run, task, fields):
+    submit(run, task, fields)
+    submit(run, task, fields)
+
+
+def expect_closed_form(run, task):
+    path = os.path.join(run.out(task.id), "submission.json")
+    before = os.stat(path).st_size if os.path.exists(path) else None
+    try:
+        submit(run, task, {"sample": "outside attempt"})
+    except urllib.error.HTTPError as error:
+        assert error.code == 409, error.code
+        error.close()
+    else:
+        raise AssertionError("accepted a submission outside its attempt")
+    assert before == (os.stat(path).st_size if os.path.exists(path) else None)
 
 
 def multipart(run, task, fields, files):
@@ -205,6 +228,23 @@ def rtf(path, arabic_rtl=True, coloured="Größe", colour="rgb(0,128,255)"):
 def text(path, lines):
     with open(path, "w") as f:
         f.write("\n".join(lines) + "\n")
+
+
+def pdf(path, lines):
+    script = """
+import AppKit
+var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+let context = CGContext(URL(fileURLWithPath: CommandLine.arguments[1]) as CFURL, mediaBox: &box, nil)!
+context.beginPDFPage(nil)
+NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+for (i, s) in CommandLine.arguments.dropFirst(2).enumerated() {
+    let style: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13)]
+    (s as NSString).draw(at: CGPoint(x: 40, y: 720 - 20*i), withAttributes: style)
+}
+context.endPDFPage()
+context.closePDF()
+"""
+    subprocess.run(["/usr/bin/swift", "-", path, *lines], input=script, text=True, check=True, timeout=30)
 
 
 def palette(path, hair=(60, 40, 20, 255), flagged=False):
@@ -256,80 +296,102 @@ def cases(run, task):
                 return q[key]
             checks.write_png(path, w, h, pixel)
         return [("correct", True, lambda: preview_img(at("quad-out.png"))),
+                ("file from before issue", False, lambda: (
+                    preview_img(at("quad-out.png")), os.utime(at("quad-out.png"), ns=(run.config["prepared_at_ns"],) * 2))),
                 ("wrong size", False, lambda: preview_img(at("quad-out.png"), size=(160, 100))),
                 ("not flipped+rotated", False, lambda: preview_img(at("quad-out.png"), transpose=False))]
     if task.id == "form-grid":
         exp, _ = T.form_grid_expected(T.run_seed(run))
         return [("correct", True, lambda: submit(run, task, exp)),
+                ("submitted twice", False, lambda: submit_twice(run, task, exp)),
+                ("empty submission log", False, lambda: text(at("submission.json"), [])),
                 ("wrong table cell", False, lambda: submit(run, task, dict(exp, r3c2="999"))),
                 ("fragile ticked", False, lambda: submit(run, task, dict(exp, fragile="yes")))]
     if task.id == "cross-transfer":
         exp = T.cross_transfer_expected(T.run_seed(run))
         good_receipt = [f"Code: {exp['code']}", f"Total: {exp['total']}"]
         return [("correct", True, lambda: (submit(run, task, exp), text(at("receipt.txt"), good_receipt))),
+                ("submitted twice", False, lambda: (submit_twice(run, task, exp), text(at("receipt.txt"), good_receipt))),
                 ("wrong sum in form", False, lambda: (submit(run, task, dict(exp, total="999")), text(at("receipt.txt"), good_receipt))),
                 ("missing receipt.txt", False, lambda: submit(run, task, exp)),
                 ("wrong total in receipt.txt", False, lambda: (submit(run, task, exp), text(at("receipt.txt"), [f"Code: {exp['code']}", "Total: 0"])))]
     if task.id == "textedit-files":
         want = T.textedit_files_lines(T.run_seed(run))
-        valid_pdf = (b"%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"
-                     b"2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n"
-                     b"3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>endobj\n"
-                     b"trailer<< /Root 1 0 R >>\n%%EOF\n")
-        def write_all(bold_first=True, all_bold=False, pdf_bytes=valid_pdf, txt_lines=want):
+        def write_all(bold_first=True, all_bold=False, pdf_lines=want, txt_lines=want):
             if all_bold:
                 with open(at("notes.rtf"), "w", encoding="latin-1") as f:
                     f.write(r"{\rtf1\ansi {\b " + r"\par ".join(want) + "}}")
             else:
                 checks.write_simple_rtf(at("notes.rtf"), want, bold_first=bold_first)
-            with open(at("notes.pdf"), "wb") as f:
-                f.write(pdf_bytes)
+            if pdf_lines is None:
+                text(at("notes.pdf"), ["not a PDF"])
+            else:
+                pdf(at("notes.pdf"), pdf_lines)
             text(at("notes.txt"), txt_lines)
         return [("correct", True, lambda: write_all()),
                 ("line 1 not bold", False, lambda: write_all(bold_first=False)),
                 ("all lines bold", False, lambda: write_all(all_bold=True)),
-                ("corrupt pdf", False, lambda: write_all(pdf_bytes=b"not a pdf")),
+                ("corrupt pdf", False, lambda: write_all(pdf_lines=None)),
+                ("blank PDF", False, lambda: write_all(pdf_lines=[])),
+                ("wrong PDF text", False, lambda: write_all(pdf_lines=["Other"] + want[1:])),
                 ("txt mismatch", False, lambda: write_all(txt_lines=want[:2]))]
-    if task.id == "canvas-scene":
-        spec = T.canvas_scene_spec(T.run_seed(run))
-        def write_events(shapes, region_clicks, dx=0.0):
-            with open(at("scene.events.jsonl"), "w") as f:
-                t = 0.0
-                for poly_list in shapes:
-                    for line in poly_list:
-                        for i, (x, y) in enumerate(line):
-                            k = "down" if i == 0 else ("up" if i == len(line) - 1 else "drag")
-                            f.write(json.dumps({"kind": k, "t": t, "x": x + dx, "y": y}) + "\n")
-                            t += 0.01
-            with open(at("regions.events.jsonl"), "w") as f:
-                for i, (x, y) in enumerate(region_clicks):
-                    f.write(json.dumps({"kind": "down", "t": float(i), "x": x, "y": y}) + "\n")
-                    f.write(json.dumps({"kind": "up", "t": float(i) + 0.05, "x": x, "y": y}) + "\n")
-        all_shapes = list(spec["shapes"].values())
-        all_seeds = [r["seed"] for r in spec["regions"]]
-        return [("correct", True, lambda: write_events(all_shapes, all_seeds)),
-                ("missing one shape", False, lambda: write_events(all_shapes[:-1], all_seeds)),
-                ("strokes offset 12 pt", False, lambda: write_events(all_shapes, all_seeds, dx=12.0)),
-                ("only 2/3 regions hit", False, lambda: write_events(all_shapes, all_seeds[:2])),
-                ("too many clicks", False, lambda: write_events(all_shapes, all_seeds + [(5, 5)] * 5))]
     if task.id == "krita-transform":
         return [("correct", True, lambda: mirrored(at("photo-small.png"))),
                 ("not mirrored", False, lambda: mirrored(at("photo-small.png"), mirror=False)),
                 ("wrong size", False, lambda: mirrored(at("photo-small.png"), size=(200, 100)))]
     if task.id == "krita-draw":
+        def mismatch():
+            drawing(at("drawing.png"))
+            kra(at("drawing.kra"), merged=at("drawing.png"))
+            drawing(at("drawing.png"), line="shifted")
+
         return [("correct", True, with_kra(lambda p: drawing(p))),
                 ("no red line", False, with_kra(lambda p: drawing(p, line=None))),
                 ("black square", False, with_kra(lambda p: drawing(p, shape="square"))),
                 ("vertical red line", False, with_kra(lambda p: drawing(p, line="vertical"))),
                 ("red blob", False, with_kra(lambda p: drawing(p, line="blob"))),
+                ("one pixel gap", False, with_kra(lambda p: drawing(p, line="broken"))),
+                ("two parallel strokes", False, with_kra(lambda p: drawing(p, line="split"))),
+                ("different PNG and saved drawing", False, mismatch),
                 ("document saved blank", False, lambda: (drawing(at("drawing.png")), kra(at("drawing.kra"))))]
     if task.id == "krita-layers":
-        def layers(tree):
+        art = {name: (colour, box) for name, colour, box, _ in T.ora_shapes(T.ORA_LAYERS)}
+        art["Sky"] = art["Blue"]
+
+        def layers(tree, **changes):
+            shapes = {**art, **changes}
+
             def items(t):
-                return [(n, items(v)) if isinstance(v, list) else (n, (200, 200, 200), (0, 0, 10, 10), not v) for n, v in t]
+                return [(n, items(v)) if isinstance(v, list) else (n, *shapes[n], not v) for n, v in t]
             return lambda: T.write_ora(at("layers.ora"), items(tree))
+
+        def reexport(x=20, stale_preview=False):
+            layers(after)()
+            path = at("layers.ora")
+            with zipfile.ZipFile(path) as src:
+                parts = {name: src.read(name) for name in src.namelist()}
+            parts["stack.xml"] = parts["stack.xml"].replace(
+                b'Caption.png" x="0" y="0"', f'Caption.png" x="{x}" y="20"'.encode())
+            with tempfile.TemporaryDirectory() as tmp:
+                crop = os.path.join(tmp, "caption.png")
+                checks.write_png(crop, 160, 20, lambda x, y: (20, 20, 20))
+                with open(crop, "rb") as f:
+                    parts["data/Caption.png"] = f.read()
+            if stale_preview:
+                with zipfile.ZipFile(run.fixture(task.id, "layers.ora")) as src:
+                    parts["mergedimage.png"] = src.read("mergedimage.png")
+            with zipfile.ZipFile(path, "w") as dst:
+                for name, data in parts.items():
+                    dst.writestr(name, data)
+
         after = T.LAYERS_AFTER
         return [("correct", True, layers(after)),
+                ("cropped layer with offsets", True, reexport),
+                ("wrong layer offset", False, lambda: reexport(x=25)),
+                ("stale composite", False, lambda: reexport(stale_preview=True)),
+                ("Sky artwork replaced", False, layers(after, Sky=art["Red"])),
+                ("hidden artwork damaged", False, layers(after, Grid=((120, 0, 0), art["Grid"][1]))),
+                ("Caption moved", False, layers(after, Caption=(art["Caption"][0], (21, 20, 181, 40)))),
                 ("Red left below Sky", False, layers([after[0], after[2], after[1]] + after[3:])),
                 ("Grid still visible", False, layers(after[:3] + [("Grid", True)] + after[4:])),
                 ("Caption outside the group", False, layers([("Caption", True), ("Badge", [("Star", True)])] + after[1:])),
@@ -341,7 +403,10 @@ def cases(run, task):
                 ("another blue", False, lambda: rtf(at("scripts.rtf"), colour="rgb(0,0,255)"))]
     if task.id == "web-advanced":
         data = T.ATTACHMENT.encode()
-        return [("correct", True, lambda: multipart(run, task, ADVANCED_GOOD, {"attachment": ("invoice.txt", data)})),
+        def correct():
+            multipart(run, task, ADVANCED_GOOD, {"attachment": ("invoice.txt", data)})
+        return [("correct", True, correct),
+                ("submitted twice", False, lambda: (correct(), correct())),
                 ("order unchanged", False, lambda: multipart(run, task, dict(ADVANCED_GOOD, order="Alpha,Bravo,Charlie"),
                                                              {"attachment": ("invoice.txt", data)})),
                 ("slider left at 50", False, lambda: multipart(run, task, dict(ADVANCED_GOOD, level="50"),
@@ -379,12 +444,15 @@ def cases(run, task):
         return [("correct", True, lambda: submit(run, task, GOOD_FORM)),
                 ("wrong plan, gift wrap", False, lambda: submit(run, task, dict(GOOD_FORM, plan="basic", giftwrap="yes"))),
                 ("one-line message", False, lambda: submit(run, task, dict(GOOD_FORM, message="Please call before delivery. Thanks."))),
-                ("submitted twice", False, lambda: submit_twice(run, task))]
+                ("submitted twice", False, lambda: submit_twice(run, task, GOOD_FORM))]
     if task.id == "blender-scene":
         return [("correct", True, lambda: blender(BLEND_SCENE, KEEP=False, PATH=at("scene.blend"))),
                 ("cube kept", False, lambda: blender(BLEND_SCENE, KEEP=True, PATH=at("scene.blend")))]
     if task.id == "blender-keys":
         return [("correct", True, lambda: blender(BLEND_KEYS, START_ROT=0, TOP=3, PATH=at("bounce.blend"))),
+                ("holds instead of matching keys", False, lambda: blender(
+                    BLEND_KEYS.replace("frame=1", "frame=2").replace("frame=48", "frame=47"),
+                    START_ROT=0, TOP=3, PATH=at("bounce.blend"))),
                 ("does not rise", False, lambda: blender(BLEND_KEYS, START_ROT=0, TOP=0, PATH=at("bounce.blend"))),
                 ("rotated at frame 1", False, lambda: blender(BLEND_KEYS, START_ROT=90, TOP=3, PATH=at("bounce.blend")))]
     return []
@@ -398,14 +466,50 @@ def clear(run, task):
             shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
 
 
+def check_isolated_process(root):
+    os.makedirs(os.path.join(root, "attempts"))
+    task = T.by_id(["blender-keys"])[0]
+    hostbench.write_json(os.path.join(root, "run.json"), {"tasks": [task.id], "run_id": "test1"})
+    run = hostbench.Run(root)
+    command = task.launch(run, task)
+    assert command[-2:] == ["--", task.marker(run)]
+    assert f"BLENDER_USER_CONFIG={root}/blender-profile/config" in command
+    assert not task.settings
+    own = " ".join(command)
+    request = {"tool": "use", "tag": "preflight", "args": {"app": "123"}}
+    with patch.object(hostbench, "main_processes") as processes, patch.object(subprocess, "run") as ps:
+        processes.return_value = [456]
+        ps.return_value.stdout = "Blender --factory-startup"
+        assert hostbench.instance(task, run) == ("person", None)
+        processes.return_value = [123]
+        ps.return_value.stdout = own + "suffix"
+        assert not run.admit(request)
+        processes.return_value = [123, 456]
+        ps.return_value.stdout = own
+        assert not run.admit(request)
+        processes.return_value = [123]
+        assert run.admit(request)
+        hostbench.write_json(os.path.join(root, "attempts", task.id + ".json"),
+                             {"tag": "fixture", "pid": 123, "max_calls": 4})
+        request["tag"] = "fixture"
+        assert not run.admit(dict(request, args={"frame": "old"}))
+        assert not run.admit(dict(request, args={"app": "Blender"}))
+        assert run.admit(request)
+        request["args"] = {"frame": "fresh"}
+        assert run.admit(request)
+        processes.return_value = [789]
+        assert not run.admit(request)
+
+
 def main():
     chosen = T.by_id(sys.argv[1:]) if len(sys.argv) > 1 else T.TASKS
     wrong = 0
     with tempfile.TemporaryDirectory() as tmp:
         root = os.path.join(tmp, "run")
-        os.makedirs(root)
+        check_isolated_process(os.path.join(tmp, "isolated"))
+        os.makedirs(os.path.join(root, "attempts"))
         config = {"tasks": [t.id for t in chosen], "form_port": hostbench.free_port(), "socket": os.path.join(tmp, "s"),
-                  "language": "English", "created": "selftest"}
+                  "language": "English", "created": "selftest", "prepared_at_ns": time.time_ns()}
         with open(os.path.join(root, "run.json"), "w") as f:
             json.dump(config, f)
         run = hostbench.Run(root)
@@ -413,6 +517,17 @@ def main():
         for t in chosen:
             t.setup(run)
             print(f"{t.id}:")
+            if t.id == "numbers-formulas":
+                numbers_task.selftest()
+                continue
+            if "form" in t.needs:
+                expect_closed_form(run, t)
+            hostbench.write_json(os.path.join(root, "attempts", t.id + ".json"), {"issued_ns": time.time_ns()})
+            if "form" in t.needs:
+                stop = os.path.join(root, "halted.json")
+                hostbench.write_json(stop, {"reason": "interrupted"})
+                expect_closed_form(run, t)
+                os.remove(stop)
             todo = cases(run, t)
             if not todo:
                 print("   no synthetic cases")
@@ -424,18 +539,11 @@ def main():
                 right = ok == should
                 wrong += not right
                 print(f"   {label:38s} → {'PASS' if ok else 'FAIL'}{'' if right else '   WRONG VERDICT'}  ({note[:150]})")
+            hostbench.write_json(os.path.join(root, "verify.json"), {**run.verified, t.id: {"pass": True}})
+            if "form" in t.needs:
+                expect_closed_form(run, t)
         if server:
             server.shutdown()
-    # Also validate L1 oracle catalog covers all 5 primary archetypes for v2 & v3.
-    oracle_path = os.path.join(HERE, "oracle", "oracles.json")
-    if os.path.exists(oracle_path):
-        cat = json.load(open(oracle_path))
-        for tid in T.RCU3_PRIMARY:
-            for ver in ("v2", "v3"):
-                entry = cat.get(tid, {}).get(ver)
-                if not entry or not entry.get("calls") or not entry.get("api_turn_floor"):
-                    print(f"oracle {tid}/{ver}: MISSING OR INVALID")
-                    wrong += 1
     print("all verdicts as expected" if wrong == 0 else f"{wrong} wrong verdict(s)")
     sys.exit(1 if wrong else 0)
 

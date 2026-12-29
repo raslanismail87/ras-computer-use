@@ -1,172 +1,176 @@
 # ras-computer-use
 
-A native macOS computer-use plugin for Claude Code and Codex. The host model drives the app: it looks once, then
-sends the steps it can foresee in one call, and every result says what changed in the app, so it acts again without
-looking. No model sits between the host and the app, and `look` and `act` need no API key.
+Drive the Mac with the same pointer you can see and take back. The host sees a window, sends a few
+ordinary gestures and gets the next picture. Moving the mouse, clicking, scrolling or using the
+keyboard revokes the frame, including while the host thinks.
 
-The engine uses accessibility, keyboard and mouse input, on-device Apple Vision OCR and contour mark detection, and
-window capture. Pointer and keyboard input are addressed to the app's window, so they reach apps in the background
-without moving the cursor or taking focus; screenshots also work on windows that are covered or in the background.
-Every step is resolved against the live UI and waits for the app through its events, not through fixed pauses.
+**1.0 is a breaking rewrite.** The server has one tool, `use`. It runs locally on Apple silicon
+with macOS 15.2 or later. The host chooses what to do. Background input, the program language,
+the separate planning service and the accessory app have been retired. See the [audit](docs/live.md)
+for measurements, limitations and the migration.
 
-A task can also be handed over whole (`do`): a small planning model inside the server then observes, plans, acts and
-checks. That path needs a model key and is slower and less sure than a host that drives the app itself. Planning uses
-Claude Haiku 5.5 and visual questions use the decision models Nace Drex Max and OpenAI GPT-6 Luna Decisions, all
-through OpenRouter. `RCU_PLANNER_MODEL` selects another planner. See [configuration](docs/configuration.md).
+## Try it
 
-## Requirements
+Build with Swift 6.2 or later and the macOS SDK.
 
-- macOS 15.2 or later, on Apple silicon.
-- Xcode 26 / Swift 6.2 to build.
-- An [OpenRouter API key](https://openrouter.ai/keys) or local OpenAI-compatible server (`RCU_LOCAL_BASE_URL` / `RCU_PLANNER_BASE_URL`), only for `do`, remote `mark` / `check` in programs, or server-side model answers in `ask` and `look(query:)`. `look` (including `overlay` visual marks `m#`) and `act` need no API key, and without one `look(query:)` returns the compact observation and `ask` returns the focused window screenshot for the host model to answer directly.
-- Claude Code or Codex with plugin support.
-
-## Setup
-
-Build the Apple silicon plugin binary:
-
-```bash
-git clone https://github.com/raslanismail87/ras-computer-use.git
-cd ras-computer-use
+```sh
 make plugin
-```
-
-Grant **Accessibility** and **Screen & System Audio Recording** to the app that launches the plugin, such as your
-terminal, Claude Code, or Codex, in **System Settings › Privacy & Security**.
-
-`look` and `act` work from here on. For the tools that use a model, store your API key from an existing environment
-file, then check setup:
-
-```bash
-plugin/ras-computer-use/libexec/rcu setup --from /path/to/key.env
 plugin/ras-computer-use/libexec/rcu doctor
 ```
 
-The file must contain `OPENROUTER_API_KEY`. Setup stores it in `~/.config/ras-computer-use/.env` with owner-only
-permissions. Persistent settings for hosts that do not forward environment variables (such as Codex) can also live in
-`~/.config/ras-computer-use/config.toml` or `config.env`. `doctor` shows where the key was found and which planner
-model is used. The key is never printed or logged.
+Grant the app launching the server Accessibility, Screen & System Audio Recording and Input
+Monitoring under System Settings › Privacy & Security. Restart it after changing permissions.
 
-Install from the repository directory with either host:
+Point a stdio MCP host at `plugin/ras-computer-use/bin/rcu-mcp` in this checkout, or install the
+local marketplace in your host. For Codex, from the checkout, run
 
-**Claude Code**
-
-```bash
-claude plugin marketplace add "$PWD"
-claude plugin install --scope user ras-computer-use@ras-computer-use
-```
-
-Claude Code runs the plugin from this checkout, so `make plugin` updates it for new sessions; open sessions keep the
-build they started with.
-
-**Codex**
-
-```bash
+```sh
 codex plugin marketplace add "$PWD"
 codex plugin add ras-computer-use@ras-computer-use
 ```
 
-Codex caches plugin files. After rebuilding, remove and add the plugin again to refresh its installed binary.
+For Claude Code, run
 
-## Tools
-
-| Tool | Purpose |
-|---|---|
-| `look` | Always loaded. Read the app's windows and controls as text with element refs (`e#`, `w#`), in milliseconds; optionally with menu commands, a screenshot, a normalized `region`, an `overlay` (`none`, `grid`, `marks`, `grid+marks` returning hybrid `[e#]` + zero-key `[m#]` perceptual marks, `canvas`, `canvas_and_grid`), `topology` (enclosed regions, open gaps, seed points), `compare` (pixel & perceptual comparison against a reference image), or an expanded subtree (`under: "e#"`). `find` returns only matching lines and menus; `all_windows` also lists inactive documents. |
-| `act` | Always loaded. Run the [plan-language](docs/plan-language.md) steps the host writes, one or many per call, and report each step's outcome and what changed in the app. Takes the program inline or from a file, named `inputs`, a time budget and a step limit, and can attach a screenshot. |
-| `do` | On-demand. Hand a whole task, described in words, to the server's planning model. Takes named `inputs` for bulk data. |
-| `ask` | On-demand. Answer typed visual questions about the app's focused window using a vision model when configured, or return the window JPEG with the questions so the multimodal host can answer directly with no API key. |
-| `decompose_image` | On-demand. Deterministically decompose a local reference image into `$ref` SVG/polyline strokes and perceptual color layers with interior fill seeds (`lineart`, `contours`) via Apple Vision with no API key. |
-| `job` | On-demand. Wait for, inspect, or cancel long-running work. |
-
-On the portable backend, `look(compare: "/absolute/reference.png")` returns scores and one JPEG with the reference
-on the left and the live canvas on the right. A `canvas:` region crops both images to the same fractions.
-`flip_h` mirrors each view for display. Scores and coordinates stay unflipped.
-
-After a single stroke, `act(image: "diff")` or a critic with a clean image pair can report a `mark:` line.
-The signed endpoint offset points from the nearest deposited pixel toward the intended endpoint, in screen points.
-Coverage and spill use a 6 pt corridor. These measurements never trigger undo. Text-only results also expose
-`stroke_residual` in structured content. Stage shows the posted stroke as it grows and fades it after lift.
-
-### The host's loop
-
-```
-look(app: "TextEdit")
-act(app: "TextEdit", program: "menu \"File › New\"\ntype \"Agenda\\nBudget review\"\nselect \"Agenda\"\nkey cmd+b\ndone: style \"Agenda\" bold")
+```sh
+claude plugin marketplace add "$PWD"
+claude plugin install --scope user ras-computer-use@ras-computer-use
 ```
 
-The `act` result lists each step with its outcome and then the changes since the host last saw the app: `~` for an
-element that reads differently (with what it showed before), `+` for what is new, written as `look` writes it under
-the lines that say where it is, `-` for what is gone; a new window or dialog is shown whole. The host acts again from
-that result. Refs (`e12`, `w1`) keep naming the same element for
-the life of the server, and a ref whose element is gone or is no longer what the host was shown fails its step instead
-of acting on something else. `observe: "full"` returns the whole observation, `"none"` nothing.
+Refresh any cached plugin copy after a rebuild. Restart the host session. Seeing only `use` in the
+tool list confirms the new interface. You can also use `rcu session` directly with newline-delimited
+JSON. Keep the process open, send one object per turn and read one reply containing `text`,
+`stopped` and an optional base64 `jpeg`.
 
-A run returns `succeeded`, `completed`, `needs_confirmation`, `needs_help`, or `failed`. `completed` is the result of
-a program that ran to its end without naming an outcome to verify (`done:`); `succeeded` means that outcome was
-checked. A `do` run that stopped short returns a screenshot of the app's focused window; an `act` run says in words
-what the app shows and attaches the screenshot when asked (`image: true`). A call is answered when its run ends; one
-still working about 55 seconds after it arrived returns a job ID.
+## One window at a time
 
-### What a program can do
+Start with `{}` for the front app or `{"app":"TextEdit"}` to launch or activate an app by
+name, bundle ID or PID. Opening an app may produce a windowless frame. Each reply shows the
+current frame ID, local menu headings, a picture when a window is available and a short list of
+controls. An asterisk marks the focused control.
 
-- **Conditionals, fallbacks, and scopes.** Single-pass `if [!] <cond> : <steps>` guards, target fallbacks
-  (`T1 | T2`), menu fallbacks (`menu "A › B" | "A › C"`), and spatial, ordinal, or cell scopes (`inside`, `near`,
-  `right_of`, `left_of`, `below`, `above`, `#N`, `[B2]`).
-- **Scrolling, reading, and multi-app.** `scroll_to` reveals off-screen elements (and pointer actions auto-scroll
-  within scroll areas), `read T -> {var}` captures live text as a tainted literal, and `app "Name"` switches apps
-  within one program while settling each app cleanly.
-- **Zero-key visual perception.** `m#` perceptual marks from `look` (with `overlay: "marks"` or `"grid+marks"`),
-  `ocr_contains`, and `region_color` work locally on custom/GPU canvases via Apple Vision without an API key.
-- **Drawing.** Choose the tool and colour through the app's controls, then `draw T "<data>"` on the canvas element or
-  window. The data is SVG path data or a point list; all strokes of a step go out as one input batch, optionally with
-  pen pressure.
-- **Tables.** Select the first cell and `paste` tab-separated rows; the pasteboard is put back afterwards. In typed
-  text, `\t` and `\n` are the Tab and Return keys.
-- **Modifiers and held keys.** `click e5 with shift`, `drag e3 e9 with option+cmd`, `keydown` / `keyup`.
-- **Large programs.** `program_file` names a text file holding the program.
-- **Strict programs.** Every line is a step (its number is optional), an `on …` handler, the `done:` line or a `#`
-  comment. Anything else rejects the program before a step runs, so a step is never dropped silently.
+Use the actual ID in the reply. For example, in a frame showing a text field `@3` and a button
+labelled **Sichern**, a batch could be
 
-The `act` tool description and the plugin's skill carry the grammar a host needs.
-
-## Command line
-
-The same binary provides a CLI:
-
-```bash
-.build/release/rcu do --app TextEdit "Create a document, type Hello and save it to ~/Desktop/hello.rtf" --json
-.build/release/rcu look --app Finder --menu
-.build/release/rcu act --app Numbers --file fill.plan --input rows=@rows.tsv --budget-ms 120000 --max-steps 50
-.build/release/rcu --help
+```json
+{"frame":"7ac4b2-1","actions":[{"fill":"@3","with":"Entwurf"},{"click":"Sichern"}]}
 ```
 
-`--input name=value` passes a named value to `do` or `act`; `name=@/path/to/file` takes it from a file. `rcu mcp
---no-structured` omits `structuredContent` for hosts that prefer plain text blocks. Progress goes to stderr. Use
-`doctor` for permission and API-key problems, and `skills list`, `skills show`, or `skills forget` to manage learned
-tasks. Ctrl-C stops a run: input in progress ends with its key and button releases before the process exits.
+Targets are a shown `@number`, a unique shown name, or `[x,y]` in pixels measured from the
+top left of the **last picture**. Choose a new frame at a decision point. A batch can have
+up to 12 actions. Verify the actual result even when every action was processed.
 
-## Safety and privacy
+| Action | Meaning |
+| --- | --- |
+| `{"move":[340,51]}` | Hover over a control or move a brush preview aside. |
+| `{"click":"@4","count":2}` | Click once, twice or three times. |
+| `{"drag":[[152,281],[206,249],[270,248],[332,279]]}` | Hold one button through 2–128 targets. The same gesture handles a slider, object, selection or brush. |
+| `{"scroll":[260,190],"dy":240}` | Scroll down in pixels. Negative values go up. Use `dx` for horizontal motion. |
+| `{"key":"cmd+shift+s"}` | Send a key or shortcut on the current keyboard layout. |
+| `{"type":"Résumé"}` | Type in the confirmed focused editor. Use a separate key for Tab or single-line Return. |
+| `{"fill":"@3","with":"Résumé"}` | Focus a text field, verify selection, replace its contents and check the value. |
+| `{"choose":3}` | Invoke a verified command from the menu just shown. |
 
-- Irreversible actions require explicit authorization through `allow`. Password fields and restricted apps are refused.
-- Saved files must be written during the task. Requested text, values, and formatting are checked before success.
-- Accessibility text is sent to the planning provider. Screenshots are sent only for visual questions and grounding.
-  `RCU_NO_REMOTE_IMAGES=1` disables remote images. An `act` program is not sent to the planning model.
-- `paste` uses the pasteboard for a moment and then puts back what was there, unless you copied something else
-  meanwhile. A `program_file` must be a regular file you own; environment files are not read.
-- Stopping the process (Ctrl-C, SIGTERM, or the host closing the connection) ends input in progress with its key and
-  button releases before it exits.
-- Learned skills are stored in `~/Library/Application Support/ras-computer-use/skills`.
-- Local model telemetry in `~/Library/Logs/ras-computer-use` records timing, tokens, and cost, without request content.
+Click and drag accept `button` with `left`, `middle` or `right`. Click, drag and scroll accept
+`modifiers` with `shift`, `option`, `command` or `control`. An optional `duration_ms` sets the
+planned drag time from 50 through 10,000 ms. Live checks and corrections take additional
+time within the gesture and turn limits. If the requested timing cannot preserve the
+path, the engine refuses it before pressing.
 
-Support depends on the app's accessibility implementation. Custom controls may require visual grounding; tasks can
-return `needs_help` when controls or outcomes cannot be verified. Read [SECURITY.md](SECURITY.md) for the security model.
+## Following a moving target
 
-## Development
+For a drag ending at a shown name or number, the engine checks the original destination
+during the final approach and before release. If a folder moves down a row, the pointer
+can follow it. The earlier waypoints stay fixed. A plain pixel path always follows the
+supplied geometry, including when you draw over a control.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [architecture](docs/architecture.md), [configuration](docs/configuration.md),
-the [plan language](docs/plan-language.md) and the [pointer benchmark](docs/benchmark.md).
+| Action | Use |
+| --- | --- |
+| `{"drag":["@1","@2"]}` | Follow the same identified destination if its position changes. |
+| `{"drag":[[83,160],[410,240]],"track_visual":true}` | Track a distinctive, already visible feature near the last point. |
+| `{"drag":["@1",[180,355]],"drop_on":{"text":"Shadows","within":[40,80,170,290]}}` | Hold at a visible list edge while the app scrolls. Look for an exact, stable label in the specified area. |
+| `{"scroll":[150,200],"dy":480,"until_visible":{"text":"Shadows","within":[40,80,170,290]}}` | Spend at most the requested wheel movement. Stop early when the label appears. |
+| `{"move":[340,170],"via":[260,118]}` | Route the pointer through a visible waypoint, for example along a parent menu row. |
 
-## License
+Use `[left,top,width,height]` in the latest picture for every region. End a batch with
+`drop_on` or `until_visible`. The edge or scroll point must lie in the region. Use one
+tracking method at a time. A search cannot give an unseen object a control number.
 
-[MIT](LICENSE)
+Tracking stays in one visible window and may adjust the approach up to three times.
+A missing or ambiguous target stops the drag and releases the button where it is.
+**The app can still accept that drop.** Inspect the result before continuing. Visual
+tracking needs a locally unique feature that stays near its original position. A moving
+preview, a duplicate icon or a large jump can prevent a match.
+
+Scrolling reports sent deltas separately from observed movement. Panes may consume
+different distances or pass input to an ancestor. Check the returned picture even
+when the requested deltas were sent.
+
+## Seeing more
+
+Send the latest `frame` alone for a fresh view, or pair it with **one** of these fields in place
+of actions. The reply replaces the previous frame.
+
+| Field | Result |
+| --- | --- |
+| `"find":"Export"` | Search both accessible controls and locally recognized words. Only numbered results are targets. Check unnumbered hints visually. |
+| `"zoom":[340,51]` | Inspect a native-resolution close-up and use its own pixel coordinates. The next reply normally returns to the full window. |
+| `"menu":2` | List commands in the second menu in the app’s language. Use the returned number with `choose`. |
+| `"window":123` | Raise a window offered as `w123` in the current app. |
+
+To make several edits in one close-up, include `"keep_zoom":true` on each subsequent action,
+search or refresh. Each reply still has new pixels, control numbers and a new frame ID.
+A changed window, menu, dialog or geometry resets the crop. A close-up can fall back to the
+full view if the native image would exceed the capture limits.
+
+## Waiting for a result
+
+The tool listens for transitions and briefly waits for the UI to settle. If the next step
+depends on a particular change, end the batch with its trigger and add `wait_for`.
+
+```json
+{"frame":"7ac4b2-1","actions":[{"key":"cmd+s"}],"wait_for":"dialog","timeout_ms":2000}
+```
+
+| Condition | What the final observation must show |
+| --- | --- |
+| `dialog` | A new dialog or sheet. |
+| `menu` | A newly visible floating menu. |
+| `window` | A different ordinary window or the first window of an app. |
+| `text_focus` | A different editable field with keyboard focus. |
+| `region_change` | A change inside the required `region` in the same window, still visible in the final picture. |
+
+For a submenu drawn inside the window, try
+`{"frame":"…","actions":[{"move":[205,120]}],"wait_for":"region_change","region":[220,80,180,210]}`.
+Check the next picture for the actual item. An animation can also change the area.
+
+A refresh with `frame` and `wait_for` watches without sending input. The optional
+`timeout_ms` is 1–5000 ms, default 1600. It bounds observation of the requested change.
+Capturing the reply takes additional time within the 20-second turn. An unexpected dialog
+or menu can end the wait early. “Not observed” leaves the action's effect uncertain.
+For example, saving an existing file can succeed without opening a dialog.
+
+A stopped turn distinguishes a refusal before input, pointer movement without a press,
+partial input and a sent action whose effect is uncertain. Check the latest picture or the
+requested output before continuing.
+
+## After an interruption
+
+External input ends the current turn, releases held input and invalidates the frame.
+The model and harness choose whether and when to continue. Once the desktop is idle,
+they can request a new observation with `{}` or `{"app":"…"}` in the same session.
+Use the new frame to inspect any partial effects and choose the next action.
+The plugin neither replays the interrupted batch nor requires a separate resume message.
+
+The JSON session reports `"interruption":"external_input"` for input from another source
+and `"interruption":"monitor_lost"` if monitoring fails. MCP exposes the same value at
+`result.structuredContent.interruption`. The usual `stopped` or `isError` flag and action
+receipts remain available. A new observation requires a working input monitor.
+
+## Boundaries
+
+The host receives window images, control names and menu text. Its privacy policy matters. The
+server stores the active frame in memory and closes an idle view after two minutes. It does
+not call a model service, read the clipboard or write screenshots to disk. The optional host
+benchmark saves results separately. See [security](SECURITY.md) and [configuration](docs/configuration.md).
+
+[Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Benchmarks](docs/benchmark.md)

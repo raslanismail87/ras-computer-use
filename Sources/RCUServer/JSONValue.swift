@@ -46,17 +46,6 @@ public enum JSONValue: Codable, Sendable, Equatable {
         return Int(n)
     }
 
-    /// A short rendering for argument errors.
-    var debugText: String {
-        switch self {
-        case .null: return "null"
-        case .bool(let b): return "\(b)"
-        case .number(let n): return "\(n)"
-        case .string(let s): return "\"\(s.prefix(40))\""
-        case .array: return "an array"
-        case .object: return "an object"
-        }
-    }
     public var array: [JSONValue]? { if case .array(let a) = self { return a }; return nil }
     public var object: [String: JSONValue]? { if case .object(let o) = self { return o }; return nil }
 }

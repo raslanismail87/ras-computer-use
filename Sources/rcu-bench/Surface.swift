@@ -34,32 +34,41 @@ struct Surface: AsyncParsableCommand {
 }
 
 @MainActor
+final class SurfaceWindow: NSWindow {
+    weak var canvas: SurfaceCanvas?
+
+    override func sendEvent(_ event: NSEvent) {
+        let kind: BenchEvent.Kind
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown: kind = .down
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged: kind = .drag
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp: kind = .up
+        default: return super.sendEvent(event)
+        }
+        guard let canvas, let controller = canvas.controller else { return super.sendEvent(event) }
+        let point = canvas.convert(event.locationInWindow, from: nil)
+        controller.pointer(kind, point, pressure: event.pressure, button: event.buttonNumber)
+        if !canvas.bounds.contains(point) { super.sendEvent(event) }
+    }
+}
+
+@MainActor
 final class SurfaceController: NSObject, NSWindowDelegate {
     static var shared: SurfaceController?
 
     let task: BenchTask
     let started = ProcessInfo.processInfo.systemUptime
-    let outline: [[ScreenPoint]]
-    private(set) var ink: [[ScreenPoint]] = []
     private(set) var drag: DragState?
     private(set) var chase: ChaseState?
     private(set) var regions: RegionsState?
-    private var window: NSWindow!
+    private var window: SurfaceWindow!
     private var canvas: SurfaceCanvas!
     private var status: NSTextField!
-    private var pressed = false
     private let encoder = JSONEncoder()
     private let recordHandle: FileHandle?
 
     init(task: BenchTask, recordPath: String? = nil) {
         self.task = task
-        if let trace = task.trace {
-            outline = BenchScoring.outline(trace)
-        } else if let scene = task.scene {
-            outline = BenchScoring.sceneOutlines(scene).flatMap { $0 }
-        } else {
-            outline = []
-        }
         drag = task.drag.map(DragState.init)
         chase = task.chase.map(ChaseState.init)
         regions = task.regions.map(RegionsState.init)
@@ -78,7 +87,7 @@ final class SurfaceController: NSObject, NSWindowDelegate {
     func show() {
         let size = BenchTask.canvas
         let content = NSRect(x: 0, y: 0, width: size.width + 20, height: size.height + 50)
-        window = NSWindow(contentRect: content, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        window = SurfaceWindow(contentRect: content, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "RCU Bench – \(task.kind.rawValue) \(task.level)"
         window.appearance = NSAppearance(named: .aqua)
         window.isReleasedWhenClosed = false
@@ -93,32 +102,30 @@ final class SurfaceController: NSObject, NSWindowDelegate {
         root.addSubview(status)
         canvas = SurfaceCanvas(frame: NSRect(x: 10, y: 10, width: size.width, height: size.height))
         canvas.controller = self
+        window.canvas = canvas
         canvas.setAccessibilityElement(true)
         canvas.setAccessibilityRole(.group)
         canvas.setAccessibilityLabel("Canvas")
         root.addSubview(canvas)
+        if let find = task.find {
+            let native = NSButton(title: "\(find.requested) options", target: nil, action: nil)
+            native.frame = NSRect(x: 162, y: 54, width: 176, height: 34)
+            root.addSubview(native)
+        }
         window.contentView = root
         if let screen = NSScreen.main?.visibleFrame { window.setFrameTopLeftPoint(NSPoint(x: screen.minX + 80, y: screen.maxY - 80)) }
         updateStatus()
         // In front so the run can be watched, without taking the person's app out of the front.
         window.orderFrontRegardless()
         if task.chase != nil { canvas.animate() }
-        emit(BenchEvent(kind: .ready, t: 0, pid: getpid(), window: window.windowNumber, uptime: started))
+        emit(BenchEvent(kind: .ready, t: 0, x: canvas.frame.minX, y: window.frame.height - canvas.frame.maxY,
+                        pid: getpid(), window: window.windowNumber, uptime: started))
     }
 
-    func pointer(_ kind: BenchEvent.Kind, _ p: NSPoint, pressure: Float) {
+    func pointer(_ kind: BenchEvent.Kind, _ p: NSPoint, pressure: Float, button: Int) {
         let point = ScreenPoint(x: Double(p.x), y: Double(p.y))
-        let event = BenchEvent(kind: kind, t: elapsed, x: point.x, y: point.y, pressure: Double(pressure))
+        let event = BenchEvent(kind: kind, t: elapsed, x: point.x, y: point.y, pressure: Double(pressure), button: button)
         emit(event)
-        switch kind {
-        case .down:
-            pressed = true
-            ink.append([point])
-        case .drag, .up:
-            if pressed { ink[ink.count - 1].append(point) }
-            if kind == .up { pressed = false }
-        case .ready: break
-        }
         drag?.apply(event)
         chase?.apply(event)
         regions?.apply(event)
@@ -157,10 +164,6 @@ final class SurfaceCanvas: NSView {
 
     @objc private func tick(_ link: CADisplayLink) { needsDisplay = true }
 
-    override func mouseDown(with event: NSEvent) { controller?.pointer(.down, convert(event.locationInWindow, from: nil), pressure: event.pressure) }
-    override func mouseDragged(with event: NSEvent) { controller?.pointer(.drag, convert(event.locationInWindow, from: nil), pressure: event.pressure) }
-    override func mouseUp(with event: NSEvent) { controller?.pointer(.up, convert(event.locationInWindow, from: nil), pressure: event.pressure) }
-
     private static let grey = NSColor(srgbRed: 0.62, green: 0.62, blue: 0.62, alpha: 1)
     private static let blue = NSColor(srgbRed: 0.12, green: 0.42, blue: 0.95, alpha: 1)
     private static let red = NSColor(srgbRed: 0.88, green: 0.16, blue: 0.16, alpha: 1)
@@ -170,9 +173,20 @@ final class SurfaceCanvas: NSView {
         NSColor.white.setFill()
         bounds.fill()
         guard let c = controller else { return }
-        if c.task.trace != nil || c.task.scene != nil {
-            Self.stroke(c.outline, Self.grey, width: 3)
-            Self.stroke(c.ink, Self.blue, width: 2)
+        if let find = c.task.find {
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 24, weight: .medium),
+                .foregroundColor: NSColor.black
+            ]
+            for button in find.buttons {
+                let box = button.bounds
+                let rect = NSRect(x: box.x, y: box.y, width: box.width, height: box.height)
+                NSColor(white: 0.94, alpha: 1).setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).fill()
+                let label = NSAttributedString(string: button.title, attributes: attributes)
+                let size = label.size()
+                label.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2))
+            }
         }
         if let spec = c.task.regions, let state = c.regions {
             for target in spec.targets {
@@ -204,18 +218,4 @@ final class SurfaceCanvas: NSView {
         }
     }
 
-    private static func stroke(_ lines: [[ScreenPoint]], _ color: NSColor, width: CGFloat) {
-        color.setStroke()
-        for line in lines {
-            guard let first = line.first else { continue }
-            let path = NSBezierPath()
-            path.lineWidth = width
-            path.lineJoinStyle = .round
-            path.lineCapStyle = .round
-            path.move(to: NSPoint(x: first.x, y: first.y))
-            for p in line.dropFirst() { path.line(to: NSPoint(x: p.x, y: p.y)) }
-            if line.count == 1 { path.line(to: NSPoint(x: first.x + 0.01, y: first.y)) }
-            path.stroke()
-        }
-    }
 }

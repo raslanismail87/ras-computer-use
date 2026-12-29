@@ -21,22 +21,20 @@ public struct SeededRandom: Sendable {
 }
 
 public enum BenchKind: String, Codable, Sendable, CaseIterable {
-    /// Follow an outline that only pixels show.
-    case trace
     /// Move a handle onto a target.
     case drag
     /// Click a target that keeps moving.
     case chase
-    /// Draw a multi-shape original geometric scene on the canvas.
-    case scene
     /// Click inside seeded geometric regions (including concave shapes) shown only in pixels.
     case regions
+    case find
 
     public var levels: ClosedRange<Int> {
         switch self {
-        case .trace, .drag: return 1...3
+        case .drag: return 1...3
         case .chase: return 1...4
-        case .scene, .regions: return 1...2
+        case .regions: return 1...2
+        case .find: return 1...1
         }
     }
 }
@@ -49,20 +47,23 @@ public struct BenchTask: Codable, Sendable, Hashable {
     public var kind: BenchKind
     public var level: Int
     public var seed: UInt64
-    public var trace: Trace?
     public var drag: Drag?
     public var chase: Chase?
-    public var scene: Scene?
     public var regions: Regions?
+    public var find: Find?
 
-    public struct Scene: Codable, Sendable, Hashable {
-        public struct Shape: Codable, Sendable, Hashable {
-            public var name: String
-            /// SVG path data in canvas points.
-            public var path: String
+    public struct Find: Codable, Sendable, Hashable {
+        public struct Button: Codable, Sendable, Hashable {
+            public let title: String
+            public let bounds: ScreenRect
         }
-        public var shapes: [Shape]
-        public var tolerance: Double
+
+        public let requested: String
+        public let buttons: [Button]
+
+        public func label(at p: ScreenPoint) -> String? {
+            buttons.first { $0.bounds.contains(p) }?.title
+        }
     }
 
     public struct Regions: Codable, Sendable, Hashable {
@@ -75,13 +76,6 @@ public struct BenchTask: Codable, Sendable, Hashable {
             public var seedPoint: ScreenPoint
         }
         public var targets: [Target]
-    }
-
-    public struct Trace: Codable, Sendable, Hashable {
-        /// SVG path data in canvas points.
-        public var path: String
-        /// How far, in points, a drawn point may lie from the outline and still count as on it.
-        public var tolerance: Double
     }
 
     public struct Drag: Codable, Sendable, Hashable {
@@ -133,24 +127,31 @@ public struct BenchTask: Codable, Sendable, Hashable {
         self.level = level
         self.seed = seed
         // The kind and level are mixed in so that seed 1 of each task is an unrelated draw.
-        var rng = SeededRandom(seed: seed &* 1_000_003 &+ UInt64(level) &* 7919 &+ UInt64(BenchKind.allCases.firstIndex(of: kind) ?? 0))
+        var rng = SeededRandom(seed: seed &* 1_000_003 &+ UInt64(level) &* 7919 &+ (kind == .drag ? 1 : kind == .chase ? 2 : 4))
         switch kind {
-        case .trace: trace = Trace(path: Self.outline(level: level, rng: &rng), tolerance: 3)
         case .drag: drag = Self.dragTask(level: level, rng: &rng)
         case .chase: chase = Self.chaseTask(level: level, rng: &rng)
-        case .scene: scene = Self.sceneTask(level: level, rng: &rng)
         case .regions: regions = Self.regionsTask(level: level, rng: &rng)
+        case .find:
+            var labels = ["Mirror", "Resize", "Rotate"]
+            let requested = labels[Int(rng.next() % UInt64(labels.count))]
+            let top = rng.range(60, 170).rounded()
+            let buttons = (0..<labels.count).map { i in
+                let label = labels.remove(at: Int(rng.next() % UInt64(labels.count)))
+                let box = ScreenRect(x: 24 + 148 * Double(i), y: top, width: 136, height: 54)
+                return Find.Button(title: label, bounds: box)
+            }
+            find = Find(requested: requested, buttons: buttons)
         }
     }
 
     /// What the window asks for, in words a person (or a planner) is given.
     public var instruction: String {
         switch kind {
-        case .trace: return "Trace the grey outline on the canvas."
         case .drag: return "Drag the blue square into the centre of the red ring."
         case .chase: return "Click the moving orange dot \(chase?.hitsWanted ?? 5) times."
-        case .scene: return "Trace all \(scene?.shapes.count ?? 4) grey geometric shapes on the canvas."
         case .regions: return "Click inside each of the \(regions?.targets.count ?? 3) red regions on the canvas."
+        case .find: return "Select the requested toolbar item."
         }
     }
 
@@ -158,46 +159,6 @@ public struct BenchTask: Codable, Sendable, Hashable {
 
     // MARK: Generation
 
-    static func f(_ v: Double) -> String { String(format: "%.2f", v) }
-
-    /// Level 1 a circle, level 2 a five-pointed star (sharp corners), level 3 an open curve through six points.
-    static func outline(level: Int, rng: inout SeededRandom) -> String {
-        let c = canvas
-        switch level {
-        case 1:
-            let r = rng.range(80, 120)
-            let cx = rng.range(r + 30, c.maxX - r - 30), cy = rng.range(r + 20, c.maxY - r - 20)
-            return "M \(f(cx - r)) \(f(cy)) A \(f(r)) \(f(r)) 0 1 0 \(f(cx + r)) \(f(cy)) A \(f(r)) \(f(r)) 0 1 0 \(f(cx - r)) \(f(cy)) Z"
-        case 2:
-            let outer = rng.range(110, 150), inner = outer * 0.45
-            let cx = rng.range(outer + 20, c.maxX - outer - 20), cy = rng.range(outer + 15, c.maxY - outer - 15)
-            let turn = rng.range(0, 2 * .pi / 5)
-            let corners = (0..<10).map { i -> ScreenPoint in
-                let a = turn + Double(i) * .pi / 5 - .pi / 2
-                let r = i % 2 == 0 ? outer : inner
-                return ScreenPoint(x: cx + r * cos(a), y: cy + r * sin(a))
-            }
-            return "M " + corners.map { "\(f($0.x)) \(f($0.y))" }.joined(separator: " L ") + " Z"
-        default:
-            let xs = (0..<6).map { 40 + Double($0) * 80 + rng.range(-15, 15) }
-            let points = xs.map { ScreenPoint(x: $0, y: rng.range(50, c.maxY - 50)) }
-            return catmullRom(points)
-        }
-    }
-
-    /// A smooth open curve through `p` as cubic Béziers (Catmull-Rom, ends repeated).
-    static func catmullRom(_ p: [ScreenPoint]) -> String {
-        var d = "M \(f(p[0].x)) \(f(p[0].y))"
-        for i in 0..<(p.count - 1) {
-            let p0 = p[max(i - 1, 0)], p1 = p[i], p2 = p[i + 1], p3 = p[min(i + 2, p.count - 1)]
-            let c1 = ScreenPoint(x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6)
-            let c2 = ScreenPoint(x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6)
-            d += " C \(f(c1.x)) \(f(c1.y)) \(f(c2.x)) \(f(c2.y)) \(f(p2.x)) \(f(p2.y))"
-        }
-        return d
-    }
-
-    /// Smaller handles at higher levels: 48, 24 and 12 points.
     static func dragTask(level: Int, rng: inout SeededRandom) -> Drag {
         let side = [48.0, 24, 12][level - 1]
         let margin = side / 2 + 20
@@ -218,50 +179,6 @@ public struct BenchTask: Codable, Sendable, Hashable {
         return Chase(start: start, velocity: ScreenPoint(x: speed * cos(angle), y: speed * sin(angle)), radius: radius, hitsWanted: 5)
     }
 
-    /// Level 1: square left, circle centre, triangle right, horizontal baseline underneath.
-    /// Level 2: diamond, circle, pentagon, plus two connecting segments.
-    static func sceneTask(level: Int, rng: inout SeededRandom) -> Scene {
-        func rectPath(cx: Double, cy: Double, half: Double) -> String {
-            "M \(f(cx - half)) \(f(cy - half)) L \(f(cx + half)) \(f(cy - half)) L \(f(cx + half)) \(f(cy + half)) L \(f(cx - half)) \(f(cy + half)) Z"
-        }
-        func circlePath(cx: Double, cy: Double, r: Double) -> String {
-            "M \(f(cx - r)) \(f(cy)) A \(f(r)) \(f(r)) 0 1 0 \(f(cx + r)) \(f(cy)) A \(f(r)) \(f(r)) 0 1 0 \(f(cx - r)) \(f(cy)) Z"
-        }
-        func polyPath(cx: Double, cy: Double, r: Double, sides: Int, startAngle: Double) -> String {
-            let pts = (0..<sides).map { i -> ScreenPoint in
-                let a = startAngle + Double(i) * (2 * .pi / Double(sides))
-                return ScreenPoint(x: cx + r * cos(a), y: cy + r * sin(a))
-            }
-            return "M " + pts.map { "\(f($0.x)) \(f($0.y))" }.joined(separator: " L ") + " Z"
-        }
-        if level == 1 {
-            let sqX = rng.range(80, 108), sqY = rng.range(115, 165), sqHalf = rng.range(34, 44)
-            let ciX = rng.range(228, 252), ciY = rng.range(115, 165), ciR = rng.range(36, 46)
-            let trX = rng.range(372, 400), trY = rng.range(120, 170), trR = rng.range(38, 48)
-            let baseY = rng.range(275, 315), baseL = rng.range(45, 70), baseR = rng.range(410, 435)
-            return Scene(shapes: [
-                .init(name: "square", path: rectPath(cx: sqX, cy: sqY, half: sqHalf)),
-                .init(name: "circle", path: circlePath(cx: ciX, cy: ciY, r: ciR)),
-                .init(name: "triangle", path: polyPath(cx: trX, cy: trY, r: trR, sides: 3, startAngle: -.pi / 2)),
-                .init(name: "baseline", path: "M \(f(baseL)) \(f(baseY)) L \(f(baseR)) \(f(baseY))"),
-            ], tolerance: 4)
-        } else {
-            let dX = rng.range(85, 110), dY = rng.range(105, 145), dR = rng.range(36, 46)
-            let cX = rng.range(230, 250), cY = rng.range(95, 135), cR = rng.range(34, 44)
-            let pX = rng.range(368, 395), pY = rng.range(105, 145), pR = rng.range(36, 46)
-            let bY = rng.range(265, 305), bMidX = rng.range(225, 255), bMidY = rng.range(225, 255)
-            return Scene(shapes: [
-                .init(name: "diamond", path: polyPath(cx: dX, cy: dY, r: dR, sides: 4, startAngle: -.pi / 2)),
-                .init(name: "circle", path: circlePath(cx: cX, cy: cY, r: cR)),
-                .init(name: "pentagon", path: polyPath(cx: pX, cy: pY, r: pR, sides: 5, startAngle: -.pi / 2)),
-                .init(name: "left-link", path: "M \(f(dX)) \(f(bY)) L \(f(bMidX)) \(f(bMidY))"),
-                .init(name: "right-link", path: "M \(f(bMidX)) \(f(bMidY)) L \(f(pX)) \(f(bY))"),
-            ], tolerance: 4)
-        }
-    }
-
-    /// Level 1: 3 seeded convex geometric regions across the canvas.
-    /// Level 2: 5 seeded regions including an L-shaped concave polygon whose bounding-box centre lies outside it.
     static func regionsTask(level: Int, rng: inout SeededRandom) -> Regions {
         func regularPoly(cx: Double, cy: Double, r: Double, sides: Int, angle: Double) -> [ScreenPoint] {
             (0..<sides).map { i in

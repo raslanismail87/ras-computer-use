@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Measure planned pointer positions without posting events."""
+import argparse
+import csv
+import io
+from pathlib import Path
+import statistics
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("checkout", type=Path, default=root, nargs="?")
+args = parser.parse_args()
+source = args.checkout / "Sources/RCUCore"
+with tempfile.TemporaryDirectory() as work:
+    binary = Path(work) / "survey"
+    subprocess.run(["swiftc", "-package-name", "MotionSurvey", "-O", source / "DesktopIO.swift",
+                    source / "Geometry.swift", source / "Motion.swift", root / "scripts/MotionSurvey.swift",
+                    "-o", binary], check=True)
+    data = subprocess.run([binary], check=True, text=True, capture_output=True).stdout
+    rows = list(csv.DictReader(io.StringIO(data)))
+print(f"{len(rows)} paths and timing combinations")
+print(f"Exact bend samples: {sum(int(row['exact']) for row in rows)}/{sum(int(row['bends']) for row in rows)}")
+for key, unit in (("maxgap", "pt"), ("error", "pt"), ("count", "samples")):
+    values = [float(row[key]) for row in rows]
+    print(f"{key}: median {statistics.median(values):.2f}, maximum {max(values):.2f} {unit}")

@@ -1,32 +1,27 @@
 # Contributing
 
-Bug reports and focused pull requests are welcome. Development requires macOS 15.2 or later and Xcode 26 / Swift 6.2.
+Use Apple silicon, macOS 15.2 or newer and Swift 6.2 or newer. The plugin is built from source.
 
-## Build and check
-
-```bash
+```sh
 swift build -c release
 swift test
+python3 -I scripts/host-bench/selftest.py
 make plugin
 claude plugin validate plugin/ras-computer-use
 claude plugin validate .
 ```
 
-Unit tests use synthetic data and require no API keys or macOS automation permissions. To try the CLI with a live app,
-configure permissions and a key as described in [README.md](README.md).
+`make plugin` signs an arm64 executable under a temporary name and then replaces the plugin
+binary atomically. The default signature is ad hoc. Pass `APP_SIGN_ID` in your shell if needed.
+Keep signing identities, secrets, generated binaries, logs, screenshots and personal paths out
+of version control. Refresh any host cache before testing the installed plugin.
 
-## Guidelines
+Read the [architecture](docs/architecture.md) and [security boundaries](SECURITY.md).
+Keep Swift 6 concurrency checks enabled. Keep the platform-free engine separate from native
+adapters. New behavior should generalize across toolkits and input languages. Do not teach
+the engine the names, coordinates or sequences used by a demo app.
 
-- Keep the engine general-purpose. Do not add app-specific routines or workflows.
-- Preserve the module boundaries and execution contracts in [AGENTS.md](AGENTS.md) and
-  [docs/architecture.md](docs/architecture.md).
-- Use Swift 6 concurrency and Swift Testing. Prefer small regression cases with synthetic data.
-- Use bounded, event-driven waits in the engine. Keep MCP stdout exclusively for JSON-RPC.
-- Resolve credentials through `RCUModels.Secrets`; never print or log them.
-- Keep changes focused and update documentation when behavior changes.
-- Do not commit build products, captured app content, logs, credentials, or personal paths.
-
-## Reporting problems
-
-Include the macOS version, app and version, goal, host, and relevant result. Remove private app content from reports.
-For vulnerabilities, follow [SECURITY.md](SECURITY.md).
+Use Swift Testing and synthetic data for unit coverage. Prefer a regression case for an
+observed failure. Do not post real input from `swift test`. When changing motion, capture or
+focus, run the [live checks](docs/benchmark.md) on an idle test desktop. Record the OS,
+hardware, inputs, failures and independent evidence. A successful dispatch alone is insufficient.

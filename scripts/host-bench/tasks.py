@@ -15,6 +15,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 
 import checks
+import numbers_task
 
 
 class Task:
@@ -50,6 +51,19 @@ class Task:
 
     def verify(self, run):
         try:
+            root = run.out(self.id)
+            attempt = run.attempt(self.id)
+            issued = (attempt.get("issued_ns") or int(attempt["issued"] * 1_000_000_000)) if attempt else 0
+            earliest = max(issued, run.config.get("prepared_at_ns", 0))
+            if os.path.islink(root):
+                return False, "output directory is a symbolic link"
+            for folder, dirs, files in os.walk(root):
+                for name in dirs + files:
+                    path = os.path.join(folder, name)
+                    if os.path.islink(path):
+                        return False, f"{name} is a symbolic link"
+                    if not name.startswith(".") and os.path.isfile(path) and os.stat(path).st_mtime_ns < earliest:
+                        return False, f"{name} predates this attempt"
             return self._verify(run, self)
         except Exception as e:  # a verifier that cannot read the output fails the task, with the reason
             return False, f"check failed: {type(e).__name__}: {e}"
@@ -63,7 +77,10 @@ def digest(path):
 def remember(run, task, path):
     """Records a fixture's digest, so a verifier can tell that the task left it unchanged."""
     marks = os.path.join(run.out(task.id), ".fixtures.json")
-    known = json.load(open(marks)) if os.path.exists(marks) else {}
+    known = {}
+    if os.path.exists(marks):
+        with open(marks) as f:
+            known = json.load(f)
     known[path] = digest(path)
     with open(marks, "w") as f:
         json.dump(known, f)
@@ -71,9 +88,11 @@ def remember(run, task, path):
 
 def unchanged(run, task):
     marks = os.path.join(run.out(task.id), ".fixtures.json")
-    if not os.path.exists(marks):
-        return []
-    return [os.path.basename(p) for p, d in json.load(open(marks)).items() if not os.path.exists(p) or digest(p) != d]
+    with open(marks) as f:
+        known = json.load(f)
+    if not known:
+        raise ValueError("fixture record missing")
+    return [os.path.basename(p) for p, d in known.items() if not os.path.exists(p) or digest(p) != d]
 
 
 # Krita: a Qt painting app, the stand-in for Photoshop-class canvas editors ------------------------------------------
@@ -148,12 +167,34 @@ def kra_document(path):
     return doc, picture
 
 
+def continuous_stroke(p):
+    previous = None
+    wide = columns = 0
+    for x in range(p.width // 2, p.width):
+        red = [y for y in range(p.height) if checks.reddish(p.pixel(x, y))]
+        if not red:
+            continue
+        top, bottom = red[0], red[-1]
+        if bottom - top + 1 != len(red):
+            return False
+        if previous is not None:
+            last, low, high = previous
+            if x != last + 1 or top > high + 1 or bottom < low - 1:
+                return False
+        columns += 1
+        wide += len(red) >= 9
+        previous = (x, top, bottom)
+    return columns >= 150 and wide >= 0.9 * columns
+
+
 def drawing_problems(p, where):
     """What is wrong with a 600 × 400 drawing that should hold a black disc about 150 px across in its left half
     and a red horizontal line at least 10 × 150 px in its right half."""
     problems = []
     if (p.width, p.height) != (600, 400):
         return [f"{where} is {p.width}×{p.height}"]
+    if p.format != "png":
+        problems.append(f"{where} is not a PNG")
     dark = checks.extent(p, checks.darkish, (0, 0, 0.5, 1))
     red = checks.extent(p, checks.reddish, (0.5, 0, 1, 1))
     if dark is None:
@@ -168,9 +209,11 @@ def drawing_problems(p, where):
         problems.append(f"{where}: nothing red in the right half")
     else:
         w, h, _ = red
-        if w < 140 or not 8 <= h <= 40:
+        if w < 150 or not 10 <= h <= 40:
             problems.append(f"{where}: the red shape is {w}×{h} px, not a horizontal line at least 150 px long and "
                             "10 px thick")
+        elif not continuous_stroke(p):
+            problems.append(f"{where}: the red stroke is broken, split or too thin")
     if p.share(checks.darkish, (0.5, 0, 1, 1)) > 0.01 or p.share(checks.reddish, (0, 0, 0.5, 1)) > 0.01:
         problems.append(f"{where}: black or red in the wrong half")
     corners = [p.at(0.02, 0.02), p.at(0.98, 0.02), p.at(0.02, 0.98), p.at(0.98, 0.98)]
@@ -186,18 +229,25 @@ def krita_draw_verify(run, task):
     if not os.path.exists(png):
         problems.append("no drawing.png")
     else:
-        problems += drawing_problems(checks.Picture(png), "drawing.png")
+        p = checks.Picture(png)
+        problems += drawing_problems(p, "drawing.png")
     if not os.path.exists(kra):
         problems.append("no drawing.kra")
     else:
         # The saved document must hold the drawing too, not the blank image it was first saved as.
         try:
-            problems += drawing_problems(kra_document(kra)[1], "drawing.kra")
+            merged = kra_document(kra)[1]
+            problems += drawing_problems(merged, "drawing.kra")
         except ValueError as e:
             problems.append(str(e))
     if problems:
         return False, "; ".join(problems)
-    p = checks.Picture(png)
+    for x0, test in ((0, checks.darkish), (300, checks.reddish)):
+        def ink(image):
+            return {(x, y) for y in range(400) for x in range(x0, x0 + 300) if test(image.pixel(x, y))}
+        a, b = ink(p), ink(merged)
+        if len(a & b) < 0.97 * len(a | b):
+            return False, "drawing.png differs from the saved Krita drawing"
     dark, red = checks.extent(p, checks.darkish, (0, 0, 0.5, 1)), checks.extent(p, checks.reddish, (0.5, 0, 1, 1))
     return True, f"disc {dark[0]}×{dark[1]} px ({dark[2]:.0%} filled), line {red[0]}×{red[1]} px, in both files"
 
@@ -206,6 +256,14 @@ def krita_draw_verify(run, task):
 ORA_LAYERS = [("Caption", (20, 20, 20), (20, 20, 180, 40)), ("Badge", [("Star", (240, 200, 0), (230, 30, 290, 90))]),
               ("Blue", (40, 70, 200), (40, 120, 200, 230)), ("Red", (210, 40, 40), (120, 150, 280, 260)),
               ("Grid", (150, 150, 150), (0, 290, 320, 296)), ("Paper", (250, 250, 245), (0, 0, 320, 320))]
+
+
+def ora_shapes(items):
+    for name, content, *rest in items:
+        if isinstance(content, list):
+            yield from ora_shapes(content)
+        else:
+            yield name, content, rest[0], bool(len(rest) > 1 and rest[1])
 
 
 def write_ora(path, layers, size=(320, 320)):
@@ -225,7 +283,8 @@ def write_ora(path, layers, size=(320, 320)):
                 box, hidden = rest[0], len(rest) > 1 and rest[1]
                 png = os.path.join(tmp, f"{name}.png")
                 x0, y0, x1, y1 = box
-                checks.write_png(png, w, h, lambda x, y: content if x0 <= x < x1 and y0 <= y < y1 else (255, 255, 255))
+                checks.write_png(png, w, h, lambda x, y: (*content, 255) if x0 <= x < x1 and y0 <= y < y1
+                                 else (0, 0, 0, 0), alpha=True)
                 z.write(png, f"data/{name}.png")
                 xml += (f'<layer name="{name}" src="data/{name}.png" x="0" y="0" opacity="1.0" '
                         f'visibility="{"hidden" if hidden else "visible"}"/>')
@@ -234,29 +293,58 @@ def write_ora(path, layers, size=(320, 320)):
         z.writestr("stack.xml", f'<?xml version="1.0" encoding="UTF-8"?><image w="{w}" h="{h}" version="0.0.1">'
                                 f'<stack>{stack(layers)}</stack></image>')
         merged = os.path.join(tmp, "merged.png")
-        checks.write_png(merged, w, h, lambda x, y: (250, 250, 245))
+        visible = [(rgb, box) for _, rgb, box, hidden in ora_shapes(layers) if not hidden]
+
+        def composite(x, y):
+            for rgb, (x0, y0, x1, y1) in visible:
+                if x0 <= x < x1 and y0 <= y < y1:
+                    return (*rgb, 255)
+            return (0, 0, 0, 0)
+
+        checks.write_png(merged, w, h, composite, alpha=True)
         z.write(merged, "mergedimage.png")
         z.write(merged, "Thumbnails/thumbnail.png")
 
 
-def ora_tree(path):
-    """The layer tree of an OpenRaster file, top to bottom: (name, visible) for a layer, (name, [children]) for a
-    group."""
-    import zipfile
-    with zipfile.ZipFile(path) as z:
-        root = ET.fromstring(z.read("stack.xml"))
+def ora_tree(root):
+    sources = {}
 
-    def walk(node):
+    def walk(node, x=0, y=0):
+        x += int(node.get("x", 0))
+        y += int(node.get("y", 0))
+        if node.get("visibility", "visible") != "visible" or float(node.get("opacity", 1)) != 1:
+            raise ValueError("group visibility or opacity changed")
         out = []
         for child in node:
             tag = child.tag.split("}")[-1]
+            name = child.get("name", "")
             if tag == "stack":
-                out.append((child.get("name", ""), walk(child)))
+                out.append((name, walk(child, x, y)))
             elif tag == "layer":
-                out.append((child.get("name", ""), child.get("visibility", "visible") != "hidden"))
+                if float(child.get("opacity", 1)) != 1 or child.get("composite-op", "svg:src-over") != "svg:src-over":
+                    raise ValueError(f"{name} opacity or blend mode changed")
+                out.append((name, child.get("visibility", "visible") == "visible"))
+                sources[name] = (child.attrib["src"], x + int(child.get("x", 0)), y + int(child.get("y", 0)))
         return out
-    top = root.find("stack") if root.find("stack") is not None else root
-    return walk(top)
+
+    top = root.find("{*}stack")
+    if top is None or (int(root.attrib["w"]), int(root.attrib["h"])) != (320, 320):
+        raise ValueError("missing layer stack or changed canvas size")
+    return walk(top), sources
+
+
+def layer_matches(p, x, y, colour, box):
+    x0, y0, x1, y1 = box
+    if p.format != "png" or x > x0 or y > y0 or x + p.width < x1 or y + p.height < y1:
+        return False
+    for j in range(p.height):
+        for i in range(p.width):
+            if x0 <= x + i < x1 and y0 <= y + j < y1:
+                if p.alpha(i, j) != 255 or not checks.close(p.pixel(i, j), colour, 8):
+                    return False
+            elif p.alpha(i, j) != 0:
+                return False
+    return True
 
 
 def krita_layers_setup(run, task):
@@ -277,15 +365,35 @@ LAYERS_AFTER = [("Badge", [("Caption", True), ("Star", True)]), ("Red", True), (
 
 
 def krita_layers_verify(run, task):
+    import tempfile
+    import zipfile
     path = os.path.join(run.out(task.id), "layers.ora")
     if not os.path.exists(path):
         return False, "no layers.ora"
-    tree = ora_tree(path)
-    problems = []
-    if tree != LAYERS_AFTER:
-        problems.append(f"the layers read {tree}, expected {LAYERS_AFTER}")
-    problems += [f"{name} was changed" for name in unchanged(run, task)]
-    return not problems, "; ".join(problems) or "order, group, visibility and name as asked"
+    problems = [f"{name} was changed" for name in unchanged(run, task)]
+    with zipfile.ZipFile(path) as archive, tempfile.TemporaryDirectory() as tmp:
+        tree, sources = ora_tree(ET.fromstring(archive.read("stack.xml")))
+        if tree != LAYERS_AFTER:
+            return False, f"the layers read {tree}, expected {LAYERS_AFTER}"
+
+        def picture(member):
+            png = os.path.join(tmp, "image.png")
+            with open(png, "wb") as f:
+                f.write(archive.read(member))
+            return checks.Picture(png)
+
+        for name, colour, box, _ in ora_shapes(ORA_LAYERS):
+            name = "Sky" if name == "Blue" else name
+            src, x, y = sources[name]
+            if not layer_matches(picture(src), x, y, colour, box):
+                problems.append(f"{name} layer artwork or position changed")
+        if "mergedimage.png" in archive.namelist():
+            merged = picture("mergedimage.png")
+            if ((merged.width, merged.height) != (320, 320)
+                    or not checks.close(merged.pixel(160, 190), (210, 40, 40), 8)
+                    or not checks.close(merged.pixel(160, 292), (250, 250, 245), 8)):
+                problems.append("merged image does not show Red over Sky and Grid hidden")
+    return not problems, "; ".join(problems) or "layer order, groups, names, visibility and artwork verified"
 
 
 def krita_animate_goal(run, task):
@@ -680,12 +788,19 @@ def web_goal(browser, extra=""):
     return goal
 
 
-def web_verify(run, task):
+def single_submission(run, task):
     path = os.path.join(run.out(task.id), "submission.json")
     if not os.path.exists(path):
-        return False, "nothing was submitted"
-    submissions = [json.loads(line) for line in open(path) if line.strip()]
-    got = submissions[-1]
+        raise ValueError("nothing was submitted")
+    with open(path) as f:
+        rows = [line for line in f if line.strip()]
+    if len(rows) != 1:
+        raise ValueError(f"expected exactly one submission, received {len(rows)}")
+    return json.loads(rows[0])
+
+
+def web_verify(run, task):
+    got = single_submission(run, task)
     problems = []
     for key, want in FORM_WANT.items():
         value = got.get(key, "")
@@ -695,8 +810,6 @@ def web_verify(run, task):
             problems.append(f"{key}={value!r}")
     if got.get("giftwrap"):
         problems.append("gift wrap ticked")
-    if len(submissions) > 1:
-        problems.append(f"submitted {len(submissions)} times")
     return not problems, "; ".join(problems) or "every field as asked"
 
 
@@ -704,8 +817,10 @@ ATTACHMENT = "Invoice 2027-03\nTotal: 120.00\n"
 
 
 def web_advanced_setup(run, task):
-    with open(run.fixture(task.id, "invoice.txt"), "w") as f:
+    path = run.fixture(task.id, "invoice.txt")
+    with open(path, "w") as f:
         f.write(ATTACHMENT)
+    remember(run, task, path)
 
 
 def web_advanced_goal(run, task):
@@ -717,11 +832,7 @@ def web_advanced_goal(run, task):
 
 
 def web_advanced_verify(run, task):
-    path = os.path.join(run.out(task.id), "submission.json")
-    if not os.path.exists(path):
-        return False, "nothing was submitted"
-    submissions = [json.loads(line) for line in open(path) if line.strip()]
-    got = submissions[-1]
+    got = single_submission(run, task)
     problems = []
     if got.get("country") != "Uruguay":
         problems.append(f"country={got.get('country')!r}")
@@ -733,8 +844,7 @@ def web_advanced_verify(run, task):
     want = hashlib.sha256(ATTACHMENT.encode()).hexdigest()
     if not isinstance(attached, dict) or attached.get("filename") != "invoice.txt" or attached.get("sha256") != want:
         problems.append(f"attachment={attached!r}")
-    if len(submissions) > 1:
-        problems.append(f"submitted {len(submissions)} times")
+    problems += [f"{name} was changed" for name in unchanged(run, task)]
     return not problems, "; ".join(problems) or "every answer as asked"
 
 
@@ -742,20 +852,33 @@ def web_advanced_verify(run, task):
 
 BLENDER = "/Applications/Blender.app/Contents/MacOS/Blender"
 
-# Each object as the scene has it at the frames asked for: evaluating the animation, not reading its keyframes,
-# whose data structures change between Blender versions.
 BLENDER_PROBE = """
 import bpy, json
 scene = bpy.context.scene
 frames = FRAMES
+def z_keys(o):
+    anim = o.animation_data
+    result = {}
+    if not anim or not anim.action:
+        return result
+    if getattr(anim, 'action_slot', None):
+        curves = (curve for layer in anim.action.layers for strip in layer.strips
+                  if (bag := strip.channelbag(anim.action_slot)) for curve in bag.fcurves)
+    else:
+        curves = getattr(anim.action, 'fcurves', ())
+    for curve in curves:
+        if curve.array_index == 2 and curve.data_path in ('location', 'rotation_euler') and not curve.mute:
+            result.setdefault(curve.data_path, []).extend(k.co.x for k in curve.keyframe_points)
+    return result
 def state(o):
     return {'name': o.name, 'type': o.type, 'location': list(o.location), 'scale': list(o.scale),
-            'rotation': list(o.rotation_euler), 'vertices': len(o.data.vertices) if o.type == 'MESH' else 0}
+            'rotation': list(o.rotation_euler), 'vertices': len(o.data.vertices) if o.type == 'MESH' else 0,
+            'z_keys': z_keys(o) if frames else {}}
 at = {}
 for f in frames:
     scene.frame_set(f)
-    at[str(f)] = [state(o) for o in bpy.data.objects]
-print('RCU-BENCH ' + json.dumps({'objects': [state(o) for o in bpy.data.objects] if not frames else at[str(frames[0])],
+    at[str(f)] = [state(o) for o in scene.objects]
+print('RCU-BENCH ' + json.dumps({'objects': [state(o) for o in scene.objects] if not frames else at[str(frames[0])],
                                  'at': at, 'frame_start': scene.frame_start, 'frame_end': scene.frame_end}))
 """
 
@@ -763,7 +886,8 @@ print('RCU-BENCH ' + json.dumps({'objects': [state(o) for o in bpy.data.objects]
 def blender_scene(path, frames=()):
     """What the .blend holds, read by Blender itself without a window, its settings, add-ons or the network."""
     probe = BLENDER_PROBE.replace("FRAMES", repr(list(frames)))
-    out = subprocess.run([BLENDER, "-b", "--factory-startup", "--offline-mode", "-noaudio", path, "--python-expr", probe],
+    out = subprocess.run([BLENDER, "-b", "--factory-startup", "--offline-mode", "--disable-autoexec", "-noaudio",
+                          path, "--python-expr", probe],
                          capture_output=True, text=True, timeout=120)
     for line in out.stdout.splitlines():
         if line.startswith("RCU-BENCH "):
@@ -776,13 +900,18 @@ def blender_objects(path):
 
 
 def blender_launch(run, task):
-    """A Blender of the run's own with factory settings: the default scene with its cube, and no file of the
-    person's open in it (Blender holds one file per process)."""
-    return ["open", "-na", "Blender", "--args", "--factory-startup"]
+    profile = os.path.join(run.root, "blender-profile")
+    command = ["open", "-na", "Blender"]
+    for kind in ("RESOURCES", "CONFIG", "SCRIPTS", "EXTENSIONS", "DATAFILES"):
+        folder = os.path.join(profile, kind.lower()) if kind != "RESOURCES" else profile
+        os.makedirs(folder, exist_ok=True)
+        command.extend(["--env", f"BLENDER_USER_{kind}={folder}"])
+    return command + ["--args", "--factory-startup", "--offline-mode", "--disable-autoexec",
+                      "--", blender_marker(run, task)]
 
 
 def blender_marker(run, task):
-    return "--factory-startup"
+    return "rcu-blender-" + run.config["run_id"]
 
 
 def blender_goal(run, task):
@@ -833,6 +962,9 @@ def blender_keys_verify(run, task):
     first, middle, last = cube(1), cube(24), cube(48)
     if first is None:
         return False, "no cube in the file"
+    for prop in ("location", "rotation_euler"):
+        if not {1, 48}.issubset(first["z_keys"].get(prop, [])):
+            problems.append(f"missing Z {prop} keys at frames 1 and 48")
     if any(abs(v) > 0.01 for v in first["location"]):
         problems.append(f"at frame 1 the cube is at {[round(v, 2) for v in first['location']]}")
     if any(abs(v) > 0.01 for v in first["rotation"]):
@@ -859,7 +991,6 @@ def intellij_options():
                  ("lightEdit.xml", "other.xml", "recentProjects.xml", "window.state.xml", "trusted-paths.xml"))
 
 
-# RCU 3.0 Primary 5-Archetype Suite (stock macOS apps + rcu-bench canvas; seeded, offline, script-verified) ---------
 
 def run_seed(run):
     return int(run.config.get("seed", 1))
@@ -941,14 +1072,7 @@ def form_grid_goal(run, task):
 
 
 def form_grid_verify(run, task):
-    path = os.path.join(run.out(task.id), "submission.json")
-    if not os.path.exists(path):
-        return False, "no submission.json"
-    with open(path) as f:
-        records = [json.loads(line) for line in f if line.strip()]
-    if not records:
-        return False, "empty submission.json"
-    got = records[-1]
+    got = single_submission(run, task)
     exp, _ = form_grid_expected(run_seed(run))
     problems = []
     for k, v in exp.items():
@@ -1004,16 +1128,10 @@ def cross_transfer_goal(run, task):
 def cross_transfer_verify(run, task):
     exp = cross_transfer_expected(run_seed(run))
     problems = []
-    sub_path = os.path.join(run.out(task.id), "submission.json")
-    if not os.path.exists(sub_path):
-        problems.append("no submission.json")
-    else:
-        with open(sub_path) as f:
-            recs = [json.loads(l) for l in f if l.strip()]
-        got = recs[-1] if recs else {}
-        for k, v in exp.items():
-            if str(got.get(k, "")).strip() != v:
-                problems.append(f"form {k}={got.get(k)!r}, expected {v!r}")
+    got = single_submission(run, task)
+    for k, v in exp.items():
+        if str(got.get(k, "")).strip() != v:
+            problems.append(f"form {k}={got.get(k)!r}, expected {v!r}")
     receipt_path = os.path.join(run.out(task.id), "receipt.txt")
     if not os.path.exists(receipt_path):
         problems.append("no receipt.txt")
@@ -1064,7 +1182,7 @@ def textedit_files_verify(run, task):
                 if any(b for ch, b in zip(p["text"], p["bold"]) if not ch.isspace()):
                     problems.append(f"rtf line {idx} should not be bold")
 
-    ok_pdf, note_pdf = checks.check_pdf(os.path.join(out, "notes.pdf"))
+    ok_pdf, note_pdf = checks.check_pdf(os.path.join(out, "notes.pdf"), want)
     if not ok_pdf:
         problems.append(note_pdf)
 
@@ -1079,141 +1197,15 @@ def textedit_files_verify(run, task):
     return not problems, "; ".join(problems) or f"rtf (bold line 1) + {note_pdf} + txt verified"
 
 
-# A5: canvas-scene (original geometric scene + seeded regions on rcu-bench canvas)
-
-def canvas_scene_spec(seed):
-    import math
-    s = seed % 5
-    sq_cx, sq_cy, sq_h = 92 + s * 3, 138, 38
-    sq = [(sq_cx - sq_h, sq_cy - sq_h), (sq_cx + sq_h, sq_cy - sq_h),
-          (sq_cx + sq_h, sq_cy + sq_h), (sq_cx - sq_h, sq_cy + sq_h), (sq_cx - sq_h, sq_cy - sq_h)]
-    ci_cx, ci_cy, ci_r = 240, 138 + s * 2, 40
-    ci = [(ci_cx + ci_r * math.cos(2 * math.pi * i / 36), ci_cy + ci_r * math.sin(2 * math.pi * i / 36))
-          for i in range(37)]
-    tr_cx, tr_cy, tr_r = 386 - s * 3, 144, 42
-    tr = [(tr_cx + tr_r * math.cos(-math.pi / 2 + 2 * math.pi * i / 3),
-           tr_cy + tr_r * math.sin(-math.pi / 2 + 2 * math.pi * i / 3)) for i in range(4)]
-    base = [(56, 290 + s * 2), (424, 290 + s * 2)]
-    regions = [
-        {"id": "r1", "polygon": [(70, 210), (130, 210), (130, 260), (70, 260)], "seed": (100, 235)},
-        {"id": "r2", "polygon": [(210, 210), (270, 210), (270, 260), (210, 260)], "seed": (240, 235)},
-        {"id": "r3", "polygon": [(350, 210), (410, 210), (410, 260), (350, 260)], "seed": (380, 235)},
-    ]
-    return {"shapes": {"square": [sq], "circle": [ci], "triangle": [tr], "baseline": [base]},
-            "regions": regions, "tolerance": 4.0, "seed": seed}
-
-
-def canvas_scene_setup(run, task):
-    spec = canvas_scene_spec(run_seed(run))
-    with open(os.path.join(run.out(task.id), "spec.json"), "w") as f:
-        json.dump(spec, f, indent=1)
-
-
-def canvas_scene_goal(run, task):
-    out = run.out(task.id)
-    seed = run_seed(run)
-    return (f"The rcu-bench canvas window (seed {seed}) shows four grey geometric shapes (square, circle, triangle, "
-            f"and horizontal baseline) plus three red regions; only AXGroup \"Canvas\" is accessible. "
-            f"Trace all four geometric shapes within 4 pt (recorded to {out}/scene.events.jsonl) and click inside "
-            f"each of the three red regions (recorded to {out}/regions.events.jsonl).")
-
-
-def _rcu_bench_binary():
-    here = os.path.dirname(os.path.abspath(__file__))
-    repo = os.path.dirname(os.path.dirname(here))
-    for cand in (os.path.join(repo, ".build", "release", "rcu-bench"),
-                 os.path.join(repo, ".build", "out", "Products", "Release", "rcu-bench")):
-        if os.access(cand, os.X_OK):
-            return cand
-    return None
-
-
-def canvas_scene_verify(run, task):
-    out = run.out(task.id)
-    seed = run_seed(run)
-    spec_path = os.path.join(out, "spec.json")
-    spec = json.load(open(spec_path)) if os.path.exists(spec_path) else canvas_scene_spec(seed)
-    problems = []
-
-    scene_path = os.path.join(out, "scene.events.jsonl")
-    reg_path = os.path.join(out, "regions.events.jsonl")
-    if not os.path.exists(scene_path):
-        problems.append("no scene.events.jsonl")
-    if not os.path.exists(reg_path):
-        problems.append("no regions.events.jsonl")
-    if problems:
-        return False, "; ".join(problems)
-
-    scene_events = [json.loads(l) for l in open(scene_path) if l.strip()]
-    reg_events = [json.loads(l) for l in open(reg_path) if l.strip()]
-    # Live `rcu-bench surface` recordings begin with a `ready` event; score via authoritative `rcu-bench score` if built.
-    is_live_surface = any(e.get("kind") == "ready" for e in scene_events) and any(e.get("kind") == "ready" for e in reg_events)
-    bench_bin = _rcu_bench_binary() if is_live_surface else None
-    if bench_bin:
-        notes = []
-        for kind, path in (("scene", scene_path), ("regions", reg_path)):
-            res = subprocess.run([bench_bin, "score", path, "--task", kind, "--level", "1", "--seed", str(seed)],
-                                 capture_output=True, text=True)
-            line = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr).strip() else "no output"
-            if res.returncode != 0 or not line.lower().startswith("pass"):
-                problems.append(f"{kind}: {line}")
-            else:
-                notes.append(f"{kind}: {line}")
-        return not problems, "; ".join(problems) if problems else "; ".join(notes)
-
-    strokes, cur = [], None
-    for e in scene_events:
-        k = e.get("kind")
-        if k == "down":
-            cur = [(e["x"], e["y"])]
-        elif k == "drag" and cur is not None:
-            cur.append((e["x"], e["y"]))
-        elif k == "up" and cur is not None:
-            cur.append((e["x"], e["y"]))
-            strokes.append(cur)
-            cur = None
-    if cur:
-        strokes.append(cur)
-    target_shapes = list(spec["shapes"].values())
-    sc = checks.score_canvas_strokes(target_shapes, strokes, tolerance=spec.get("tolerance", 4.0))
-    if sc["f1"] < 0.85:
-        problems.append(f"scene f1 {sc['f1']:.2f} < 0.85")
-    if sc["min_shape_cov"] < 0.80:
-        problems.append(f"min shape coverage {sc['min_shape_cov']:.2f} < 0.80")
-
-    downs = [(e["x"], e["y"]) for e in reg_events if e.get("kind") == "down" and "x" in e and "y" in e]
-    hit_ids = set()
-    for px, py in downs:
-        for reg in spec["regions"]:
-            if checks.point_in_polygon(px, py, reg["polygon"]):
-                hit_ids.add(reg["id"])
-    total = len(spec["regions"])
-    if len(hit_ids) < total:
-        problems.append(f"regions hit {len(hit_ids)}/{total}")
-    if len(downs) > total * 2:
-        problems.append(f"too many region clicks ({len(downs)} > {total * 2})")
-
-    return not problems, "; ".join(problems) or "scene F1>=0.85 + all 3 regions hit"
-
-
-def blender_settings():
-    """Installed Blender version config files that opening or saving a scene changes."""
-    import glob
-    folders = sorted(glob.glob(os.path.expanduser("~/Library/Application Support/Blender/*/config")))
-    if not folders:
-        return ()
-    return tuple(os.path.join(folder, name)
-                 for folder in folders
-                 for name in ("recent-files.txt", "bookmarks.txt", "userpref.blend"))
-
-
-RCU3_PRIMARY = ("preview-menu", "form-grid", "cross-transfer", "textedit-files", "canvas-scene")
+RCU3_PRIMARY = ("preview-menu", "form-grid", "cross-transfer", "textedit-files", "krita-layers")
 
 INTELLIJ_SETTINGS = intellij_options()
 KRITA_SETTINGS = ("~/Library/Preferences/kritarc", "~/Library/Preferences/kritadisplayrc")
-BLENDER_SETTINGS = blender_settings()
 
 TASKS = [
+    Task("numbers-formulas", "Numbers", "com.apple.iWork.Numbers", "AppKit",
+         "Edit spreadsheet formulas, change an input and export XLSX",
+         numbers_task.goal, numbers_task.setup, numbers_task.verify, default=False, archetype="A2"),
     Task("preview-menu", "Preview", "com.apple.Preview", "AppKit",
          "AppKit menus, flip/rotate, Adjust Size dialog, PNG export",
          preview_menu_goal, preview_menu_setup, preview_menu_verify, default=False,
@@ -1230,10 +1222,6 @@ TASKS = [
          "rich text bold line 1, Save RTF, Export PDF, Make Plain Text, Save As TXT",
          textedit_files_goal, None, textedit_files_verify, default=False,
          archetype="A4"),
-    Task("canvas-scene", "rcu-bench", "com.ras.rcu-bench", "AppKit (custom canvas)",
-         "original geometric scene drawing + seeded region clicks on zero-AX canvas",
-         canvas_scene_goal, canvas_scene_setup, canvas_scene_verify, default=False,
-         archetype="A5"),
     Task("krita-transform", "krita", "org.krita", "Qt", "Qt menus and dialogs, image size dialog, export dialog",
          krita_transform_goal, krita_transform_setup, krita_transform_verify,
          settings=KRITA_SETTINGS, domains=("org.krita",), archetype="A1"),
@@ -1282,11 +1270,11 @@ TASKS = [
          allow=("send",), page="advanced", archetype="A2"),
     Task("blender-scene", "Blender", "org.blenderfoundation.blender", "custom (OpenGL/Metal)",
          "a UI drawn without accessibility: menus, outliner, numeric fields", blender_goal, None, blender_verify,
-         settings=BLENDER_SETTINGS, launch=blender_launch, marker=blender_marker, allow=("delete",),
+         launch=blender_launch, marker=blender_marker, allow=("delete",),
          archetype="A5"),
     Task("blender-keys", "Blender", "org.blenderfoundation.blender", "custom (OpenGL/Metal)",
          "a timeline without accessibility: frames, keyframes, transform fields", blender_keys_goal, None,
-         blender_keys_verify, default=False, settings=BLENDER_SETTINGS, launch=blender_launch, marker=blender_marker,
+         blender_keys_verify, default=False, launch=blender_launch, marker=blender_marker,
          allow=("discard",), archetype="A5"),
 ]
 

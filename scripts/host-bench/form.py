@@ -192,7 +192,9 @@ def serve(run, port):
             if task is None:
                 self._send(404, "not found")
                 return
-            os.makedirs(run.out(task), exist_ok=True)
+            if run.halted or run.active() != task:
+                self._send(409, "No active attempt for this form.")
+                return
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length)
             kind = self.headers.get("Content-Type", "")
@@ -211,9 +213,15 @@ def serve(run, port):
             else:
                 fields = urllib.parse.parse_qs(body.decode(), keep_blank_values=True)
                 record = {k: v[-1] for k, v in fields.items()}
-            with open(os.path.join(run.out(task), "submission.json"), "a") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
-            self._send(200, THANKS)
+            with run.evaluation():
+                active = not run.halted and run.active() == task
+                if active:
+                    with open(os.path.join(run.out(task), "submission.json"), "a") as f:
+                        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if active:
+                self._send(200, THANKS)
+            else:
+                self._send(409, "The attempt has ended.")
 
         def log_message(self, *args):
             pass

@@ -8,7 +8,7 @@
     {
       "name": "ras-computer-use",
       "source": "./plugin/ras-computer-use",
-      "description": "Fast, zero-key macOS computer use for Claude Code and Codex: inspect apps via accessibility + Vision and run multi-step PlanDSL 2.0 programs in the background."
+      "description": "Use macOS apps through one live window at a time. Move the real cursor, send short gestures and see each result. Human input stops the turn."
     }
   ]
 }

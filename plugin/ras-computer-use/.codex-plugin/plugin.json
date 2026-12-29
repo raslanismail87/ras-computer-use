@@ -1,7 +1,7 @@
 {
   "name": "ras-computer-use",
-  "version": "0.2.0",
-  "description": "Fast, zero-key macOS computer use: inspect apps via accessibility + on-device Vision OCR/marks (`look`) and drive multi-step PlanDSL 2.0 programs (`act`) on background windows without moving the cursor or stealing focus.",
+  "version": "1.0.0",
+  "description": "Use macOS apps through one live window at a time. Move the real cursor, send short gestures and see each result. Human input stops the turn.",
   "author": {
     "name": "Raslan Ismail"
   },
@@ -9,7 +9,7 @@
   "mcpServers": "./mcp.json",
   "interface": {
     "displayName": "Ras Computer Use",
-    "shortDescription": "Zero-key background macOS app automation",
+    "shortDescription": "Visible macOS control with instant handover",
     "developerName": "Raslan Ismail",
     "category": "Productivity"
   }

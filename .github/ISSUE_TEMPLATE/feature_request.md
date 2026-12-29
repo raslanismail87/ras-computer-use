@@ -6,7 +6,7 @@ labels: enhancement
 
 **What you want to do**
 
-<!-- The task, in the words you would give `do`. -->
+<!-- Describe the task and what a good result would look like. -->
 
 **Where it fails today**
 

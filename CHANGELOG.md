@@ -2,25 +2,31 @@
 
 ## Unreleased
 
-### Added
+- The model and harness decide when to continue after external input. Interrupted turns report
+  the cause and discard the old frame. A fresh observation works in the same session.
+- Follow identified drag destinations during contact. Added opt-in visual tracking and exact label searches during edge scrolling.
+- Preserve supplied bends in continuous strokes, limit spatial gaps and check nested scrolling in smaller increments.
+- Added hover waypoints, local change waits, an independent pointer benchmark and a separate native Computer comparison route.
 
-- **Wave 4.5 Studio-Grade Polish & Cross-Toolkit Reliability:**
-  - **High-recall ANE OCR, Swing/Electron `>256`-char paste readback & drop-shadow-safe small-canvas detection:** Lowers `OCR.makeTextRequest` `minimumTextHeight` to `0.0035` and defaults `OCR.recognize` (and `MacDesktop.ocr` / `locatePopupItem`) to Apple Neural Engine `.accurate` mode for tight `11–12 pt` UI button and layer-row boxes; falls back to `kAXValueAttribute` UTF-16 length when `kAXNumberOfCharactersAttribute` is absent and retains a 512-char prefix in `MacDesktop.textReading` so `>256`-char pastes on Swing/Electron never trigger false `.notDelivered` duplicate pastes; skips a 3 px drop-shadow margin around candidate sheets in `VisionPerception.detectSheetViaBorderProjection`.
-  - **Parenthesized `PlanDSL` conditions, opaque-popup `act` `cmd+a` & session-verified `done: file` idempotence:** Supports balanced grouping parentheses `(cond1 or cond2) and cond3` and `!(…)` in `PlanDSL` conditions (preserving `!check`/`!changed` rejection, taint checks, and serialization round-trips); permits explicit `act` `cmd+a` inside opaque zero-textfield floating popups and coordinate/mark-clicked non-AX controls while keeping normal unfocused AX form windows protected; tracks verified same-session writes on `TaskEngine` so follow-up `act` `done: file` checks accept unchanged non-empty no-op re-saves while keeping pre-existing files and `do` mode strictly verified.
-  - **Peripheral docker exclusion in `look` canvas auto-framing:** Includes non-interactive docked chrome (`AXToolbar`, `AXTabGroup`, `AXTable`, `AXOutline`) and edge-hugging peripheral `AXScrollArea`/`AXGroup` panels that do not cover the window center (tiled for `detectCanvasFrame`'s compact-AX filter) in `look`'s exclusion frames so bright docker previews cannot distract `canvas_rect: "auto"`.
-- **Wave 4.4 Cross-Toolkit Burn-Down & `AppAtlas` Macro Execution:**
-  - **Live daemon app discovery, cold-window draw settle & popup compositing:** Pumps `CFRunLoopRunInMode` and merges live `CGWindowListCopyWindowInfo` PIDs + `CFBundleExecutable` names in `Apps.running` so externally launched apps resolve in daemon mode; adds a bounded first-stroke `leftMouseDown` settle in `EventPoster.draw` to prevent dropped initial drag points on freshly background-activated surfaces; composites compact on-screen same-PID sibling popups onto single-window captures and lowers paper-rect detection down to `0.6%` area with viewport-fallback border stability.
-  - **Popup/slider `set`, save-panel key isolation & browser tab/launch idempotence:** Routes `set` on `AXPopUpButton`/`AXMenuButton` through `choosePopupItem` (including web `<select>` `AXMenuListPopup`/`AXMenuListOption` and keyboard prefix fallback) and adds proportional track click + bounded arrow-key adjustment for `AXSlider`; raises and focuses the save/open panel before sending `Cmd+Shift+G`; satisfies `launch`/`activate -> window "..."` immediately on pre-existing matching windows and adds bounded `cmd+t`/`cmd+n` settle + URL address-bar focus retry.
-  - **`AppAtlas` macro injection in `act` & concise `scroll`/`set` guidance:** Automatically injects referenced per-app `AppAtlas` macros (`use <name>`) during `act` parsing in MCP and CLI without overriding caller `def`/`export def` blocks or shifting caller line numbers, and documents `scroll` sign (`dy < 0` down, `dy > 0` up) and `set` popup/slider usage in `Tools.swift` and `SKILL.md`.
-- **Wave 4.3 Hybrid Vision Grounding, Smooth Pointer Physics & Clean Color Decomposition:**
-  - **Hybrid `[e#]`+`[m#]` Set-of-Marks & chromatic swatch perception:** Projects compact unlabeled interactive AX controls from `seen.refs` onto `look(overlay: "marks"|"grid+marks")` screenshots as high-contrast amber `[e#]` pill badges alongside red `[m#]` visual marks (with overlap nudging across full-window, region, and zoom captures), limits `m#` suppression to labeled or badged AX controls, and adds a fast RGB-chrominance/color-step detector in `VisionPerception.perceive` so flat mid-luma color swatches and borderless toolbar icons reliably emit `m#` candidates.
-  - **Continuous pixel scroll, drag drop-dwell & `hover` dwell physics:** Marks pixel wheel `CGEvent`s continuous (`scrollWheelEventIsContinuous = 1`) with bounded multi-tick pacing and pre-scroll hover settling for smooth trackpad scrolling and cursor-anchored zoom, adds a 1 px arrival micro-move and ~160 ms reaction-aware drop-target hover dwell to foreground non-CoreDrag drags, and extends PlanDSL `hover` with optional dwell milliseconds (`hover T [ms]`).
-  - **Zero-speckle `ReferenceDecomposer` ink-fringe filtering & 1 px under-ink seam overlap:** Strips tiny low-clearance (`clearancePx < 1.85`) anti-aliased transition speckles from color layer masks before seed emission and contour tracing while preserving genuine compact round features (such as eye pupils/buttons) and standalone minority accents, and dilates non-dark color masks (`luma >= 75`) by 1 px strictly into bordering dark-ink pixels (`workLuma < 60`) so painted fills tuck cleanly under ink strokes without bleeding across adjacent bright colors.
-- **Wave 4.2 Accuracy-First & Speed Architecture:**
-  - **Inset closed-shape area-fill compiler (`fill=<diameter>` & `$refN:layer_k:fill`):** Compiles closed shapes and decomposed color layers (raised from 8 to 48 contour loops per layer in `ReferenceDecomposer`) with even-odd hole preservation into zero-bloat inset perimeter strokes, clearance-sized pressure-tapered acute-corner medial spines, and slope-adjusted serpentine (boustrophedon) interior scanlines, plus dab-safe straight-line pacing (`maxFastStraightStepPt = 18.0` pt) on standalone 2-point lines and fills.
-  - **Polarity-safe `CanvasFrame` border guard & on-device `VisualComparison`:** Masks interior canvas pixels in `VisionPerception.extractBorderHash` and refreshes border fingerprints (`refreshCanvasBorder`) after canvas draw/click/drag steps so painting dark colors edge-to-edge never trips false `canvas frame changed` aborts while pan/zoom still invalidates immediately. Adds zero-key Apple Silicon visual fidelity comparison (`128×128` 8×8 SSIM + `±1 px` Sobel edge F1 + `3×3` regional CIELAB ΔE2000) exposed via `look(compare: "/abs/path.png")`, CLI `rcu look --compare`, and PlanDSL `visual_match [T] "/abs/path.png" [min=0.80]`.
-  - **Vision-OCR-first sibling popup targeting & cold-Electron AX grace:** Locates sibling popup dialog rows (such as Qt `AXComboBox` popups) via on-device Vision OCR (`locatePopupItem`) before inset visible-sibling fallback, replaces fixed sleeps in `choosePopupItem` with bounded event-driven waits (`waitPopupClosed`), strictly routes non-editable `AXComboBox` `set` actions through popup selection with mismatch failure, and extends cold-Electron `AXManualAccessibility` grace to `1.2 s` (`2.0 s` initial deadline, 18 attempts) before `AXEnhancedUserInterface` escalation.
-  - **Tier-0 deterministic safe selector healing & local judge parity:** Adds `<0.1 ms` zero-token `HealPolicy.deterministicMatch` (strictly unique compound-word whitespace folding and German/Nordic ASCII transliteration) ahead of `CandidateHealer` under `act(heal: "safe")`, introduces a `2.8 s` first-call cold deadline in `LocalFoundationJudge`, and aligns CLI `rcu ask` with `JudgeFactory.makeJudge` offline local-judge routing.
+- Added adaptive waits and optional `wait_for` conditions for dialogs, menus, windows and text focus.
+- Recheck editor identity after clicks and Tab. Stopped actions now distinguish input stages and preserve evidence.
+- Search native controls and locally recognized words together. Uncertain readings appear as visual hints.
+- Capture close-ups at native resolution and add `keep_zoom` for repeated edits.
+- Added live checks for mixed toolbars, stale focus and delayed sheets. Benchmark attempts now have
+  independent results, stricter output checks and a native Numbers workload.
+
+## 1.0.0
+
+- Replaced the previous engine with a single foreground session shared by MCP and the JSON CLI.
+  One frame binds controls, menu choices, windows and pixels to the last observation.
+- Added real pointer motion with precision-dependent travel, corner-aware continuous drags and
+  prompt release of held input when the user intervenes, including during a batch.
+- Added focused field replacement, exact text readback, local search and magnified views.
+  Returned pictures report approximate visible changes without claiming task success.
+- Removed the classic tools, DSL, background injection, app service, hosted model clients,
+  learned procedures and program replay. Existing clients must migrate to `use`.
+- Added an opt-in takeover probe and updated the independent benchmarks. See the
+  [audit and measurements](docs/live.md).
 
 ## 0.2.0
 

@@ -5,6 +5,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import unicodedata
 import zipfile
 import zlib
 import xml.etree.ElementTree as ET
@@ -12,8 +13,8 @@ import xml.etree.ElementTree as ET
 
 # Pictures ---------------------------------------------------------------------------------------------------------
 
-def write_png(path, width, height, pixel):
-    """Writes an 8-bit RGB PNG; `pixel(x, y)` gives (r, g, b)."""
+def write_png(path, width, height, pixel, *, alpha=False):
+    """Writes an 8-bit RGB or RGBA PNG."""
     raw = bytearray()
     for y in range(height):
         raw.append(0)
@@ -24,7 +25,7 @@ def write_png(path, width, height, pixel):
         body = kind + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
 
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6 if alpha else 2, 0, 0, 0))
     png += chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
     with open(path, "wb") as f:
         f.write(png)
@@ -66,6 +67,12 @@ class Picture:
         i = self._offset + row * self._stride + x * self._step
         b, g, r = self._data[i], self._data[i + 1], self._data[i + 2]
         return r, g, b
+
+    def alpha(self, x, y):
+        if self._step == 3:
+            return 255
+        row = y if self._top_down else self.height - 1 - y
+        return self._data[self._offset + row * self._stride + x * 4 + 3]
 
     def at(self, fx, fy):
         """The pixel at a fraction of the width and height."""
@@ -448,8 +455,7 @@ def write_simple_rtf(path, text_lines, bold_first=False):
         f.write("".join(parts))
 
 
-def check_pdf(path):
-    """Validates basic PDF structure without external libraries: header, trailer, >=1 page."""
+def check_pdf(path, expected_lines):
     if not os.path.exists(path):
         return False, f"no {os.path.basename(path)}"
     with open(path, "rb") as f:
@@ -460,82 +466,16 @@ def check_pdf(path):
         return False, "missing %PDF- header"
     if b"%%EOF" not in data[-256:]:
         return False, "missing %%EOF trailer"
-    pages = re.findall(rb"/Type\s*/Page(?!s)\b", data)
-    if not pages:
-        return False, "no /Type /Page object found"
-    return True, f"valid pdf ({len(data)} B, {len(pages)} page(s))"
-
-
-def point_in_polygon(px, py, polygon):
-    """Ray-casting point-in-polygon check (polygon = list of (x, y) tuples)."""
-    if len(polygon) < 3:
-        return False
-    inside = False
-    j = len(polygon) - 1
-    for i in range(len(polygon)):
-        ax, ay = polygon[i]
-        bx, by = polygon[j]
-        if (ay > py) != (by > py):
-            x_int = (bx - ax) * (py - ay) / (by - ay) + ax
-            if px < x_int:
-                inside = not inside
-        j = i
-    return inside
-
-
-def dist_to_segment(px, py, ax, ay, bx, by):
-    dx, dy = bx - ax, by - ay
-    d2 = dx * dx + dy * dy
-    if d2 <= 1e-12:
-        return ((px - ax) ** 2 + (py - ay) ** 2) ** 0.5
-    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / d2))
-    qx, qy = ax + t * dx, ay + t * dy
-    return ((px - qx) ** 2 + (py - qy) ** 2) ** 0.5
-
-
-def score_canvas_strokes(target_polylines, ink_strokes, tolerance=4.0):
-    """Pure-Python equivalent of BenchScoring scene F1 & per-shape coverage."""
-    def resample(lines, spacing=2.0):
-        pts = []
-        for line in lines:
-            if not line:
-                continue
-            pts.append(line[0])
-            for (ax, ay), (bx, by) in zip(line, line[1:]):
-                seg = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
-                if seg <= 0:
-                    continue
-                n = max(1, int(seg / spacing))
-                for k in range(1, n + 1):
-                    pts.append((ax + (bx - ax) * k / n, ay + (by - ay) * k / n))
-        return pts
-
-    def dist_to_lines(px, py, lines):
-        best = 1e9
-        for line in lines:
-            if len(line) == 1:
-                d = ((px - line[0][0]) ** 2 + (py - line[0][1]) ** 2) ** 0.5
-                if d < best:
-                    best = d
-            for (ax, ay), (bx, by) in zip(line, line[1:]):
-                d = dist_to_segment(px, py, ax, ay, bx, by)
-                if d < best:
-                    best = d
-        return best
-
-    all_target = [line for shape in target_polylines for line in shape]
-    t_pts = resample(all_target)
-    i_pts = resample(ink_strokes)
-    if not t_pts or not i_pts:
-        return {"f1": 0.0, "coverage": 0.0, "precision": 0.0, "min_shape_cov": 0.0}
-    cov = sum(1 for x, y in t_pts if dist_to_lines(x, y, ink_strokes) <= tolerance) / len(t_pts)
-    prec = sum(1 for x, y in i_pts if dist_to_lines(x, y, all_target) <= tolerance) / len(i_pts)
-    f1 = (2 * cov * prec / (cov + prec)) if (cov + prec) > 0 else 0.0
-    shape_covs = []
-    for shape in target_polylines:
-        sp = resample(shape)
-        if not sp:
-            shape_covs.append(0.0)
-        else:
-            shape_covs.append(sum(1 for x, y in sp if dist_to_lines(x, y, ink_strokes) <= tolerance) / len(sp))
-    return {"f1": f1, "coverage": cov, "precision": prec, "min_shape_cov": min(shape_covs) if shape_covs else 0.0}
+    script = """
+import PDFKit
+guard let document = PDFDocument(url: URL(fileURLWithPath: CommandLine.arguments[1])),
+      !document.isLocked, document.pageCount == 1, let text = document.string else { exit(1) }
+print(text)
+"""
+    out = subprocess.run(["/usr/bin/swift", "-", path], input=script, capture_output=True, text=True, timeout=30)
+    if out.returncode:
+        return False, "could not read a single-page PDF with PDFKit"
+    actual = [line.strip() for line in unicodedata.normalize("NFKC", out.stdout).splitlines() if line.strip()]
+    if actual != expected_lines:
+        return False, "PDF text differs from the requested lines"
+    return True, "PDF text verified"

@@ -12,9 +12,9 @@ make plugin
 claude plugin validate plugin/ras-computer-use
 ```
 
-`make plugin` builds the Apple silicon (`arm64`) binary in `plugin/ras-computer-use/libexec/rcu`. `make app` builds the
-Apple silicon `.accessory` bundle in `build/RCU.app` (pass `APP_SIGN_ID=...` from the shell for Apple Development /
-Developer ID signing; never commit signing identities or hashes). Both are build products and must not be committed.
+`make plugin` builds the Apple silicon (`arm64`) binary in `plugin/ras-computer-use/libexec/rcu`.
+Pass `APP_SIGN_ID=...` from the shell for Apple Development or Developer ID signing.
+Never commit signing identities, hashes or build products.
 Hosts that cache plugin files need their installed copy refreshed after rebuilding.
 
 `scripts/host-bench` measures the engine across apps of different toolkits with a model as the host
@@ -25,18 +25,24 @@ settings. After changing a verifier, run `python3 -I scripts/host-bench/selftest
 ## Module boundaries
 
 - `RCUCore`: platform-free types and task execution. Foundation only; no AppKit, ScreenCaptureKit or networking.
-  External services are accessed through `DesktopIO`, `Planner` and `Judge`.
+  The host decides the next turn. Desktop operations go through `DesktopIO`.
 - `RCUMac`: macOS accessibility, capture, OCR, apps and input.
-- `RCUModels`: model clients, provider routing, secrets and telemetry.
+- `RCUModels`: existing policy configuration through `Secrets`.
 - `RCUServer`: MCP transport, tool schemas and handlers.
 - `rcu`: CLI and composition of concrete implementations.
 - `RCUBench` and `rcu-bench`: the pointer benchmark ([docs/benchmark.md](docs/benchmark.md)). Seeded tasks and scoring
   are platform-free; the executable drives the `rcu` binary from outside and never links the engine's concrete parts.
 
+## Creative freedom
+
+- Choose the approach that best achieves the user's goal. Experiment with new tools, interaction models and
+  architectures. Treat the current implementation as a starting point.
+- Use generated drawing paths, reference tracing, custom gestures, app-specific workflows and scripted sequences
+  when they help. Reuse useful steps and adapt them to the live interface.
+- Keep benchmark answers and hidden fixture data out of the engine. Judge creative work by the requested result.
+
 ## Development rules
 
-- Keep the engine general-purpose. Plan from the current observation; do not add app-specific workflows or scripted
-  task sequences. Only verified learned skills may reuse steps, with live guards.
 - Use Swift 6 strict concurrency. Confine C-callback state to dedicated `@unchecked Sendable` classes.
 - Use event-driven, explicitly bounded waits. Do not add fixed sleeps to engine code; input pacing is the exception.
 - Keep comments focused on non-obvious constraints. Use Swift Testing and synthetic data for regression tests.
@@ -54,6 +60,14 @@ settings. After changing a verifier, run `python3 -I scripts/host-bench/selftest
 
 ## Preserve these guarantees
 
+The current engine has one foreground tool. Keep the rules below for retired features such as planning,
+background delivery and skill replay if those features return. See [docs/live.md](docs/live.md) for the migration.
+
+- Arm the takeover monitor before activation and keep it through the last valid frame. A foreign event
+  invalidates the frame, cancels remaining actions and releases held buttons and modifiers.
+  Once the desktop is idle, an authorized task may continue automatically from a fresh observation.
+  Check what took effect first and respect any explicit pause or stop.
+- Use the real pointer and the current picture's coordinates. Never replay uncertain input automatically.
 - Every UI-driving tool call holds the `DesktopLease` and runs under an `OperationContext`. Cancellation or deadline
   expiry revokes its signal; only key/button releases and the hand-back of a background app (`settle`) may follow.
   Release the lease only after mutations stop.
@@ -97,9 +111,8 @@ settings. After changing a verifier, run `python3 -I scripts/host-bench/selftest
   was pressed: formatting is read from the text. Text in an editor still open in a table cell is not yet the table's.
   The planner cannot certify its own work: a planned check that shows only a window, element or focus, or text the
   run typed itself, needs the screen to show the goal's result, and a judge that cannot answer leaves it unverified.
-- Admit plans before ranking them. Reject malformed programs, unsupported expressions and unmet goal requirements.
-  Plan only visible controls, except standard file panels; use continuation rounds for newly opened UI.
-- Only verified runs may teach or promote skills. Replays must guard targets against live UI and preserve the full
-  sequence of successful rounds. Failed procedures must not be offered again during the same run.
+- Reject malformed programs, unsupported expressions and unmet goal requirements. Plans may anticipate
+  controls that appear later. Verify each target against the live interface before acting.
+- Learn from experiments and failures. Verify a procedure before promoting it as a reusable skill.
 - Bound provider calls and honor rate-limit delays within the operation deadline. Provider failure is not visual
   evidence. Preserve tool schemas and complete results when work continues as a background job.

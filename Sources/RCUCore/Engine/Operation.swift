@@ -1,11 +1,17 @@
 import Foundation
 
+package enum InputInterruption: String, Sendable {
+    case externalInput = "external_input"
+    case monitorLost = "monitor_lost"
+}
+
 /// One operation's permission to change the desktop. Revoking it (cancellation, an expired deadline) refuses every later
 /// mutation of that operation, including native work that is already queued; only releases of held keys and buttons
 /// still go out. Mutations in progress are counted so ownership is handed on only once they have stopped.
 public final class OperationSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var reason: String?
+    private var inputInterruption: InputInterruption?
     private var active = 0
     private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var revocationWaiters: [UUID: @Sendable () -> Void] = [:]
@@ -14,11 +20,19 @@ public final class OperationSignal: @unchecked Sendable {
 
     public var isRevoked: Bool { lock.withLock { reason != nil } }
     public var revocationReason: String? { lock.withLock { reason } }
+    package var interruption: InputInterruption? { lock.withLock { inputInterruption } }
     public var activeMutations: Int { lock.withLock { active } }
 
     public func revoke(_ why: String) {
+        revoke(why, interruption: nil)
+    }
+
+    package func revoke(_ why: String, interruption: InputInterruption?) {
         let callbacks: [@Sendable () -> Void] = lock.withLock {
-            if reason == nil { reason = why }
+            if reason == nil {
+                reason = why
+                inputInterruption = interruption
+            }
             defer { revocationWaiters.removeAll() }
             return Array(revocationWaiters.values)
         }
@@ -63,6 +77,13 @@ public final class OperationSignal: @unchecked Sendable {
         return try await body()
     }
 
+    public func post(_ event: () -> Void) throws {
+        try lock.withLock {
+            if let reason { throw DesktopError.cancelled(reason) }
+            event()
+        }
+    }
+
     public func begin() throws {
         try lock.withLock {
             if let reason { throw DesktopError.cancelled(reason) }
@@ -102,30 +123,21 @@ public final class OperationSignal: @unchecked Sendable {
 /// The identity and mutation permission of one tool call or goal, visible to native code through a task local.
 public final class OperationContext: Sendable {
     public let id: String
-    /// Strictly monotonic generation used by `Stage` to discard late events after this operation finishes.
-    public let generation: UInt64
     public let signal: OperationSignal
-    /// Enforces `AttentionPolicy` and `AttentionBudget` across native side effects of this operation.
-    public let attention: AttentionGate
-    /// File states when the operation started watching them: a file check is satisfied only by a write after that.
-    public let files = FileBaselines()
-    /// Every model request the operation started, each with one terminal outcome.
-    public let requests = RequestLedger()
+    package let deadlineUptime: Double?
 
     @TaskLocal public static var current: OperationContext?
 
-    public init(id: String = "op-" + UUID().uuidString.prefix(8).lowercased(),
-                signal: OperationSignal = OperationSignal(),
-                attention: AttentionGate = AttentionGate(),
-                generation: UInt64 = StageHub.shared.allocateGeneration()) {
+    public init(id: String = UUID().uuidString, signal: OperationSignal = OperationSignal(), deadlineUptime: Double? = nil) {
         self.id = id
-        self.generation = generation
         self.signal = signal
-        self.attention = attention
+        self.deadlineUptime = deadlineUptime
     }
-
     /// Throws `cancelled` when the current operation may no longer act (also when its Swift task was cancelled).
     public static func checkLive() throws {
+        if let deadline = current?.deadlineUptime, ProcessInfo.processInfo.systemUptime >= deadline {
+            current?.signal.revoke("turn deadline")
+        }
         try current?.signal.check()
         if Task.isCancelled {
             current?.signal.revoke("cancelled")
@@ -181,6 +193,7 @@ public actor DesktopLease {
     }
 
     public func acquire(_ ctx: OperationContext) async throws {
+        try ctx.signal.check()
         if let d = draining, Date().timeIntervalSince(d.since) * 1000 > Double(unavailableAfterMs) {
             throw DesktopError.timeout("the desktop is unavailable: input of an earlier operation (\(d.id)) has not stopped")
         }
@@ -190,20 +203,28 @@ public actor DesktopLease {
             try await acquireSystemLockOrRollback(ctx)
             return
         }
+        let token = ctx.signal.addRevocationWaiter { [weak self, id = ctx.id] in
+            Task { await self?.withdraw(id) }
+        }
+        defer { ctx.signal.removeRevocationWaiter(token) }
         let granted = await withTaskCancellationHandler {
             await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-                if Task.isCancelled { c.resume(returning: false) } else { queue.append((ctx.id, c)) }
+                if Task.isCancelled || ctx.signal.isRevoked { c.resume(returning: false) }
+                else { queue.append((ctx.id, c)) }
             }
         } onCancel: {
             Task { await self.withdraw(ctx.id) }
         }
         guard granted else {
+            try ctx.signal.check()
             ctx.signal.revoke("cancelled while waiting for the desktop")
             throw CancellationError()
         }
-        if Task.isCancelled {
+        if Task.isCancelled || ctx.signal.isRevoked {
+            holder = nil
+            handOn()
+            try ctx.signal.check()
             ctx.signal.revoke("cancelled")
-            await release(ctx)
             throw CancellationError()
         }
         try await acquireSystemLockOrRollback(ctx)
@@ -247,78 +268,5 @@ public actor DesktopLease {
         let next = queue.removeFirst()
         holder = next.id
         next.c.resume(returning: true)
-    }
-}
-
-/// The state of each watched file when an operation began, so its checks need a write by this operation.
-public final class FileBaselines: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stamps: [String: FileStamp?] = [:]
-
-    public init() {}
-
-    static func key(_ path: String) -> String { SafeFile.standardize(path) }
-
-    /// Records the state once; later registrations of the same path keep the first one.
-    public func register(_ path: String, _ stamp: FileStamp?) {
-        lock.withLock { if stamps[Self.key(path)] == nil { stamps[Self.key(path)] = .some(stamp) } }
-    }
-
-    /// The state recorded for a watched path (`.some(nil)`: it did not exist), or nil when it is not watched.
-    public func baseline(_ path: String) -> FileStamp?? { lock.withLock { stamps[Self.key(path)] } }
-}
-
-/// One provider request: started once, ended once with its terminal outcome, its cost when the provider reported one.
-public struct RequestAttempt: Codable, Sendable, Equatable {
-    public var id: String
-    /// The planning round that sent it (0 for requests outside planning, such as visual checks).
-    public var round: Int
-    public var purpose: String
-    public var model: String
-    public var outcome: String
-    public var latencyMs: Double
-    public var cost: Double?
-    /// What became of a successful answer: nil (used), "discarded" (another draft won) or "rejected" (unusable).
-    public var fate: String?
-}
-
-/// The operation's record of provider requests. Ending an attempt twice keeps the first outcome, so a request is
-/// never counted twice whatever path (answer, error, timeout, cancellation) finishes it.
-public final class RequestLedger: @unchecked Sendable {
-    private let lock = NSLock()
-    private var entries: [RequestAttempt] = []
-    private var open: [String: Int] = [:]
-    private var currentRound = 0
-
-    public init() {}
-
-    public var attempts: [RequestAttempt] { lock.withLock { entries } }
-    public var round: Int {
-        get { lock.withLock { currentRound } }
-        set { lock.withLock { currentRound = newValue } }
-    }
-
-    public func begin(purpose: String, model: String) -> String {
-        let id = "rq-" + UUID().uuidString.prefix(8).lowercased()
-        lock.withLock {
-            open[id] = entries.count
-            entries.append(RequestAttempt(id: id, round: currentRound, purpose: purpose, model: model, outcome: "started", latencyMs: 0))
-        }
-        return id
-    }
-
-    public func end(_ id: String, outcome: String, latencyMs: Double, cost: Double?) {
-        lock.withLock {
-            guard let i = open.removeValue(forKey: id) else { return }
-            entries[i].outcome = outcome
-            entries[i].latencyMs = latencyMs
-            entries[i].cost = cost
-        }
-    }
-
-    /// Records what became of a successful answer (a draft that lost, or one that could not be used).
-    public func mark(_ id: String?, fate: String) {
-        guard let id else { return }
-        lock.withLock { if let i = entries.firstIndex(where: { $0.id == id }) { entries[i].fate = fate } }
     }
 }

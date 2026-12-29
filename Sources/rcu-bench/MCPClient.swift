@@ -1,23 +1,9 @@
 import Foundation
 
 struct BenchConfiguration: Codable {
-    let bench: String
-    let glideEnabled: Bool
-    let kernel: String
-
-    init(environment: [String: String] = ProcessInfo.processInfo.environment) {
-        bench = environment["RCU_BENCH"] ?? "unset"
-        glideEnabled = bench != "1" && environment["CI"] == nil && environment["RCU_HUMAN_GLIDE"] != "0"
-        kernel = environment["RCU_KERNEL"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "portable"
-    }
-
-    var header: String {
-        "RCU_BENCH=\(bench) glide=\(glideEnabled ? "enabled" : "disabled") RCU_KERNEL=\(kernel)"
-    }
+    var header = "system cursor"
 }
 
-/// A long-lived `rcu mcp`, called the way a host calls it: one server for the whole run, so its warm state (the model
-/// connection, a window's capture stream, the app it keeps key) carries from one call to the next.
 final class MCPClient: @unchecked Sendable {
     struct Failure: Error, CustomStringConvertible { var description: String }
 
@@ -59,10 +45,11 @@ final class MCPClient: @unchecked Sendable {
         guard let message = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure(description: "unreadable answer") }
         if let error = message["error"] as? [String: Any] { throw Failure(description: "\(error["message"] ?? error)") }
         let result = message["result"] as? [String: Any] ?? [:]
-        if let structured = result["structuredContent"] as? [String: Any] { return (structured, ms) }
         let text = (result["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined(separator: "\n") ?? ""
-        let status = text.split(separator: "\n").first { $0.hasPrefix("status: ") }.map { String($0.dropFirst(8)) } ?? "unknown"
-        return (["status": status, "summary": text], ms)
+        var answer = result["structuredContent"] as? [String: Any] ?? [:]
+        if !text.isEmpty { answer["summary"] = text }
+        answer["isError"] = result["isError"] as? Bool == true || answer["isError"] as? Bool == true
+        return (answer, ms)
     }
 
     func close() {

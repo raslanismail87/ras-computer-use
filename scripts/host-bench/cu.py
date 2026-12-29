@@ -24,18 +24,24 @@ def main():
     except ValueError as e:
         print(f"the arguments are not valid JSON: {e}")
         sys.exit(2)
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(sock_path)
-    f = s.makefile("rwb")
-    f.write((json.dumps({"tool": tool, "args": args, "tag": os.environ.get("CU_TAG", "")}) + "\n").encode())
-    f.flush()
-    r = json.loads(f.readline())
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(45)
+        try:
+            s.connect(sock_path)
+            with s.makefile("rwb") as f:
+                f.write((json.dumps({"tool": tool, "args": args, "tag": os.environ.get("CU_TAG", "")}) + "\n").encode())
+                f.flush()
+                r = json.loads(f.readline())
+        except (OSError, ValueError) as e:
+            sys.exit(f"Bridge unavailable ({e}). Stop. Input may be partial, do not replay.")
     if tool == "__tools__":
         print(json.dumps(r, indent=1))
         return
     print(r.get("text", ""))
     for path in r.get("images", []):
         print(f"[picture saved: {path}]")
+    if r.get("halted") or r.get("refused"):
+        sys.exit(3)
 
 
 if __name__ == "__main__":

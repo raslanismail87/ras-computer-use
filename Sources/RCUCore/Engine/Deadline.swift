@@ -10,29 +10,10 @@ public enum Deadline {
     }
 
     public static func race<T: Sendable>(ms: Int, _ work: @escaping @Sendable () async -> T, fallback: @escaping @Sendable () -> T) async -> T {
-        let task = Task { await work() }
-        let cancelBox = TaskBox()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { (c: CheckedContinuation<T, Never>) in
-                let once = Once()
-                let timer = Task {
-                    try? await Task.sleep(nanoseconds: clampedNanoseconds(ms: ms))
-                    if !Task.isCancelled, once.claim() {
-                        task.cancel()
-                        c.resume(returning: fallback())
-                    }
-                }
-                cancelBox.setTimer(timer)
-                Task {
-                    let r = await task.value
-                    timer.cancel()
-                    if once.claim() { c.resume(returning: r) }
-                }
-            }
-        } onCancel: {
-            task.cancel()
-            cancelBox.cancelTimer()
-        }
+        do {
+            return try await raceThrowing(nanoseconds: clampedNanoseconds(ms: ms),
+                                          timeoutError: DesktopError.timeout("deadline"), work)
+        } catch { return fallback() }
     }
 
     /// Runs throwing async work with a hard upper bound of `nanoseconds`. Unlike `withThrowingTaskGroup`, returns
@@ -126,41 +107,4 @@ public enum Deadline {
         }
     }
 
-    private final class TaskBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var timer: Task<Void, Never>?
-        private var cancelled = false
-
-        func setTimer(_ t: Task<Void, Never>) {
-            let shouldCancel: Bool = lock.withLock {
-                if cancelled { return true }
-                timer = t
-                return false
-            }
-            if shouldCancel { t.cancel() }
-        }
-
-        func cancelTimer() {
-            let t: Task<Void, Never>? = lock.withLock {
-                cancelled = true
-                defer { timer = nil }
-                return timer
-            }
-            t?.cancel()
-        }
-    }
-
-    public final class Once: @unchecked Sendable {
-        private let lock = NSLock()
-        private var claimed = false
-        public init() {}
-        public func claim() -> Bool { lock.withLock { if claimed { return false }; claimed = true; return true } }
-    }
-
-    final class Note: @unchecked Sendable {
-        private let lock = NSLock()
-        private var text: String?
-        var value: String? { lock.withLock { text } }
-        func set(_ t: String) { lock.withLock { text = t } }
-    }
 }

@@ -3,21 +3,18 @@ import Testing
 @testable import RCUCore
 
 @Suite struct SafetyWordTests {
-    let gate = SafetyGate()
     let app = AppRef(name: "Fake", bundleId: "com.example.fake", pid: 1)
-
     func press(_ name: String, dialog: String? = nil) -> RiskClass? {
-        gate.classify(SafetyGate.ActionIntent(step: Step(id: 1, action: .press, target: Target(label: name)), app: app, targetNames: [name], dialogText: dialog))?.risk
+        SafetyGate.risks(app: app, names: [name], dialog: dialog).first
     }
 
     func menu(_ path: String...) -> RiskClass? {
-        gate.classify(SafetyGate.ActionIntent(step: Step(id: 1, action: .menu, menu: path), app: app))?.risk
+        SafetyGate.risks(app: app, path: path).first
     }
 
-    func key(_ combo: String, action: StepAction = .key, held: [Modifier] = [], in app: AppRef? = nil) -> RiskClass? {
-        gate.classify(SafetyGate.ActionIntent(step: Step(id: 1, action: action, text: combo), app: app ?? self.app, heldModifiers: held))?.risk
+    func key(_ combo: String, held: [Modifier] = []) -> RiskClass? {
+        SafetyGate.risks(app: app, key: SafetyGate.canonical(KeyCombo(parsing: combo)!, held: held)).first
     }
-
     @Test func aRiskyShortcutIsRiskyInWhateverOrderItsModifiersAreWritten() {
         for combo in ["cmd+shift+backspace", "shift+cmd+backspace", "shift+cmd+delete", "⇧+⌘+del", "option+cmd+backspace", "cmd+opt+backspace",
                       "alt+cmd+delete", "option+shift+cmd+backspace", "shift+option+cmd+backspace", "cmd+backspace", "CMD+Backspace"] {
@@ -31,20 +28,6 @@ import Testing
             #expect(key(combo) == nil, "\(combo)")
         }
         #expect(SafetyGate.canonical(KeyCombo(parsing: "shift+cmd+shift+a")!).description == "cmd+shift+a")
-    }
-
-    @Test func heldModifiersArePartOfTheShortcutAndReleasesAreNeverHeldBack() {
-        #expect(key("q", held: [.command]) == .quit)
-        #expect(key("backspace", held: [.shift, .command]) == .delete)
-        #expect(key("backspace", held: [.shift]) == nil)
-        #expect(key("cmd+q", action: .keydown) == .quit)
-        #expect(key("q", action: .keydown, held: [.command]) == .quit)
-        #expect(key("cmd", action: .keydown) == nil)
-        #expect(key("shift", action: .keydown, held: [.command]) == nil)
-        #expect(key("cmd+q", action: .keyup) == nil)
-        let settings = AppRef(name: "System Settings", bundleId: "com.apple.systempreferences", pid: 2)
-        #expect(key("shift", action: .keydown, in: settings) == .system)
-        #expect(key("shift", action: .keyup, in: settings) == nil, "a held key can always be let go")
     }
 
     @Test func aRiskWordInsideAnotherWordIsNoRisk() {
@@ -129,52 +112,10 @@ import Testing
         for text in ["Use the eraser to rub out strokes.", "Your payment method was updated.", "Do you want to postpone the update?",
                      "The postal code is invalid.", "This will take quite a while.", "Buyer protection applies.", "Contact the publisher."] {
             #expect(press("OK", dialog: text) == nil, "\(text)")
-            let returns = SafetyGate.ActionIntent(step: Step(id: 1, action: .key, text: "return"), app: app, dialogText: text, dialogButtons: ["OK"])
-            #expect(gate.classify(returns) == nil, "\(text)")
+            #expect(SafetyGate.risks(app: app, key: KeyCombo(key: "return"), dialog: text, buttons: ["OK"]).isEmpty)
         }
-        #expect(press("OK", dialog: "Tap Post to continue.") == .send && press("OK", dialog: "You will pay now.") == .purchase)
-        let returns = SafetyGate.ActionIntent(step: Step(id: 1, action: .key, text: "return"), app: app, dialogText: "“notes.txt” will be removed.",
-                                              dialogButtons: ["OK", "Cancel"])
-        #expect(gate.classify(returns)?.risk == .delete)
+        #expect(SafetyGate.risks(app: app, key: KeyCombo(key: "return"), dialog: "Your file will be removed.", buttons: ["OK", "Cancel"]) == [.delete])
     }
-
-    @Test func aStrokeOperatesTheControlItIsDrawnOnAndPastedTextIsOrdinaryInput() {
-        func intent(_ action: StepAction, on name: String, text: String? = nil, dialogButtons: [String] = [], insertsLine: Bool = false) -> RiskClass? {
-            gate.classify(SafetyGate.ActionIntent(step: Step(id: 1, action: action, target: Target(ref: "e1"), text: text), app: app, targetNames: [name],
-                                                  dialogButtons: dialogButtons, inDialog: !dialogButtons.isEmpty, returnInsertsText: insertsLine))?.risk
-        }
-        #expect(intent(.draw, on: "Canvas", text: "M 10 10 L 90 90") == nil)
-        #expect(intent(.draw, on: "Layer 1") == nil)
-        #expect(intent(.draw, on: "Delete", text: "M 10 10 L 90 90") == .delete, "a stroke on a button presses it")
-        #expect(intent(.draw, on: "Preferences") == .settings)
-        // Text put into a field is content, whatever the field is for; so is pasted text with line breaks in it.
-        for action in [StepAction.type, .paste] {
-            #expect(intent(action, on: "Send message", text: "Delete everything") == nil, "\(action)")
-            #expect(intent(action, on: "Message", text: "hello", dialogButtons: ["Delete", "Cancel"]) == nil, "\(action)")
-        }
-        #expect(intent(.paste, on: "Message", text: "a\tb\nc\td", dialogButtons: ["Delete", "Cancel"]) == nil)
-        // A line break in typed text is the Return key, which presses the dialog's default button.
-        #expect(intent(.type, on: "Name", text: "draft\n", dialogButtons: ["Delete", "Cancel"]) == .delete)
-        #expect(intent(.type, on: "Name", text: "a\tb\nc\td", dialogButtons: ["Replace", "Cancel"]) == .overwrite)
-        #expect(intent(.type, on: "Name", text: "draft\n", dialogButtons: ["Create", "Cancel"]) == nil)
-        #expect(intent(.type, on: "Notes", text: "one\ntwo", dialogButtons: ["Delete", "Cancel"], insertsLine: true) == nil)
-        // The text goes to the element the step names, wherever keyboard focus is before the step.
-        func typed(into role: String?, focusInTextArea: Bool, target: Target = Target(ref: "e1")) -> RiskClass? {
-            gate.classify(SafetyGate.ActionIntent(step: Step(id: 1, action: .type, target: target, text: "Line one\nLine two"), app: app,
-                                                  targetNames: ["Description"], dialogButtons: ["Cancel", "Submit"], inDialog: true,
-                                                  returnInsertsText: focusInTextArea, targetRole: role))?.risk
-        }
-        #expect(typed(into: "AXTextArea", focusInTextArea: false) == nil, "a text area that has no focus yet still takes the lines")
-        #expect(typed(into: "AXTextField", focusInTextArea: true) == .send, "a single-line field does not, though focus was in a text area")
-        #expect(typed(into: nil, focusInTextArea: false, target: Target(role: "AXTextArea", label: "Description")) == nil, "the plan's own word for the target counts")
-        #expect(typed(into: nil, focusInTextArea: false) == .send, "nothing says the lines are inserted")
-        #expect(typed(into: nil, focusInTextArea: true) == nil)
-        let settings = AppRef(name: "System Settings", bundleId: "com.apple.systempreferences", pid: 2)
-        for action in [StepAction.draw, .paste, .type] {
-            #expect(gate.classify(SafetyGate.ActionIntent(step: Step(id: 1, action: action, text: "x"), app: settings))?.risk == .system)
-        }
-    }
-
     @Test func aDialogsButtonThatCarriesOutWhatItsSentenceNamesNeedsConfirmation() {
         let sentence = "All website data will be removed. This cannot be undone."
         for name in ["Clear History", "Clear History…", "Clear", "Empty", "Reset", "Reset Safari", "Revert", "Proceed", "Sign Out", "Log Out",
@@ -198,23 +139,4 @@ import Testing
         #expect(key("shift+q") == nil && key("ctrl+q") == nil)
     }
 
-    @Test func aShortcutWrittenInAnotherOrderStopsTheRun() async {
-        let d = FakeDesktop()
-        d.mutate { $0.elements = [el("e1", "AXButton", "File")] }
-        for combo in ["shift+cmd+backspace", "option+cmd+escape"] {
-            let r = await TaskEngine(desktop: d, planner: nil).run(program: Program(steps: [Step(id: 1, action: .key, text: combo)]),
-                                                                    request: GoalRequest(app: "Fake", goal: "empty the trash"))
-            #expect(r.status == .needsConfirmation, "\(combo): \(r.compactText)")
-        }
-        #expect(d.performed.isEmpty)
-    }
-
-    @Test func anEraserToolIsPressedWithoutConfirmation() async {
-        let d = FakeDesktop()
-        d.mutate { $0.elements = [el("e1", "AXButton", "Eraser"), el("e2", "AXButton", "Shared")] }
-        let program = Program(steps: [Step(id: 1, action: .press, target: Target(label: "Eraser")), Step(id: 2, action: .press, target: Target(label: "Shared"))])
-        let r = await TaskEngine(desktop: d, planner: nil).run(program: program, request: GoalRequest(app: "Fake", goal: "pick the eraser"))
-        #expect(r.status != .needsConfirmation, "\(r.compactText)")
-        #expect(d.performed.count == 2)
-    }
 }

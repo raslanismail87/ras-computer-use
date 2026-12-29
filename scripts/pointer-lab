@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Package the independently scored window so native Mac clients can find it by bundle ID."""
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+binary = root / ".build/release/rcu-bench"
+if not binary.is_file():
+    sys.exit("Run swift build -c release first.")
+os.umask(0o077)
+with tempfile.TemporaryDirectory(prefix="pointer-lab-", dir=root / ".build") as directory:
+    app = Path(directory) / "Pointer Lab.app"
+    contents = app / "Contents"
+    executable = contents / "MacOS/PointerLab"
+    executable.parent.mkdir(parents=True)
+    shutil.copy2(binary, executable)
+    with (contents / "Info.plist").open("xb") as f:
+        plistlib.dump({"CFBundleExecutable": executable.name, "CFBundleName": "Pointer Lab",
+                       "CFBundleDisplayName": "Pointer Lab", "CFBundlePackageType": "APPL",
+                       "CFBundleIdentifier": "dev.ras-computer-use.pointer-lab",
+                       "CFBundleVersion": "1", "NSHighResolutionCapable": True}, f)
+    subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
+    print(app, flush=True)
+    try:
+        sys.exit(subprocess.call([str(executable), "challenge", *sys.argv[1:]]))
+    except KeyboardInterrupt:
+        sys.exit(130)

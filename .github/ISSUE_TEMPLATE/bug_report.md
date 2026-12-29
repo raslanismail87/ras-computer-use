@@ -12,11 +12,11 @@ labels: bug
 
 - Goal (exact text):
 - App and version:
-- Tool (`do`, `act`, `look`, `ask`) and host (Claude Code / Codex / CLI):
+- Host and entry point (`use` or `rcu session`):
 
 **Result**
 
-<!-- The `rcu do … --json` output or the tool result. Remove anything private: results can contain text from your apps. -->
+<!-- Include the sanitized text receipt. Omit personal information, screenshots and secrets. -->
 
 ```
 ```
@@ -24,4 +24,4 @@ labels: bug
 **Environment**
 
 - macOS version:
-- `rcu doctor` summary (permissions and key source; never paste a key):
+- `rcu doctor` summary (permissions):

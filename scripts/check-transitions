@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Use the real pointer on an idle Mac to test focus, zoom and a delayed AppKit sheet."""
+import argparse
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import re
+import select
+import subprocess as sp
+import tempfile
+import time
+
+
+def require(condition, detail):
+    if not condition:
+        raise SystemExit(detail)
+
+
+@contextmanager
+def process(*command):
+    with sp.Popen(command, stdin=sp.PIPE, stdout=sp.PIPE, text=True, encoding="utf-8") as child:
+        try:
+            yield child
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=3)
+            except sp.TimeoutExpired:
+                child.kill()
+
+
+def query(child, **args):
+    child.stdin.write(json.dumps(args) + "\n")
+    child.stdin.flush()
+    require(select.select([child.stdout], [], [], 25)[0], "Probe timed out")
+    line = child.stdout.readline()
+    require(line, "Probe or session closed unexpectedly")
+    return json.loads(line)
+
+
+def point(text):
+    match = re.search(r"^@\d+\*? Button Punkt wählen \[(\d+),(\d+)\]$", text, re.M)
+    require(match, text)
+    return [int(value) for value in match.groups()]
+
+
+def check(fixture, session):
+    initial = query(fixture)
+    require(initial["pid"] == fixture.pid and initial["empty"], "Unexpected initial fixture state")
+    frame = None
+
+    def turn(refusal=False, sheet=False, **args):
+        nonlocal frame
+        target = {"frame": frame} if frame else {"app": str(fixture.pid)}
+        result = query(session, **target, **args)
+        text = result.get("text", result.get("error", "Missing reply"))
+        require("takeover" not in text.lower() and result.get("stopped") is refusal, text)
+        seen = re.search(r"^frame ([\w-]+) · (.+)$", text, re.M)
+        require(seen and seen[1] != frame and result.get("jpeg"), text)
+        if sheet:
+            require(re.search(r"\bw\d+ dialog\b", seen[2]), text)
+        else:
+            require(re.search(rf"\bw{initial['window']}\b", seen[2]) and " dialog" not in seen[2], text)
+        frame = seen[1]
+        return text
+
+    seen = turn()
+    require("TextField" in seen, seen)
+    if "TextField focused" not in seen:
+        seen = turn(actions=[{"click": "Prüfwert"}])
+    require("TextField focused" in seen, seen)
+    blocked = turn(actions=[{"click": "Fokus halten"}, {"type": "blocked"}], refusal=True)
+    require("Action 2: No input sent." in blocked, blocked)
+    state = query(fixture)
+    require(state["holds"] == 1 and state["retainedFocus"] and state["empty"], state)
+    require("TextField focused" in turn(), "Editor did not keep focus")
+    typed = turn(actions=[{"type": "München 42"}])
+    require("text matched" in typed and query(fixture)["correct"], typed)
+    print("PASS  Stale editor blocked, fresh focus and exact text verified")
+
+    started = time.monotonic()
+    timed = turn(wait_for="dialog", timeout_ms=150)
+    elapsed = (time.monotonic() - started) * 1000
+    require("Wait · dialog not observed within the time limit" in timed and elapsed >= 145, timed)
+    require(query(fixture)["triggers"] == 0, "Unexpected dialog trigger during refresh")
+    print(f"PASS  No dialog observed, refresh returned in {elapsed:.0f} ms")
+
+    zoomed = turn(zoom=point(timed))
+    require(" zoom" in zoomed, zoomed)
+    at = point(zoomed)
+    clicked = turn(actions=[{"click": at}], keep_zoom=True)
+    require(" zoom" in clicked and point(clicked) == at and query(fixture)["marks"] == 1, clicked)
+    print("PASS  One click in the retained close-up")
+
+    full = turn()
+    require(" zoom" not in full and "Dialog öffnen" in full, full)
+    shown = turn(actions=[{"click": "Dialog öffnen"}], wait_for="dialog", timeout_ms=1600, sheet=True)
+    require("Wait · dialog observed" in shown, shown)
+    state = query(fixture)
+    require(state["triggers"] == state["holds"] == state["marks"] == 1 and state["correct"]
+            and state["sheet"] and state["delayMs"] >= 390, state)
+    print(f"PASS  Sheet observed after {state['delayMs']} ms of fixture delay, exactly one trigger")
+
+
+root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("binary", nargs="?", type=Path)
+parser.add_argument("--rcu", type=Path)
+args = parser.parse_args()
+with tempfile.TemporaryDirectory() as work:
+    probe = Path(work) / "TransitionProbe"
+    sp.run(["swiftc", "-swift-version", "6", root / "scripts/TransitionProbe.swift", "-o", probe], check=True)
+    with process(probe) as fixture, process(args.rcu or args.binary or root / ".build/release/rcu", "session") as session:
+        check(fixture, session)
